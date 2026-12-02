@@ -25,101 +25,124 @@ import { fetchInChunks } from '@/lib/firestore-utils';
 import { getDerivedJobStatus } from '@/lib/job-status';
 import { bumpMrpSyncVersion } from '@/lib/mrp-sync';
 import { resolvePurchaseOrderDate, resolvePurchaseOrderYear } from '@/lib/purchase-order-utils';
+import {
+    validateRawMaterialsImportData,
+    type RawMaterialsValidationReport,
+    type ValidatedRawMaterialImportItem,
+} from '@/lib/raw-material-import-utils';
+import { stripUndefinedDeep } from '@/lib/article-import-utils';
+
+export async function validateRawMaterialsImport(
+    rows: Record<string, any>[],
+    uid: string
+): Promise<RawMaterialsValidationReport> {
+    await ensureAdmin(uid);
+    const [existingSnap, globalSettings] = await Promise.all([
+        adminDb.collection("rawMaterials").select(
+            "code", "code_normalized", "description", "type", "unitOfMeasure",
+            "rapportoKgMt", "conversionFactor", "minStockLevel", "reorderLot", "leadTimeDays"
+        ).get(),
+        getGlobalSettings(),
+    ]);
+    const existingMaterials = existingSnap.docs.map(d => ({ ...d.data(), id: d.id, batches: [] } as unknown as RawMaterial));
+    return JSON.parse(JSON.stringify(validateRawMaterialsImportData(rows, existingMaterials, globalSettings)));
+}
 
 export async function bulkUpdateRawMaterials(items: any[], uid: string): Promise<{ success: boolean; message: string }> {
+    const FIRESTORE_BATCH_LIMIT = 400;
     try {
         await ensureAdmin(uid);
-        const globalSettings = await getGlobalSettings();
-        
-        const batch = adminDb.batch();
-        
-        // Prima recuperiamo tutti i materiali esistenti per capire se fare UPDATE o CREATE
-        const codes = items.map(it => String(it.CODICE || it.Codice || it.codice || "").trim()).filter(Boolean);
-        if (codes.length === 0) return { success: false, message: "Nessun codice valido trovato nel file." };
-
-        const materialsCol = adminDb.collection("rawMaterials");
-        const existingDocs = await materialsCol.get();
-        const existingMap = new Map();
-        existingDocs.forEach(doc => {
-            const data = doc.data();
-            existingMap.set(data.code.toLowerCase().trim(), { id: doc.id, ...data });
-        });
-
-        for (const item of items) {
-            const code = String(item.CODICE || item.Codice || item.codice || "").trim().toUpperCase();
-            if (!code) continue;
-            
-            const code_normalized = code.toLowerCase();
-            const uom = String(item.UOM || item.uom || "").toLowerCase().trim();
-            const ratioVal = item['RAPPORTO KG/MT'] || item['Rapporto KG/MT'] || item['KG/MT'] || item['KG/PZ'];
-            const ratio = Number(ratioVal || 0);
-
-            // Mapping del Tipo (Labels -> ID)
-            const excelTipo = String(item.TIPO || item.Tipo || item.tipo || "").trim().toUpperCase();
-            let matchedTypeId = excelTipo; // Fallback al valore inserito
-            
-            if (excelTipo) {
-                // Cerchiamo prima corrispondenza esatta con ID, poi per Label
-                const foundById = globalSettings.rawMaterialTypes.find(t => t.id.toUpperCase() === excelTipo);
-                if (foundById) {
-                    matchedTypeId = foundById.id;
-                } else {
-                    const foundByLabel = globalSettings.rawMaterialTypes.find(t => t.label.toUpperCase() === excelTipo);
-                    if (foundByLabel) matchedTypeId = foundByLabel.id;
-                }
-            }
-
-            const dataToSave: any = {
-                code,
-                code_normalized,
-                description: String(item.DESCRIZIONE || item.Descrizione || item.descrizione || "").trim(),
-                type: matchedTypeId,
-                unitOfMeasure: uom as any,
-            };
-
-            // Salviamo il rapporto se fornito (anche se non è MT/N, lo salviamo comunque per consistenza)
-            if (ratioVal !== undefined) {
-                dataToSave.rapportoKgMt = ratio;
-                dataToSave.conversionFactor = ratio;
-            }
-
-            const existing = existingMap.get(code_normalized);
-            if (existing) {
-                // Per un aggiornamento, filtriamo i campi null/undefined per non cancellare dati esistenti se non forniti nell'Excel
-                const cleanData: any = {};
-                if (dataToSave.description) cleanData.description = dataToSave.description;
-                if (dataToSave.type) cleanData.type = dataToSave.type;
-                if (dataToSave.unitOfMeasure) cleanData.unitOfMeasure = dataToSave.unitOfMeasure;
-                if (ratioVal !== undefined) {
-                    cleanData.rapportoKgMt = ratio;
-                    cleanData.conversionFactor = ratio;
-                }
-                batch.set(materialsCol.doc(existing.id), cleanData, { merge: true });
-            } else {
-                const newRef = materialsCol.doc();
-                batch.set(newRef, {
-                    ...dataToSave,
-                    id: newRef.id,
-                    currentStockUnits: 0,
-                    currentWeightKg: 0,
-                    batches: []
-                });
-            }
+        if (!Array.isArray(items) || items.length === 0) {
+            return { success: false, message: "Nessun elemento valido da importare." };
         }
 
-        await batch.commit();
-        
-        // --- RECALCULATION TRIGGER ---
-        const uniqueMaterialIds = [...new Set(existingMap.values())].map(m => m.id);
-        for (const mid of uniqueMaterialIds) { await recalculateMaterialStock(mid); }
-        // -----------------------------
+        const [existingDocs, globalSettings] = await Promise.all([
+            adminDb.collection("rawMaterials").select(
+                "code", "code_normalized", "description", "type", "unitOfMeasure",
+                "rapportoKgMt", "conversionFactor", "minStockLevel", "reorderLot", "leadTimeDays"
+            ).get(),
+            getGlobalSettings(),
+        ]);
+
+        const existingMaterials = existingDocs.docs.map(doc => ({ ...doc.data(), id: doc.id, batches: [] } as unknown as RawMaterial));
+        const existingById = new Map(existingMaterials.map(m => [m.id, m]));
+        const existingByNorm = new Map(existingMaterials.map(m => [(m.code || '').toLowerCase().trim(), m]));
+
+        const isPreValidated =
+            typeof items[0]?.needsStockRecalc === 'boolean' &&
+            items[0]?.data &&
+            typeof items[0]?.code === 'string';
+
+        let itemsToWrite: ValidatedRawMaterialImportItem[];
+        if (isPreValidated) {
+            itemsToWrite = items as ValidatedRawMaterialImportItem[];
+        } else {
+            const report = validateRawMaterialsImportData(items, existingMaterials, globalSettings);
+            if (report.invalidMaterials.length > 0) {
+                const firstErr = report.invalidMaterials[0];
+                return {
+                    success: false,
+                    message: `Errore riga ${firstErr.rowNumber} (${firstErr.code}): ${firstErr.errors[0]}`,
+                };
+            }
+            itemsToWrite = [...report.newMaterials, ...report.updatedMaterials];
+        }
+
+        if (itemsToWrite.length === 0) {
+            return { success: false, message: "Nessun materiale valido da importare." };
+        }
+
+        const materialsCol = adminDb.collection("rawMaterials");
+        const recalcIds = new Set<string>();
+
+        for (let i = 0; i < itemsToWrite.length; i += FIRESTORE_BATCH_LIMIT) {
+            const chunk = itemsToWrite.slice(i, i + FIRESTORE_BATCH_LIMIT);
+            const batch = adminDb.batch();
+
+            for (const entry of chunk) {
+                const existing =
+                    (entry.targetDocId ? existingById.get(entry.targetDocId) : undefined) ||
+                    existingByNorm.get(entry.code_normalized);
+
+                const cleanData = stripUndefinedDeep(entry.data);
+
+                if (existing) {
+                    const uomChanged = cleanData.unitOfMeasure !== existing.unitOfMeasure;
+                    const ratioChanged =
+                        Math.abs(Number(cleanData.rapportoKgMt ?? 0) - Number(existing.rapportoKgMt ?? 0)) > 1e-6 ||
+                        Math.abs(Number(cleanData.conversionFactor ?? 0) - Number(existing.conversionFactor ?? 0)) > 1e-6;
+
+                    if (uomChanged || ratioChanged || entry.needsStockRecalc) {
+                        recalcIds.add(existing.id);
+                    }
+                    batch.set(materialsCol.doc(existing.id), cleanData, { merge: true });
+                } else {
+                    const newRef = materialsCol.doc();
+                    batch.set(newRef, {
+                        ...cleanData,
+                        id: newRef.id,
+                        currentStockUnits: 0,
+                        currentWeightKg: 0,
+                        batches: [],
+                    });
+                }
+            }
+
+            await batch.commit();
+        }
+
+        // Fix prestazionale critico: ricalcola lo stock ESCLUSIVAMENTE sui materiali esistenti con variazione UOM/fattore
+        for (const mid of recalcIds) {
+            await recalculateMaterialStock(mid);
+        }
 
         await bumpMrpSyncVersion('stock', 'raw-material-management:bulkUpdateRawMaterials');
         revalidatePath('/admin/raw-material-management');
-        return { success: true, message: `Importati/Aggiornati ${items.length} elementi.` };
-    } catch (error) {
+        const recalcSuffix = recalcIds.size > 0 ? ` (${recalcIds.size} giacenze ricalcolate)` : '';
+        return { success: true, message: `Importati/Aggiornati ${itemsToWrite.length} materiali${recalcSuffix}.` };
+    } catch (error: any) {
         console.error("Bulk update error:", error);
-        return { success: false, message: "Errore durante l'importazione massiva." };
+        return { success: false, message: "Errore durante l'importazione massiva: " + (error?.message || "Errore sconosciuto") };
     }
 }
 

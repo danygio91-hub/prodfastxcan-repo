@@ -25,6 +25,8 @@ export interface QuickArticleEditDrawerProps {
   isOpen: boolean;
   onClose: (refreshed?: boolean) => void;
   articleCode: string | null;
+  mode?: 'create' | 'edit';
+  initialTab?: 'times' | 'bom';
   articles?: Article[];
   departments?: Department[];
   phaseTemplates?: WorkPhaseTemplate[];
@@ -193,17 +195,24 @@ export function QuickArticleEditDrawer({
   isOpen,
   onClose,
   articleCode,
+  mode = 'edit',
+  initialTab,
   departments = [],
   phaseTemplates: initialPhaseTemplates = [],
   workCycles: initialWorkCycles = [],
   globalSettings: initialGlobalSettings = null,
   onArticleUpdated,
 }: QuickArticleEditDrawerProps) {
-  const [activeTab, setActiveTab] = useState<'times' | 'bom'>('times');
+  const [createdArticle, setCreatedArticle] = useState<Article | null>(null);
+  const [activeTab, setActiveTab] = useState<'times' | 'bom'>(
+    mode === 'create' ? 'bom' : (initialTab ?? 'times')
+  );
   const [hasSavedAny, setHasSavedAny] = useState(false);
 
-  const cleanCode = (articleCode || '').trim();
-  const activeArticleKey = isOpen && cleanCode ? cleanCode.toUpperCase() : null;
+  const isCreateModePending = mode === 'create' && !createdArticle;
+  const effectiveCode = createdArticle ? (createdArticle.code || createdArticle.id) : articleCode;
+  const cleanCode = (effectiveCode || '').trim();
+  const activeArticleKey = isOpen && !isCreateModePending && cleanCode ? cleanCode.toUpperCase() : null;
 
   // FASE 90 (1): Hook di fetching isolato con { keepPreviousData: false }
   const { data: masterData, isLoading, mutate: mutateArticle } = useQuickArticleSWR(activeArticleKey, {
@@ -213,17 +222,31 @@ export function QuickArticleEditDrawer({
     initialGlobalSettings,
   });
 
-  // FASE 90 (1): Pulizia esplicita dello stato locale del pannello al cambio di articolo
+  // Reset stato locale all'apertura/chiusura o cambio articolo/modalità
   useEffect(() => {
+    if (!isOpen) {
+      setCreatedArticle(null);
+      setHasSavedAny(false);
+      return;
+    }
     setHasSavedAny(false);
-    setActiveTab('times');
-  }, [activeArticleKey]);
+    setCreatedArticle(null);
+    if (mode === 'create') {
+      setActiveTab('bom');
+    } else {
+      setActiveTab(initialTab ?? 'times');
+    }
+  }, [isOpen, mode, articleCode, initialTab]);
 
-  const currentArticle = masterData?.article ?? null;
+  const currentArticle = isCreateModePending ? null : (masterData?.article ?? createdArticle);
   const workCycles = masterData?.workCycles?.length ? masterData.workCycles : initialWorkCycles;
   const phaseTemplates = masterData?.phaseTemplates?.length ? masterData.phaseTemplates : initialPhaseTemplates;
   const globalSettings = masterData?.globalSettings ?? initialGlobalSettings;
   const preloadedMaterials = masterData?.materials ?? [];
+
+  const handleClose = useCallback(() => {
+    onClose(hasSavedAny);
+  }, [hasSavedAny, onClose]);
 
   // FASE 90 (2): Salvataggio Standard Tempi con Optimistic Mutate locale (NO router.refresh)
   const handleTimesSaved = useCallback(
@@ -240,45 +263,54 @@ export function QuickArticleEditDrawer({
         onArticleUpdated?.(updatedArticle);
       } else if (refresh) {
         setHasSavedAny(true);
+      } else {
+        handleClose();
       }
     },
-    [mutateArticle, initialWorkCycles, initialPhaseTemplates, initialGlobalSettings, onArticleUpdated]
+    [mutateArticle, initialWorkCycles, initialPhaseTemplates, initialGlobalSettings, onArticleUpdated, handleClose]
   );
 
-  // FASE 90 (2) & FASE 105-BIS: Salvataggio Distinta Base (BOM) con Optimistic Mutate locale e verifica materiali
+  // FASE 90 (2), 105-BIS & 110-BIS: Salvataggio BOM con transizione automatica create -> edit nello stesso pannello
   const handleBOMSaved = useCallback(
     (refresh?: boolean, updatedArticle?: Article, resolvedMaterials?: RawMaterial[]) => {
       if (updatedArticle) {
-        mutateArticle((prev) => {
-          const prevMats = prev?.materials || [];
-          const mergedMatsMap = new Map<string, RawMaterial>();
-          prevMats.forEach((m) => {
-            if (m?.code) mergedMatsMap.set(m.code.trim().toUpperCase(), m);
-          });
-          (resolvedMaterials || []).forEach((m) => {
-            if (m?.code) mergedMatsMap.set(m.code.trim().toUpperCase(), m);
-          });
-          return {
-            article: updatedArticle,
-            workCycles: prev?.workCycles?.length ? prev.workCycles : initialWorkCycles,
-            phaseTemplates: prev?.phaseTemplates?.length ? prev.phaseTemplates : initialPhaseTemplates,
-            globalSettings: prev?.globalSettings ?? initialGlobalSettings,
-            materials: Array.from(mergedMatsMap.values()),
-          };
+        const mergedMatsMap = new Map<string, RawMaterial>();
+        (masterData?.materials || []).forEach((m) => {
+          if (m?.code) mergedMatsMap.set(m.code.trim().toUpperCase(), m);
         });
+        (resolvedMaterials || []).forEach((m) => {
+          if (m?.code) mergedMatsMap.set(m.code.trim().toUpperCase(), m);
+        });
+
+        const nextMasterData: ArticleMasterData = {
+          article: updatedArticle,
+          workCycles: masterData?.workCycles?.length ? masterData.workCycles : initialWorkCycles,
+          phaseTemplates: masterData?.phaseTemplates?.length ? masterData.phaseTemplates : initialPhaseTemplates,
+          globalSettings: masterData?.globalSettings ?? initialGlobalSettings,
+          materials: Array.from(mergedMatsMap.values()),
+        };
+
+        const newKey = (updatedArticle.code || updatedArticle.id || '').trim().toUpperCase();
+        if (newKey) {
+          quickArticleCache.set(newKey, nextMasterData);
+        }
+
+        if (isCreateModePending) {
+          setCreatedArticle(updatedArticle);
+        } else {
+          mutateArticle(nextMasterData);
+        }
+
         setHasSavedAny(true);
         onArticleUpdated?.(updatedArticle);
       } else if (refresh) {
         setHasSavedAny(true);
+      } else {
+        handleClose();
       }
     },
-    [mutateArticle, initialWorkCycles, initialPhaseTemplates, initialGlobalSettings, onArticleUpdated]
+    [masterData, isCreateModePending, mutateArticle, initialWorkCycles, initialPhaseTemplates, initialGlobalSettings, onArticleUpdated, handleClose]
   );
-
-  // FASE 90 (2): Chiusura istantanea del Drawer senza router.refresh() bloccante
-  const handleClose = useCallback(() => {
-    onClose(hasSavedAny);
-  }, [hasSavedAny, onClose]);
 
   if (!isOpen) return null;
 
@@ -297,13 +329,15 @@ export function QuickArticleEditDrawer({
               </div>
               <div>
                 <SheetTitle className="text-lg font-bold flex items-center gap-2">
-                  <span>Anagrafica Rapida:</span>
-                  <Badge
-                    variant="outline"
-                    className="bg-blue-500/15 text-blue-700 dark:text-blue-300 border-blue-500/30 font-mono text-sm px-2 py-0.5"
-                  >
-                    {cleanCode || 'N/D'}
-                  </Badge>
+                  <span>{isCreateModePending ? 'Nuovo Articolo' : 'Anagrafica Rapida:'}</span>
+                  {!isCreateModePending && (
+                    <Badge
+                      variant="outline"
+                      className="bg-blue-500/15 text-blue-700 dark:text-blue-300 border-blue-500/30 font-mono text-sm px-2 py-0.5"
+                    >
+                      {cleanCode || 'N/D'}
+                    </Badge>
+                  )}
                   {currentArticle && getArticleDefaultDepartment(currentArticle, departments) && (
                     <Badge
                       variant="secondary"
@@ -315,7 +349,9 @@ export function QuickArticleEditDrawer({
                   )}
                 </SheetTitle>
                 <SheetDescription className="text-xs text-muted-foreground mt-1">
-                  Modifica <strong>Tempi Standard</strong> e <strong>Distinta Base</strong> in sovrimpressione. I dati si riflettono istantaneamente sulle commesse collegate.
+                  {isCreateModePending
+                    ? 'Compila codice articolo e Distinta Base (BOM). Dopo il salvataggio potrai configurare subito Tempi & Cicli.'
+                    : <>Modifica <strong>Tempi Standard</strong> e <strong>Distinta Base</strong> in sovrimpressione. I dati si riflettono istantaneamente sulle commesse collegate.</>}
                 </SheetDescription>
               </div>
             </div>
@@ -332,12 +368,17 @@ export function QuickArticleEditDrawer({
           <div className="pt-3">
             <Tabs
               value={activeTab}
-              onValueChange={(val) => setActiveTab(val as 'times' | 'bom')}
+              onValueChange={(val) => {
+                if (isCreateModePending && val === 'times') return;
+                setActiveTab(val as 'times' | 'bom');
+              }}
               className="w-full"
             >
               <TabsList className="grid grid-cols-2 max-w-md h-9 bg-muted/60 p-1 border">
                 <TabsTrigger
                   value="times"
+                  disabled={isCreateModePending}
+                  title={isCreateModePending ? "Salva prima il nuovo articolo nella tab BOM" : undefined}
                   className="text-xs font-semibold gap-1.5 data-[state=active]:bg-amber-600 data-[state=active]:text-white transition-all"
                 >
                   <Timer className="h-4 w-4" />
@@ -357,12 +398,12 @@ export function QuickArticleEditDrawer({
 
         {/* CONTENUTO PRINCIPALE */}
         <div className="flex-1 overflow-hidden flex flex-col relative">
-          {isLoading ? (
+          {!isCreateModePending && isLoading ? (
             <div className="flex-1 flex flex-col items-center justify-center p-12 text-muted-foreground">
               <Loader2 className="h-8 w-8 animate-spin text-primary mb-3" />
               <p className="text-sm font-medium">Caricamento anagrafica articolo...</p>
             </div>
-          ) : !currentArticle ? (
+          ) : !isCreateModePending && !currentArticle ? (
             <div className="flex-1 flex flex-col items-center justify-center p-12 text-muted-foreground text-center">
               <AlertCircle className="h-10 w-10 text-amber-500 mb-2 opacity-80" />
               <p className="text-sm font-semibold text-foreground">Articolo non trovato</p>
@@ -373,7 +414,7 @@ export function QuickArticleEditDrawer({
           ) : (
             <div className="flex-1 overflow-hidden flex flex-col">
               {/* TAB 1: STANDARD TEMPI & CICLI */}
-              {activeTab === 'times' && (
+              {activeTab === 'times' && currentArticle && (
                 <div className="flex-1 overflow-hidden flex flex-col h-full">
                   <ArticleTimesDialog
                     key={`times-${currentArticle.id || currentArticle.code}`}
@@ -392,7 +433,7 @@ export function QuickArticleEditDrawer({
               {activeTab === 'bom' && (
                 <div className="flex-1 overflow-hidden flex flex-col h-full">
                   <ArticleFormDialog
-                    key={`bom-${currentArticle.id || currentArticle.code}`}
+                    key={currentArticle ? `bom-${currentArticle.id || currentArticle.code}` : 'bom-new'}
                     embedded
                     isOpen={isOpen}
                     article={currentArticle}

@@ -14,6 +14,8 @@ import { Switch } from '@/components/ui/switch';
 import { Loader2, Save, Plus, Trash2, Settings2, Boxes, Ruler, AlertCircle, Layers, Workflow } from 'lucide-react';
 import { useToast } from '@/hooks/use-toast';
 import { useAuth } from '@/components/auth/AuthProvider';
+import { useMasterData } from '@/contexts/MasterDataProvider';
+import { quickArticleCache } from '@/lib/quick-article-cache';
 import { getGlobalSettings, updateGlobalSettings } from '@/lib/settings-actions';
 import {
   GlobalSettings,
@@ -25,6 +27,7 @@ import {
 export default function GlobalParametersPage() {
   const { user } = useAuth();
   const { toast } = useToast();
+  const { refreshMasterData } = useMasterData();
   const [settings, setSettings] = useState<GlobalSettings | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
@@ -38,7 +41,9 @@ export default function GlobalParametersPage() {
     setIsSaving(true);
     const res = await updateGlobalSettings(settings, user.uid);
     if (res.success) {
-      toast({ title: 'Impostazioni salvate', description: 'I parametri globali sono stati aggiornati.' });
+      quickArticleCache.invalidate();
+      await refreshMasterData();
+      toast({ title: 'Impostazioni salvate', description: 'I parametri globali sono stati aggiornati e sincronizzati.' });
     } else {
       toast({ variant: 'destructive', title: 'Errore', description: res.message });
     }

@@ -1,9 +1,10 @@
 
 import AdminAuthGuard from '@/components/AdminAuthGuard';
 import AppShell from '@/components/layout/AppShell';
-import { getArticles } from './actions';
+import { getArticles, getWorkCycles } from './actions';
 import { getDepartments } from '../department-management/actions';
-import { getRawMaterials } from '../raw-material-management/actions';
+import { getWorkPhaseTemplates } from '../work-phase-management/actions';
+import { getGlobalSettings } from '@/lib/settings-actions';
 import ArticleManagementClientPage from './ArticleManagementClientPage';
 import { Suspense } from 'react';
 import { Loader2 } from 'lucide-react';
@@ -18,9 +19,18 @@ export default async function ArticleManagementPage({ searchParams }: PageProps)
   const rawSearch = searchParams?.search || searchParams?.q || searchParams?.code;
   const initialSearch = typeof rawSearch === 'string' ? rawSearch.trim() : undefined;
 
-  const [initialArticles, initialDepartments] = await Promise.all([
+  const [
+    initialArticles,
+    initialDepartments,
+    initialWorkCycles,
+    initialPhaseTemplates,
+    initialGlobalSettings,
+  ] = await Promise.all([
     getArticles(initialSearch),
     getDepartments().catch(() => []),
+    getWorkCycles().catch(() => []),
+    getWorkPhaseTemplates().catch(() => []),
+    getGlobalSettings().catch(() => null),
   ]);
 
   return (
@@ -35,6 +45,9 @@ export default async function ArticleManagementPage({ searchParams }: PageProps)
           <ArticleManagementClientPage
             initialArticles={initialArticles}
             initialDepartments={initialDepartments}
+            initialWorkCycles={initialWorkCycles}
+            initialPhaseTemplates={initialPhaseTemplates}
+            initialGlobalSettings={initialGlobalSettings}
           />
         </Suspense>
       </AppShell>

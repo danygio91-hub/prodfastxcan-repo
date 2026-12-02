@@ -15,6 +15,14 @@ import { isJobEligibleForArticleSync, computeArticleCycleSyncForJob } from '@/li
 import { bumpMrpSyncVersion } from '@/lib/mrp-sync';
 import { normalizeDepartmentCode } from '@/lib/department-utils';
 import { optionalCutLengthMmSchema, optionalScrapPercentageSchema } from '@/lib/bom-import-utils';
+import {
+    parseUnifiedArticlesSheets,
+    stripUndefinedDeep,
+    validateUnifiedArticlesImportData,
+    type UnifiedArticlesValidationReport,
+    type ValidatedUnifiedArticleItem,
+} from '@/lib/article-import-utils';
+import { ensureAdmin } from '@/lib/server-auth';
 import { invalidateOdlArticleMemoCache } from '@/app/admin/programmazione/actions';
 import type { ArticleMasterData } from '@/lib/quick-article-cache';
 export type { ArticleMasterData };
@@ -359,329 +367,339 @@ export async function deleteArticle(id: string): Promise<{ success: boolean; mes
     return { success: true, message: 'Articolo eliminato.' };
 }
 
-export async function validateArticlesImport(articles: Omit<Article, 'id'>[]) {
-    const allImportedComponents = new Set<string>();
-    articles.forEach(art => art.billOfMaterials?.forEach(item => {
-        if (item.component) {
-            item.component = item.component.toUpperCase().trim();
-            allImportedComponents.add(item.component);
-        }
-    }));
-    const uniqueComponents = [...allImportedComponents];
-
-    const validCodes = new Set<string>();
-    const materialUnitsByCode = new Map<string, 'n' | 'mt' | 'kg'>();
-    for (let i = 0; i < uniqueComponents.length; i += 30) {
-        const chunk = uniqueComponents.slice(i, i + 30);
-        const snap = await adminDb.collection("rawMaterials").where("code", "in", chunk).get();
-        snap.forEach(d => {
-            const data = d.data();
-            const upper = String(data.code || '').toUpperCase().trim();
-            if (upper) {
-                validCodes.add(upper);
-                if (data.unitOfMeasure) {
-                    materialUnitsByCode.set(upper, data.unitOfMeasure as 'n' | 'mt' | 'kg');
-                }
-            }
-        });
-    }
-
-    const existingCodes = new Set<string>();
-    const importedCodes = articles.map(a => a.code.toUpperCase()).filter(Boolean);
-
-    for (let i = 0; i < importedCodes.length; i += 30) {
-        const chunk = importedCodes.slice(i, i + 30);
-        const snap = await adminDb.collection("articles").where("code", "in", chunk).get();
-        snap.forEach(d => existingCodes.add(d.data().code.toUpperCase()));
-    }
-
-    const newArticles: Omit<Article, 'id'>[] = [];
-    const updatedArticles: Omit<Article, 'id'>[] = [];
-    const invalidArticles: { code: string; errors: string[] }[] = [];
-
-    for (const art of articles) {
-        const errors: string[] = [];
-        if (!art.code || art.code.length < 3) errors.push("Codice troppo corto.");
-        if (!art.billOfMaterials || art.billOfMaterials.length === 0) errors.push("Distinta vuota.");
-        else {
-            art.billOfMaterials = art.billOfMaterials.map((item: any, idx) => {
-                const compUpper = (item.component || '').toUpperCase().trim();
-                if (!validCodes.has(compUpper)) {
-                    errors.push(`Componente riga ${idx + 1} non in anagrafica: ${item.component}`);
-                }
-                const canonicalUnit = materialUnitsByCode.get(compUpper);
-                const { _hasExplicitUnit, ...cleanItem } = item;
-                return {
-                    ...cleanItem,
-                    component: compUpper,
-                    unit: canonicalUnit || cleanItem.unit || 'n',
-                };
-            });
-        }
-
-        if (errors.length > 0) {
-            invalidArticles.push({ code: art.code || 'N/D', errors });
-        } else {
-            if (existingCodes.has(art.code.toUpperCase())) {
-                updatedArticles.push(art);
-            } else {
-                newArticles.push(art);
-            }
-        }
-    }
-    return { success: true, newArticles, updatedArticles, invalidArticles };
-}
-
-export async function bulkSaveArticles(articles: Omit<Article, 'id'>[]) {
-    const FIRESTORE_BATCH_LIMIT = 400;
-
-    // Pre-carica una sola volta i materiali coinvolti e le impostazioni globali
-    const [rawMaterialsSnap, globalSettings] = await Promise.all([
-        adminDb.collection("rawMaterials").get(),
+export async function getArticleImportTemplateData() {
+    const [deptsSnap, cyclesSnap, phaseTemplates, globalSettings] = await Promise.all([
+        adminDb.collection('departments').get(),
+        adminDb.collection('workCycles').orderBy('name').get(),
+        getWorkPhaseTemplates(),
         getGlobalSettings(),
     ]);
-    const rawMaterials = rawMaterialsSnap.docs.map(d => ({ ...d.data(), id: d.id } as RawMaterial));
-    const materialByCodeMap = new Map<string, RawMaterial>();
-    rawMaterials.forEach(m => {
-        if (m.code) materialByCodeMap.set(m.code.toUpperCase().trim(), m);
+
+    const departments = deptsSnap.docs.map(d => ({ ...d.data(), id: d.id }));
+    const workCycles = cyclesSnap.docs.map(d => ({ ...d.data(), id: d.id } as WorkCycle));
+
+    return JSON.parse(JSON.stringify({
+        departments,
+        workCycles,
+        phaseTemplates,
+        globalSettings,
+    }));
+}
+
+export async function validateUnifiedArticlesImport(
+    sheetsData: Record<string, Record<string, any>[]>
+): Promise<UnifiedArticlesValidationReport> {
+    const parsed = parseUnifiedArticlesSheets(sheetsData);
+
+    const articleCodesSet = new Set<string>();
+    parsed.articleRows.forEach(r => r.articleCode && articleCodesSet.add(r.articleCode));
+    parsed.bomRows.forEach(r => r.articleCode && articleCodesSet.add(r.articleCode));
+    parsed.phaseRows.forEach(r => r.articleCode && articleCodesSet.add(r.articleCode));
+
+    const componentCodesSet = new Set<string>();
+    parsed.bomRows.forEach(r => r.componentCode && componentCodesSet.add(r.componentCode));
+
+    const uniqueArticleCodes = Array.from(articleCodesSet);
+    const uniqueComponentCodes = Array.from(componentCodesSet);
+
+    const articleChunks: string[][] = [];
+    for (let i = 0; i < uniqueArticleCodes.length; i += 30) {
+        articleChunks.push(uniqueArticleCodes.slice(i, i + 30));
+    }
+
+    const materialChunks: string[][] = [];
+    for (let i = 0; i < uniqueComponentCodes.length; i += 30) {
+        materialChunks.push(uniqueComponentCodes.slice(i, i + 30));
+    }
+
+    const [
+        articleQuerySnaps,
+        materialQuerySnaps,
+        deptsSnap,
+        cyclesSnap,
+        phaseTemplates,
+        globalSettings,
+    ] = await Promise.all([
+        Promise.all(
+            articleChunks.map(chunk => adminDb.collection('articles').where('code', 'in', chunk).get())
+        ),
+        Promise.all(
+            materialChunks.map(chunk =>
+                adminDb
+                    .collection('rawMaterials')
+                    .where('code', 'in', chunk)
+                    .select('code', 'description', 'type', 'unitOfMeasure', 'conversionFactor', 'rapportoKgMt')
+                    .get()
+            )
+        ),
+        adminDb.collection('departments').get(),
+        adminDb.collection('workCycles').orderBy('name').get(),
+        getWorkPhaseTemplates(),
+        getGlobalSettings(),
+    ]);
+
+    const existingArticlesMap = new Map<string, Article>();
+    articleQuerySnaps.forEach(snap => {
+        snap.docs.forEach(d => {
+            existingArticlesMap.set(d.id, { ...d.data(), id: d.id } as Article);
+        });
     });
 
-    type PendingWriteOp =
-        | { type: 'set'; ref: FirebaseFirestore.DocumentReference; data: Record<string, any> }
-        | { type: 'update'; ref: FirebaseFirestore.DocumentReference; data: Record<string, any> };
-
-    const pendingOps: PendingWriteOp[] = [];
-
-    for (const art of articles) {
-        const id = art.code.toUpperCase().trim();
-        // Ensure BOM components are uppercase and aligned with canonical unitOfMeasure
-        const normalizedBOM = (art.billOfMaterials || []).map((item: any) => {
-            const compUpper = (item.component || '').toUpperCase().trim();
-            const mat = materialByCodeMap.get(compUpper);
-            const typeConfig = findMaterialTypeConfig(mat?.type, globalSettings);
-            const requiresCut = typeConfig ? typeConfig.requiresCutLength !== false : true;
-            const { _hasExplicitUnit, ...cleanItem } = item;
-            const validCut =
-                requiresCut && typeof cleanItem.lunghezzaTaglioMm === 'number' && cleanItem.lunghezzaTaglioMm > 0
-                    ? cleanItem.lunghezzaTaglioMm
-                    : null;
-            const rawScrap = Number(cleanItem.scrapPercentage);
-            const validScrap =
-                typeConfig?.enableScrap === true && Number.isFinite(rawScrap) && rawScrap > 0
-                    ? rawScrap
-                    : null;
-            return {
-                ...cleanItem,
-                component: compUpper,
-                unit: (mat?.unitOfMeasure as 'n' | 'mt' | 'kg') || cleanItem.unit || 'n',
-                lunghezzaTaglioMm: validCut,
-                scrapPercentage: validScrap,
-            };
+    // Fallback diretto per docId per eventuali articoli dove code non era stato indicizzato con esatto casing
+    const foundArticleCodesUpper = new Set(
+        Array.from(existingArticlesMap.values()).map(a => (a.code || '').toUpperCase().trim())
+    );
+    const missingArticleIds = uniqueArticleCodes.filter(c => !foundArticleCodesUpper.has(c));
+    if (missingArticleIds.length > 0) {
+        const directRefs = missingArticleIds.map(c => adminDb.collection('articles').doc(c));
+        const directSnaps = await adminDb.getAll(...directRefs);
+        directSnaps.forEach(d => {
+            if (d.exists) {
+                existingArticlesMap.set(d.id, { ...d.data(), id: d.id } as Article);
+            }
         });
+    }
 
-        pendingOps.push({
-            type: 'set',
-            ref: adminDb.collection('articles').doc(id),
-            data: { ...art, id, code: id, billOfMaterials: normalizedBOM },
-        });
+    const rawMaterials = materialQuerySnaps.flatMap(snap =>
+        snap.docs.map(d => ({ ...d.data(), id: d.id, batches: [] } as unknown as RawMaterial))
+    );
+    const departments = deptsSnap.docs.map(d => ({ ...d.data(), id: d.id } as any));
+    const workCycles = cyclesSnap.docs.map(d => ({ ...d.data(), id: d.id } as WorkCycle));
 
-        // --- CASCADING SYNC FOR BULK (Commesse attive eleggibili) ---
-        const allLinkedJobs = await fetchJobDocsByArticleKeys(id, id);
-        const plannedJobs = allLinkedJobs.filter(doc =>
-            isJobEligibleForArticleSync(doc.data() as JobOrder)
-        );
+    const report = validateUnifiedArticlesImportData(parsed, {
+        existingArticles: Array.from(existingArticlesMap.values()),
+        rawMaterials,
+        departments,
+        workCycles,
+        phaseTemplates,
+        globalSettings,
+    });
 
-        if (plannedJobs.length > 0) {
-            plannedJobs.forEach(doc => {
-                const job = doc.data() as JobOrder;
-                const syncedBOMRaw = syncJobBOMItems(
-                    job.qta,
-                    job.billOfMaterials || [],
-                    normalizedBOM,
-                    rawMaterials,
-                    globalSettings
-                );
+    return JSON.parse(JSON.stringify(report));
+}
 
-                const syncedBOM = syncedBOMRaw.map(item => ({
-                    ...item,
-                    lunghezzaTaglioMm: item.lunghezzaTaglioMm ?? null,
-                    fabbisognoTotale: item.fabbisognoTotale ?? 0,
-                    fabbisognoNetto: item.fabbisognoNetto ?? item.fabbisognoTotale ?? 0,
-                    pesoStimato: item.pesoStimato ?? 0,
-                    pesoNettoStimato: item.pesoNettoStimato ?? item.pesoStimato ?? 0,
-                    scrapPercentage: item.scrapPercentage ?? null,
-                    note: item.note ?? ""
-                }));
+export async function commitUnifiedArticlesImport(
+    validItems: ValidatedUnifiedArticleItem[],
+    uid: string
+): Promise<{ success: boolean; message: string }> {
+    const FIRESTORE_BATCH_LIMIT = 400;
+    try {
+        await ensureAdmin(uid);
 
-                pendingOps.push({
-                    type: 'update',
-                    ref: doc.ref,
-                    data: { billOfMaterials: syncedBOM },
+        if (!Array.isArray(validItems) || validItems.length === 0) {
+            return { success: false, message: 'Nessun articolo valido da importare.' };
+        }
+
+        // 1. Scrittura batch sugli articoli a chunk <= 400 ops (zero undefined, preservazione selettiva)
+        const articleDocRefs: FirebaseFirestore.DocumentReference[] = [];
+        for (let i = 0; i < validItems.length; i += FIRESTORE_BATCH_LIMIT) {
+            const chunk = validItems.slice(i, i + FIRESTORE_BATCH_LIMIT);
+            const batch = adminDb.batch();
+
+            chunk.forEach((item) => {
+                const docId = (item.targetDocId || item.code).trim();
+                const docRef = adminDb.collection('articles').doc(docId);
+                articleDocRefs.push(docRef);
+                const cleanPayload = stripUndefinedDeep({
+                    ...item.payload,
+                    id: docId,
+                    code: item.code.toUpperCase().trim(),
+                });
+
+                if (item.isNew) {
+                    batch.set(docRef, cleanPayload, { merge: true });
+                } else {
+                    // batch.update sostituisce esattamente i campi modificati (es. phaseTimes completo) preservando quelli non toccati
+                    batch.update(docRef, cleanPayload);
+                }
+            });
+
+            await batch.commit();
+        }
+
+        // 2. Sync ottimizzato delle commesse attive (zero N+1: query chunked `in` da 30)
+        try {
+            const allSearchKeys = new Set<string>();
+            const itemByKey = new Map<string, ValidatedUnifiedArticleItem>();
+
+            validItems.forEach((item) => {
+                const upperCode = item.code.toUpperCase().trim();
+                const docId = item.targetDocId.trim();
+                itemByKey.set(upperCode, item);
+                itemByKey.set(docId.toUpperCase(), item);
+                [upperCode, upperCode.toLowerCase(), docId, docId.toUpperCase()].forEach((k) => {
+                    if (k) allSearchKeys.add(k);
                 });
             });
-        }
-    }
 
-    for (let i = 0; i < pendingOps.length; i += FIRESTORE_BATCH_LIMIT) {
-        const chunk = pendingOps.slice(i, i + FIRESTORE_BATCH_LIMIT);
-        const batch = adminDb.batch();
-        chunk.forEach((op) => {
-            if (op.type === 'set') {
-                batch.set(op.ref, op.data, { merge: true });
-            } else {
-                batch.update(op.ref, op.data);
+            const keyArr = Array.from(allSearchKeys);
+            const keyChunks: string[][] = [];
+            for (let i = 0; i < keyArr.length; i += 30) {
+                keyChunks.push(keyArr.slice(i, i + 30));
             }
-        });
-        await batch.commit();
-    }
 
-    await invalidateOdlArticleMemoCache();
-    await bumpMrpSyncVersion('jobsBom', 'article-management:bulkSaveArticles');
-    revalidatePath('/admin/article-management');
-    revalidatePath('/admin/raw-material-management');
-    revalidatePath('/admin/resource-planning');
-    revalidatePath('/admin/production-console');
-    revalidatePath('/admin/programmazione');
-    revalidatePath('/admin/data-management');
-    return { success: true, message: `${articles.length} articoli elaborati e commesse dinamiche sincronizzate.` };
-}
+            const jobQueryResults = await Promise.all(
+                keyChunks.flatMap((chunk) => [
+                    adminDb.collection('jobOrders').where('articleCode', 'in', chunk).get(),
+                    adminDb.collection('jobOrders').where('details', 'in', chunk).get(),
+                    adminDb.collection('jobOrders').where('articolo', 'in', chunk).get(),
+                    adminDb.collection('jobOrders').where('articleId', 'in', chunk).get(),
+                ])
+            );
 
-export async function validateArticleSettingsImport(rows: any[]) {
-    const codes = [...new Set(rows.map(row =>
-        String(row['CODICE ARTICOLO'] || row['codice articolo'] || '').trim().toUpperCase()
-    ).filter(Boolean))];
-
-    const articlesMap = new Map<string, Article>();
-    for (let i = 0; i < codes.length; i += 30) {
-        const chunk = codes.slice(i, i + 30);
-        const snap = await adminDb.collection("articles").where("code", "in", chunk).get();
-        snap.forEach(d => articlesMap.set(d.data().code.toUpperCase(), d.data() as Article));
-    }
-
-    const [cyclesSnap, phasesSnap] = await Promise.all([
-        adminDb.collection("workCycles").get(),
-        adminDb.collection("workPhaseTemplates").get()
-    ]);
-    const cyclesMap = new Map<string, WorkCycle>(cyclesSnap.docs.map(d => [String(d.data().name).toUpperCase(), { ...d.data(), id: d.id } as WorkCycle]));
-    const phasesMap = new Map<string, string>(phasesSnap.docs.map(d => [String(d.data().name).toUpperCase(), d.id]));
-
-    const validUpdates: Partial<Article>[] = [];
-    const invalidRows: { code: string; reason: string }[] = [];
-
-    for (const row of rows) {
-        const code = String(row['CODICE ARTICOLO'] || row['codice articolo'] || '').trim().toUpperCase();
-        if (!code) continue;
-
-        const article = articlesMap.get(code);
-        if (!article) {
-            invalidRows.push({ code, reason: "Articolo non trovato in anagrafica." });
-            continue;
-        }
-
-        const cycleDefName = String(row['CICLO PREDEFINITO'] || row['ciclo predefinito'] || '').trim().toUpperCase();
-        const cycleSecName = String(row['CICLO SECONDARIO'] || row['ciclo secondario'] || '').trim().toUpperCase();
-
-        const cycleDef = cycleDefName ? cyclesMap.get(cycleDefName) : undefined;
-        const cycleSec = cycleSecName ? cyclesMap.get(cycleSecName) : undefined;
-
-        if (cycleDefName && !cycleDef) {
-            invalidRows.push({ code, reason: `Ciclo Predefinito "${cycleDefName}" non trovato.` });
-            continue;
-        }
-
-        const primaryCycleId = cycleDef?.id || article.workCycleId;
-        const activeCycle = primaryCycleId && primaryCycleId !== 'manual' ? cyclesMap.get([...cyclesMap.keys()].find(k => cyclesMap.get(k)?.id === primaryCycleId) || '') : null;
-        const allowedPhaseIds = activeCycle ? new Set(activeCycle.phaseTemplateIds) : null;
-
-        const secCycleId = cycleSec?.id || article.secondaryWorkCycleId;
-        const activeSecCycle = secCycleId && secCycleId !== 'manual' ? cyclesMap.get([...cyclesMap.keys()].find(k => cyclesMap.get(k)?.id === secCycleId) || '') : null;
-        const allowedSecPhaseIds = activeSecCycle ? new Set(activeSecCycle.phaseTemplateIds) : null;
-
-        // Filtriamo phaseTimes (Default)
-        const phaseTimes: Record<string, ArticlePhaseTime> = {};
-        if (article.phaseTimes) {
-            Object.entries(article.phaseTimes).forEach(([pid, pdata]) => {
-                if (!allowedPhaseIds || allowedPhaseIds.has(pid)) {
-                    phaseTimes[pid] = { ...pdata };
-                }
+            const uniqueJobDocs = new Map<string, admin.firestore.QueryDocumentSnapshot>();
+            jobQueryResults.forEach((snap) => {
+                snap.docs.forEach((d) => uniqueJobDocs.set(d.id, d));
             });
-        }
 
-        // Filtriamo phaseTimesSecondary (Secondario)
-        const phaseTimesSecondary: Record<string, ArticlePhaseTime> = {};
-        if (article.phaseTimesSecondary) {
-            Object.entries(article.phaseTimesSecondary).forEach(([pid, pdata]) => {
-                if (!allowedSecPhaseIds || allowedSecPhaseIds.has(pid)) {
-                    phaseTimesSecondary[pid] = { ...pdata };
+            const eligibleJobs = Array.from(uniqueJobDocs.values()).filter((doc) =>
+                isJobEligibleForArticleSync(doc.data() as JobOrder)
+            );
+
+            if (eligibleJobs.length > 0) {
+                const [updatedArticleSnaps, globalSettings, workCycles, phaseTemplates] = await Promise.all([
+                    articleDocRefs.length > 0 ? adminDb.getAll(...articleDocRefs) : Promise.resolve([]),
+                    getGlobalSettings(),
+                    getWorkCycles(),
+                    getWorkPhaseTemplates(),
+                ]);
+
+                const mergedArticleByKey = new Map<string, Article>();
+                updatedArticleSnaps.forEach((snap) => {
+                    if (!snap.exists) return;
+                    const art = { ...snap.data(), id: snap.id } as Article;
+                    if (art.code) mergedArticleByKey.set(art.code.toUpperCase().trim(), art);
+                    mergedArticleByKey.set(snap.id.toUpperCase().trim(), art);
+                });
+
+                // Raccoglie solo le materie prime necessarie alle distinte coinvolte
+                const neededMatCodes = new Set<string>();
+                mergedArticleByKey.forEach((art) => {
+                    (art.billOfMaterials || []).forEach((b) => {
+                        if (b.component) neededMatCodes.add(b.component.toUpperCase().trim());
+                    });
+                });
+                eligibleJobs.forEach((doc) => {
+                    const job = doc.data() as JobOrder;
+                    (job.billOfMaterials || []).forEach((b) => {
+                        if (b.component) neededMatCodes.add(b.component.toUpperCase().trim());
+                    });
+                });
+
+                const neededMatArr = Array.from(neededMatCodes);
+                const matChunks: string[][] = [];
+                for (let i = 0; i < neededMatArr.length; i += 30) {
+                    matChunks.push(neededMatArr.slice(i, i + 30));
                 }
-            });
-        }
+                const matSnaps = await Promise.all(
+                    matChunks.map((chunk) =>
+                        adminDb
+                            .collection('rawMaterials')
+                            .where('code', 'in', chunk)
+                            .select('code', 'description', 'type', 'unitOfMeasure', 'conversionFactor', 'rapportoKgMt')
+                            .get()
+                    )
+                );
+                const rawMaterials = matSnaps.flatMap((snap) =>
+                    snap.docs.map((d) => ({ ...d.data(), id: d.id, batches: [] } as unknown as RawMaterial))
+                );
 
-        let hasPhaseUpdates = false;
+                const jobUpdates: Array<{ ref: FirebaseFirestore.DocumentReference; data: Record<string, any> }> = [];
 
-        // Cerca colonne dinamiche "TEMPO FASE: NOME_FASE"
-        const rowKeys = Object.keys(row);
-        for (const key of rowKeys) {
-            const upKey = key.toUpperCase().trim();
-            if (upKey.startsWith('TEMPO FASE:')) {
-                const phaseName = upKey.replace('TEMPO FASE:', '').trim();
-                const mappedPhaseId = phasesMap.get(phaseName);
-                if (mappedPhaseId) {
-                    // Aggiorniamo i tempi solo se la fase è nel ciclo attivo (o se siamo in manuale)
-                    if (!allowedPhaseIds || allowedPhaseIds.has(mappedPhaseId)) {
-                        const minutesStr = row[key];
-                        if (minutesStr !== undefined && minutesStr !== null && minutesStr !== '') {
-                            const mins = Number(minutesStr);
-                            if (!isNaN(mins)) {
-                                phaseTimes[mappedPhaseId] = {
-                                    expectedMinutesPerPiece: mins,
-                                    detectedMinutesPerPiece: phaseTimes[mappedPhaseId]?.detectedMinutesPerPiece || 0,
-                                    enabled: true
-                                };
-                                hasPhaseUpdates = true;
-                            }
-                        }
+                eligibleJobs.forEach((doc) => {
+                    const job = doc.data() as JobOrder & {
+                        articleCode?: string;
+                        articolo?: string;
+                        articleId?: string;
+                    };
+                    const candidates = [job.articleCode, job.details, job.articolo, job.articleId]
+                        .map((v) => String(v || '').toUpperCase().trim())
+                        .filter(Boolean);
+
+                    let matchedItem: ValidatedUnifiedArticleItem | undefined;
+                    let matchedArticle: Article | undefined;
+                    for (const key of candidates) {
+                        if (!matchedItem) matchedItem = itemByKey.get(key);
+                        if (!matchedArticle) matchedArticle = mergedArticleByKey.get(key);
                     }
+
+                    if (!matchedItem || !matchedArticle) return;
+
+                    const updatePayload: Record<string, any> = {
+                        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                    };
+
+                    if (matchedItem.bomTouched) {
+                        const syncedBOMRaw = syncJobBOMItems(
+                            job.qta,
+                            job.billOfMaterials || [],
+                            matchedArticle.billOfMaterials || [],
+                            rawMaterials,
+                            globalSettings
+                        );
+
+                        updatePayload.billOfMaterials = syncedBOMRaw.map((item) => ({
+                            ...item,
+                            lunghezzaTaglioMm: item.lunghezzaTaglioMm ?? null,
+                            fabbisognoTotale: item.fabbisognoTotale ?? 0,
+                            fabbisognoNetto: item.fabbisognoNetto ?? item.fabbisognoTotale ?? 0,
+                            pesoStimato: item.pesoStimato ?? 0,
+                            pesoNettoStimato: item.pesoNettoStimato ?? item.pesoStimato ?? 0,
+                            scrapPercentage: item.scrapPercentage ?? null,
+                            note: item.note ?? '',
+                        }));
+                    }
+
+                    if (matchedItem.cycleOrDeptTouched) {
+                        const cycleSync = computeArticleCycleSyncForJob({
+                            job,
+                            article: matchedArticle,
+                            workCycles,
+                            phaseTemplates,
+                        });
+                        updatePayload.phases = cycleSync.phases;
+                        updatePayload.workCycleId = cycleSync.workCycleId;
+                        updatePayload.expectedMinutesDefault = cycleSync.expectedMinutesDefault;
+                        updatePayload.orePreviste = cycleSync.orePreviste;
+                        updatePayload.expectedHours = cycleSync.expectedHours;
+                    }
+
+                    if (Object.keys(updatePayload).length > 1) {
+                        jobUpdates.push({ ref: doc.ref, data: stripUndefinedDeep(updatePayload) });
+                    }
+                });
+
+                for (let i = 0; i < jobUpdates.length; i += FIRESTORE_BATCH_LIMIT) {
+                    const chunk = jobUpdates.slice(i, i + FIRESTORE_BATCH_LIMIT);
+                    const batch = adminDb.batch();
+                    chunk.forEach((u) => batch.update(u.ref, u.data));
+                    await batch.commit();
                 }
             }
+        } catch (syncErr) {
+            console.error('Errore sync commesse post-import unificato articoli:', syncErr);
         }
 
-        const updateObj: Partial<Article> = {
-            id: code,
-            code: code,
-            workCycleId: cycleDef?.id || article.workCycleId,
-            secondaryWorkCycleId: cycleSec?.id || article.secondaryWorkCycleId,
-            phaseTimes: phaseTimes,
-            phaseTimesSecondary: phaseTimesSecondary
+        await invalidateOdlArticleMemoCache();
+        await bumpMrpSyncVersion('jobsBom', 'articles:unifiedImport');
+        revalidatePath('/admin/article-management');
+        revalidatePath('/admin/raw-material-management');
+        revalidatePath('/admin/resource-planning');
+        revalidatePath('/admin/production-console');
+        revalidatePath('/admin/programmazione');
+        revalidatePath('/admin/data-management');
+
+        return {
+            success: true,
+            message: `${validItems.length} articoli importati/aggiornati e commesse attive sincronizzate.`,
         };
-
-        const expectedDef = Number(row['TEMPO PREVISTO CICLO PREDEFINITO'] || row['tempo previsto ciclo predefinito']);
-        if (!isNaN(expectedDef) && expectedDef > 0) updateObj.expectedMinutesDefault = expectedDef;
-
-        const expectedSec = Number(row['TEMPO PREVISTO CICLO SECONDARIO'] || row['tempo previsto ciclo secondario']);
-        if (!isNaN(expectedSec) && expectedSec > 0) updateObj.expectedMinutesSecondary = expectedSec;
-
-        validUpdates.push(updateObj);
+    } catch (error: any) {
+        console.error('Error in commitUnifiedArticlesImport:', error);
+        return {
+            success: false,
+            message: 'Errore durante il commit importazione articoli: ' + (error?.message || 'Errore sconosciuto'),
+        };
     }
-
-    return { validUpdates, invalidRows };
-}
-
-export async function bulkUpdateArticleSettings(updates: Partial<Article>[]) {
-    const batch = adminDb.batch();
-    updates.forEach(upd => {
-        if (upd.id) {
-            const { id, ...data } = upd;
-            // Usiamo update invece di set(..., {merge:true}) per SOSTITUIRE le mappe phaseTimes/phaseTimesSecondary
-            // Questo garantisce che le fasi rimosse dal ciclo spariscano effettivamente da Firestore.
-            batch.update(adminDb.collection('articles').doc(id), data as any);
-        }
-    });
-    await batch.commit();
-    await bumpMrpSyncVersion('jobsBom', 'article-management:bulkUpdateArticleSettings');
-    revalidatePath('/admin/article-management');
-    revalidatePath('/admin/data-management');
-    return { success: true, message: `${updates.length} articoli aggiornati.` };
 }
 
 export async function saveArticleStandardTimes(articleId: string, data: Partial<Article>) {

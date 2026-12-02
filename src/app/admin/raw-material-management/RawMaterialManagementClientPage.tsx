@@ -12,6 +12,7 @@ import { useToast } from '@/hooks/use-toast';
 import { format, parseISO } from 'date-fns';
 import Link from 'next/link';
 import { useAuth } from '@/components/auth/AuthProvider';
+import { useMasterData } from '@/contexts/MasterDataProvider';
 
 import {
   type RawMaterial,
@@ -31,10 +32,15 @@ import {
   getMaterialOrderedDetails,
   type OrderedDetail,
   adjustRawMaterialStock,
+  validateRawMaterialsImport,
   bulkUpdateRawMaterials,
   getBatchesForReturn,
   returnMaterialToBatch
 } from './actions';
+import {
+  buildRawMaterialsTemplateWorkbook,
+  type RawMaterialsValidationReport,
+} from '@/lib/raw-material-import-utils';
 
 import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
@@ -71,6 +77,7 @@ import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from '@/components/ui/textarea';
 import { ScrollArea } from '@/components/ui/scroll-area';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import {
   Boxes,
   PlusCircle,
@@ -90,7 +97,11 @@ import {
   TestTube,
   Save,
   Send,
-  Upload
+  Upload,
+  FileSpreadsheet,
+  XCircle,
+  RefreshCcw,
+  AlertTriangle
 } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { cn, parseRobustDate } from '@/lib/utils';
@@ -310,11 +321,12 @@ export default function RawMaterialManagementClientPage({
   const [isReturnDialogOpen, setIsReturnDialogOpen] = useState(false);
   const [selectedMaterial, setSelectedMaterial] = useState<RawMaterial | null>(null);
   const [materialMovements, setMaterialMovements] = useState<Movement[]>([]);
-  const [isImportPreviewOpen, setIsImportPreviewOpen] = useState(false);
-  const [importedItems, setImportedItems] = useState<any[]>([]);
+  const [importReport, setImportReport] = useState<RawMaterialsValidationReport | null>(null);
   const [isImporting, setIsImporting] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const { user } = useAuth();
+  const { globalSettings: masterGlobalSettings, refreshMasterData } = useMasterData();
+  const effectiveGlobalSettings = masterGlobalSettings ?? globalSettings;
 
   const { toast } = useToast();
 
@@ -468,22 +480,33 @@ export default function RawMaterialManagementClientPage({
                       accept=".xlsx, .xls" 
                       onChange={async (e) => {
                         const file = e.target.files?.[0];
-                        if (!file) return;
+                        if (!file || !user) return;
                         setIsImporting(true);
                         try {
                           const buffer = await file.arrayBuffer();
                           const workbook = XLSX.read(buffer, { type: 'array' });
-                          const json = XLSX.utils.sheet_to_json(workbook.Sheets[workbook.SheetNames[0]]);
-                          setImportedItems(json);
-                          setIsImportPreviewOpen(true);
+                          const json = XLSX.utils.sheet_to_json(workbook.Sheets[workbook.SheetNames[0]], { raw: true, defval: '' }) as Record<string, any>[];
+                          const report = await validateRawMaterialsImport(json, user.uid);
+                          setImportReport(report);
                         } catch (err) {
-                          toast({ variant: 'destructive', title: 'Errore', description: 'Impossibile leggere il file Excel.' });
+                          toast({ variant: 'destructive', title: 'Errore', description: 'Impossibile validare il file Excel.' });
                         } finally {
                           setIsImporting(false);
                           if (fileInputRef.current) fileInputRef.current.value = '';
                         }
                       }}
                     />
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => {
+                        const wb = buildRawMaterialsTemplateWorkbook(effectiveGlobalSettings);
+                        XLSX.writeFile(wb, 'Template_Import_Materie_Prime.xlsx');
+                      }}
+                    >
+                      <FileSpreadsheet className="mr-2 h-4 w-4" />
+                      Scarica Template Excel
+                    </Button>
                     <Button variant="outline" size="sm" onClick={() => fileInputRef.current?.click()} disabled={isImporting}>
                       {isImporting ? <Loader2 className="mr-2 h-3 w-4 animate-spin" /> : <Upload className="mr-2 h-3 w-4" />}
                       Importa Excel
@@ -734,67 +757,138 @@ export default function RawMaterialManagementClientPage({
         </DialogContent>
       </Dialog>
 
-      <Dialog open={isImportPreviewOpen} onOpenChange={setIsImportPreviewOpen}>
+      <Dialog open={!!importReport} onOpenChange={(o) => !o && setImportReport(null)}>
         <DialogContent className="max-w-4xl max-h-[90vh] flex flex-col">
           <DialogHeader>
-            <DialogTitle>Anteprima Importazione Materie Prime</DialogTitle>
+            <DialogTitle className="flex items-center gap-2">
+              <Boxes className="h-5 w-5 text-primary" />
+              Anteprima Validazione Import Materie Prime
+            </DialogTitle>
             <DialogDescription>
-              Verranno importati o aggiornati {importedItems.length} elementi. Verifica la corrispondenza delle colonne.
+              Verifica nuovi inserimenti, aggiornamenti ed eventuali errori bloccanti prima di scrivere su Firestore.
             </DialogDescription>
           </DialogHeader>
-          <div className="flex-1 overflow-hidden border rounded-md my-4">
-            <ScrollArea className="h-full">
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>CODICE</TableHead>
-                    <TableHead>DESCRIZIONE</TableHead>
-                    <TableHead>TIPO</TableHead>
-                    <TableHead>UOM</TableHead>
-                    <TableHead className="text-right">RAPPORTO KG/MT (o PZ)</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {importedItems.slice(0, 100).map((item, idx) => (
-                    <TableRow key={idx}>
-                      <TableCell className="font-bold">{item.CODICE || item.Codice || item.codice || '??'}</TableCell>
-                      <TableCell className="text-xs truncate max-w-[200px]">{item.DESCRIZIONE || item.Descrizione || item.descrizione}</TableCell>
-                      <TableCell>{item.TIPO || item.Tipo || item.tipo}</TableCell>
-                      <TableCell>{item.UOM || item.uom}</TableCell>
-                      <TableCell className="text-right font-mono">
-                        {item['RAPPORTO KG/MT'] || item['Rapporto KG/MT'] || item['KG/MT'] || item['KG/PZ'] || 0}
-                      </TableCell>
-                    </TableRow>
-                  ))}
-                  {importedItems.length > 100 && (
+          <Tabs defaultValue={importReport?.invalidMaterials.length ? 'errors' : 'new'} className="flex-1 overflow-hidden flex flex-col mt-2">
+            <TabsList className="grid w-full grid-cols-3">
+              <TabsTrigger value="new">
+                <PlusCircle className="h-4 w-4 text-green-500 mr-2" /> Nuovi ({importReport?.newMaterials.length || 0})
+              </TabsTrigger>
+              <TabsTrigger value="update">
+                <RefreshCcw className="h-4 w-4 text-blue-500 mr-2" /> Aggiornati ({importReport?.updatedMaterials.length || 0})
+              </TabsTrigger>
+              <TabsTrigger value="errors">
+                <XCircle className="h-4 w-4 text-destructive mr-2" /> Errori ({importReport?.invalidMaterials.length || 0})
+              </TabsTrigger>
+            </TabsList>
+
+            <TabsContent value="new" className="flex-1 overflow-hidden pt-3">
+              <ScrollArea className="h-[380px] border rounded-md p-2">
+                <Table>
+                  <TableHeader>
                     <TableRow>
-                      <TableCell colSpan={5} className="text-center text-muted-foreground italic">
-                        ... e altri {importedItems.length - 100} elementi.
-                      </TableCell>
+                      <TableHead>Codice</TableHead>
+                      <TableHead>Descrizione</TableHead>
+                      <TableHead>Tipo</TableHead>
+                      <TableHead>UOM</TableHead>
+                      <TableHead className="text-right">Rapporto</TableHead>
+                      <TableHead className="text-right">Sottoscorta / Lotto / GG</TableHead>
                     </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {importReport?.newMaterials.map((item, idx) => (
+                      <TableRow key={idx}>
+                        <TableCell className="font-mono font-bold">{item.code}</TableCell>
+                        <TableCell className="text-xs max-w-[180px] truncate">{item.data.description}</TableCell>
+                        <TableCell><Badge variant="secondary" className="text-[10px]">{item.data.type}</Badge></TableCell>
+                        <TableCell className="uppercase text-xs">{item.data.unitOfMeasure}</TableCell>
+                        <TableCell className="text-right font-mono text-xs">{item.data.rapportoKgMt ?? '-'}</TableCell>
+                        <TableCell className="text-right font-mono text-xs">
+                          {item.data.minStockLevel ?? '-'} / {item.data.reorderLot ?? '-'} / {item.data.leadTimeDays ?? '-'}
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </ScrollArea>
+            </TabsContent>
+
+            <TabsContent value="update" className="flex-1 overflow-hidden pt-3">
+              <ScrollArea className="h-[380px] border rounded-md p-2">
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>Codice</TableHead>
+                      <TableHead>Tipo / UOM</TableHead>
+                      <TableHead className="text-right">Rapporto</TableHead>
+                      <TableHead className="text-right">Sottoscorta / Lotto / GG</TableHead>
+                      <TableHead>Ricalcolo Stock</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {importReport?.updatedMaterials.map((item, idx) => (
+                      <TableRow key={idx} className="bg-blue-500/5">
+                        <TableCell className="font-mono font-bold text-blue-700">{item.code}</TableCell>
+                        <TableCell className="text-xs">
+                          <Badge variant="outline" className="mr-1 text-[10px]">{item.data.type}</Badge>
+                          <span className="uppercase">{item.data.unitOfMeasure}</span>
+                        </TableCell>
+                        <TableCell className="text-right font-mono text-xs">{item.data.rapportoKgMt ?? '-'}</TableCell>
+                        <TableCell className="text-right font-mono text-xs">
+                          {item.data.minStockLevel ?? '-'} / {item.data.reorderLot ?? '-'} / {item.data.leadTimeDays ?? '-'}
+                        </TableCell>
+                        <TableCell className="text-xs">
+                          {item.needsStockRecalc ? (
+                            <Badge variant="outline" className="text-[10px] border-amber-500 text-amber-700">Sì (UOM/Fattore)</Badge>
+                          ) : (
+                            <span className="text-muted-foreground">No (Invariato)</span>
+                          )}
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </ScrollArea>
+            </TabsContent>
+
+            <TabsContent value="errors" className="flex-1 overflow-hidden pt-3">
+              <ScrollArea className="h-[380px] border rounded-md p-2">
+                <div className="space-y-2">
+                  {importReport?.invalidMaterials.map((err, idx) => (
+                    <div key={idx} className="p-3 border-l-4 border-destructive bg-destructive/5">
+                      <p className="font-bold text-destructive font-mono text-xs">Riga {err.rowNumber} — {err.code}</p>
+                      <ul className="text-xs mt-1 space-y-0.5">
+                        {err.errors.map((e, eIdx) => <li key={eIdx}>• {e}</li>)}
+                      </ul>
+                    </div>
+                  ))}
+                  {!importReport?.invalidMaterials.length && (
+                    <p className="text-sm text-muted-foreground text-center py-8">Nessun errore rilevato.</p>
                   )}
-                </TableBody>
-              </Table>
-            </ScrollArea>
-          </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setIsImportPreviewOpen(false)}>Annulla</Button>
-            <Button 
+                </div>
+              </ScrollArea>
+            </TabsContent>
+          </Tabs>
+          <DialogFooter className="pt-4 border-t">
+            <Button variant="outline" onClick={() => setImportReport(null)}>Annulla</Button>
+            <Button
               onClick={async () => {
-                if (!user) return;
+                if (!user || !importReport) return;
+                const validItems = [...importReport.newMaterials, ...importReport.updatedMaterials];
+                if (validItems.length === 0) return;
                 setIsPending(true);
-                const res = await bulkUpdateRawMaterials(importedItems, user.uid);
-                toast({ title: res.message, variant: res.success ? 'default' : 'destructive' });
+                const res = await bulkUpdateRawMaterials(validItems, user.uid);
+                toast({ title: res.success ? 'Importazione Completata' : 'Errore', description: res.message, variant: res.success ? 'default' : 'destructive' });
                 if (res.success) {
-                  setIsImportPreviewOpen(false);
-                  refreshData();
+                  setImportReport(null);
+                  await Promise.all([refreshData(), refreshMasterData()]);
                 }
                 setIsPending(false);
               }}
-              disabled={isPending}
+              disabled={isPending || (!importReport?.newMaterials.length && !importReport?.updatedMaterials.length)}
+              className="bg-green-600 hover:bg-green-700 text-white"
             >
               {isPending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Save className="mr-2 h-4 w-4" />}
-              Conferma Importazione
+              Conferma Importazione ({(importReport?.newMaterials.length || 0) + (importReport?.updatedMaterials.length || 0)} validi)
             </Button>
           </DialogFooter>
         </DialogContent>
