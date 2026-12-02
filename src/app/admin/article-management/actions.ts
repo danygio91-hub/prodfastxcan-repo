@@ -368,11 +368,9 @@ export async function deleteArticle(id: string): Promise<{ success: boolean; mes
 }
 
 export async function getArticleImportTemplateData() {
-    const [deptsSnap, cyclesSnap, phaseTemplates, globalSettings] = await Promise.all([
+    const [deptsSnap, cyclesSnap] = await Promise.all([
         adminDb.collection('departments').get(),
         adminDb.collection('workCycles').orderBy('name').get(),
-        getWorkPhaseTemplates(),
-        getGlobalSettings(),
     ]);
 
     const departments = deptsSnap.docs.map(d => ({ ...d.data(), id: d.id }));
@@ -381,8 +379,6 @@ export async function getArticleImportTemplateData() {
     return JSON.parse(JSON.stringify({
         departments,
         workCycles,
-        phaseTemplates,
-        globalSettings,
     }));
 }
 
@@ -394,7 +390,6 @@ export async function validateUnifiedArticlesImport(
     const articleCodesSet = new Set<string>();
     parsed.articleRows.forEach(r => r.articleCode && articleCodesSet.add(r.articleCode));
     parsed.bomRows.forEach(r => r.articleCode && articleCodesSet.add(r.articleCode));
-    parsed.phaseRows.forEach(r => r.articleCode && articleCodesSet.add(r.articleCode));
 
     const componentCodesSet = new Set<string>();
     parsed.bomRows.forEach(r => r.componentCode && componentCodesSet.add(r.componentCode));
@@ -417,7 +412,6 @@ export async function validateUnifiedArticlesImport(
         materialQuerySnaps,
         deptsSnap,
         cyclesSnap,
-        phaseTemplates,
         globalSettings,
     ] = await Promise.all([
         Promise.all(
@@ -434,7 +428,6 @@ export async function validateUnifiedArticlesImport(
         ),
         adminDb.collection('departments').get(),
         adminDb.collection('workCycles').orderBy('name').get(),
-        getWorkPhaseTemplates(),
         getGlobalSettings(),
     ]);
 
@@ -471,7 +464,6 @@ export async function validateUnifiedArticlesImport(
         rawMaterials,
         departments,
         workCycles,
-        phaseTemplates,
         globalSettings,
     });
 
@@ -509,7 +501,7 @@ export async function commitUnifiedArticlesImport(
                 if (item.isNew) {
                     batch.set(docRef, cleanPayload, { merge: true });
                 } else {
-                    // batch.update sostituisce esattamente i campi modificati (es. phaseTimes completo) preservando quelli non toccati
+                    // batch.update sostituisce esattamente i campi modificati preservando BOM o phaseTimes non toccati
                     batch.update(docRef, cleanPayload);
                 }
             });

@@ -86,8 +86,7 @@ interface ArticleManagementClientPageProps {
 const SECTION_BADGE_LABELS: Record<string, string> = {
   BOM: 'BOM',
   REPARTO: 'Reparto',
-  CICLI_TEMPI: 'Cicli/Tempi',
-  IMBALLO_NOTE: 'Imballo/Note',
+  CICLI_TEMPI: 'Ciclo/Tempo',
 };
 
 export default function ArticleManagementClientPage({
@@ -319,10 +318,10 @@ export default function ArticleManagementClientPage({
     try {
       const catalogs = await getArticleImportTemplateData();
       const wb = buildUnifiedArticlesTemplateWorkbook(catalogs);
-      XLSX.writeFile(wb, "template_import_articoli_unificato.xlsx");
+      XLSX.writeFile(wb, "template_import_articoli.xlsx");
       toast({
         title: "Template Articoli Scaricato",
-        description: "Include i fogli Articoli_Cicli, Distinta_Base_BOM, Tempi_Fasi e Legenda_Valori_Validi.",
+        description: "Include i 2 fogli essenziali: Articoli e Distinta_Base_BOM.",
       });
     } catch {
       toast({ variant: "destructive", title: "Errore", description: "Impossibile generare il template articoli." });
@@ -336,7 +335,7 @@ export default function ArticleManagementClientPage({
     if (!file) return;
 
     setIsImportingUnified(true);
-    toast({ title: "Analisi File Articoli...", description: "Validazione fogli BOM, reparti, cicli e tempi in corso." });
+    toast({ title: "Analisi File Articoli...", description: "Validazione fogli Articoli e Distinta_Base_BOM in corso." });
 
     try {
       const data = await file.arrayBuffer();
@@ -637,9 +636,9 @@ export default function ArticleManagementClientPage({
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
               <ClipboardList className="h-6 w-6 text-primary" />
-              Analisi Importazione Unificata Articoli
+              Analisi Importazione Articoli
               {importReport?.detectedFormat === 'legacy_bom_flat' && (
-                <Badge variant="secondary" className="text-xs ml-2">Modalità BOM Flat Retrocompatibile</Badge>
+                <Badge variant="secondary" className="text-xs ml-2">Modalità BOM Flat</Badge>
               )}
             </DialogTitle>
           </DialogHeader>
