@@ -152,17 +152,27 @@ const GROUP_STATUS_BADGE: Record<OrderGroupStatus, { label: string; className: s
   },
 };
 
-export default function PurchaseOrderManagementClientPage({ 
+export interface PurchaseOrderManagementClientPageProps {
+  initialOrders: PurchaseOrder[];
+  rawMaterials: RawMaterial[];
+  embedded?: boolean;
+  onOrdersChanged?: () => void;
+}
+
+export default function PurchaseOrderManagementClientPage({
   initialOrders,
-  rawMaterials
-}: { 
-  initialOrders: PurchaseOrder[],
-  rawMaterials: RawMaterial[]
-}) {
+  rawMaterials,
+  embedded = false,
+  onOrdersChanged,
+}: PurchaseOrderManagementClientPageProps) {
   const searchParams = useSearchParams();
-  const materialCodeParam = searchParams.get('materialCode');
+  const materialCodeParam = embedded ? null : searchParams.get('materialCode');
   
   const [orders, setOrders] = useState<PurchaseOrder[]>(initialOrders);
+
+  useEffect(() => {
+    setOrders(initialOrders);
+  }, [initialOrders]);
   const [searchTerm, setSearchTerm] = useState(materialCodeParam || '');
   const [isImporting, setIsImporting] = useState(false);
   const [isDialogOpen, setIsDialogOpen] = useState(false);
@@ -706,6 +716,7 @@ export default function PurchaseOrderManagementClientPage({
         toast({ title: "Importazione Riuscita", description: result.message });
         const updated = await getPurchaseOrders();
         setOrders(updated);
+        onOrdersChanged?.();
       } else {
         toast({ variant: 'destructive', title: "Errore", description: result.message });
       }
@@ -751,6 +762,7 @@ export default function PurchaseOrderManagementClientPage({
       setOrders(updated);
       setIsDialogOpen(false);
       form.reset();
+      onOrdersChanged?.();
     } else {
       toast({ variant: "destructive", title: "Errore", description: result.message });
     }
@@ -764,6 +776,7 @@ export default function PurchaseOrderManagementClientPage({
           toast({ title: "Ordine Eliminato", description: res.message });
           const cleanTarget = normalizeOrderNumber(orderNumber);
           setOrders(prev => prev.filter(o => !(normalizeOrderNumber(o.orderNumber) === cleanTarget && resolvePurchaseOrderYear(o) === orderYear)));
+          onOrdersChanged?.();
       } else {
           toast({ variant: "destructive", title: "Errore", description: res.message });
       }
@@ -776,6 +789,7 @@ export default function PurchaseOrderManagementClientPage({
           toast({ title: "Riga chiusa" });
           const updated = await getPurchaseOrders();
           setOrders(updated);
+          onOrdersChanged?.();
       } else {
           toast({ variant: "destructive", title: "Errore", description: res.message });
       }
@@ -937,206 +951,248 @@ export default function PurchaseOrderManagementClientPage({
     );
   };
 
-  return (
-    <div className="space-y-6">
-      <header className="flex flex-col sm:flex-row justify-between items-start gap-4">
-        <div>
-          <h1 className="text-3xl font-bold font-headline flex items-center gap-3">
-            <Truck className="h-8 w-8 text-primary" /> Ordini Fornitore
-          </h1>
-        </div>
-        <div className="flex items-center gap-2 pt-2 flex-wrap">
-          <input type="file" ref={fileInputRef} onChange={handleFileChange} accept=".xlsx, .xls" className="hidden" />
-          <Button onClick={() => fileInputRef.current?.click()} variant="outline" size="sm" disabled={isImporting}>
-            {isImporting ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Upload className="mr-2 h-4 w-4" />}
-            Importa Excel
-          </Button>
-          <Button size="sm" onClick={() => handleOpenDialog()}>
-            <PlusCircle className="mr-2 h-4 w-4" /> Nuovo Ordine
-          </Button>
-        </div>
-      </header>
+  const searchInputNode = (
+    <div className={cn("relative", embedded ? "w-full sm:w-72" : "w-full md:w-72")}>
+      <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
+      <Input
+        placeholder="Cerca N° ordine, fornitore, materiale..."
+        className="pl-9 pr-8 h-9"
+        value={searchTerm}
+        onChange={(e) => setSearchTerm(e.target.value)}
+      />
+      {searchTerm && (
+        <button
+          type="button"
+          onClick={() => setSearchTerm('')}
+          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+          title="Pulisci ricerca"
+        >
+          <X className="h-3.5 w-3.5" />
+        </button>
+      )}
+    </div>
+  );
 
-      <Card>
-        <CardHeader>
-          <div className="flex flex-col md:flex-row justify-between items-center gap-4">
-            <div>
-              <CardTitle>Riepilogo Ordini Raggruppati</CardTitle>
-              <CardDescription>Visualizza e gestisci gli ordini completi per fornitore e anno.</CardDescription>
+  const actionButtonsNode = (
+    <div className={cn("flex items-center gap-2 flex-wrap", !embedded && "pt-2")}>
+      <input type="file" ref={fileInputRef} onChange={handleFileChange} accept=".xlsx, .xls" className="hidden" />
+      <Button onClick={() => fileInputRef.current?.click()} variant="outline" size="sm" disabled={isImporting}>
+        {isImporting ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Upload className="mr-2 h-4 w-4" />}
+        Importa Excel
+      </Button>
+      <Button size="sm" onClick={() => handleOpenDialog()}>
+        <PlusCircle className="mr-2 h-4 w-4" /> Nuovo Ordine
+      </Button>
+    </div>
+  );
+
+  const openListBody = displayedOpenGroups.length > 0 ? (
+    renderOrderAccordionList(displayedOpenGroups)
+  ) : (
+    <div className="flex flex-col items-center justify-center py-16 text-center text-muted-foreground space-y-4">
+      <Package2 className="h-14 w-14 opacity-20" />
+      <p>Nessun ordine aperto trovato con i filtri correnti.</p>
+      {openStatusFilter !== 'all' && matchingOpenGroups.length > 0 && (
+        <Button type="button" variant="outline" size="sm" onClick={() => setOpenStatusFilter('all')}>
+          Mostra tutti gli ordini aperti ({matchingOpenGroups.length})
+        </Button>
+      )}
+      {matchingReceivedGroups.length > 0 && (
+        <div className="flex items-center gap-3 rounded-lg border bg-muted/40 px-4 py-3 text-sm text-foreground">
+          <span>
+            Trovati <strong>{matchingReceivedGroups.length}</strong> ordini in <strong>Evasi / Ricevuti</strong>
+          </span>
+          <Button type="button" size="sm" onClick={() => setActiveTab('received')}>
+            Apri scheda <ArrowRight className="ml-1.5 h-4 w-4" />
+          </Button>
+        </div>
+      )}
+    </div>
+  );
+
+  const receivedListBody = displayedReceivedGroups.length > 0 ? (
+    renderOrderAccordionList(displayedReceivedGroups)
+  ) : (
+    <div className="flex flex-col items-center justify-center py-16 text-center text-muted-foreground space-y-4">
+      <Package2 className="h-14 w-14 opacity-20" />
+      <p>Nessun ordine evaso/ricevuto trovato con i filtri correnti.</p>
+      {receivedYearFilter !== 'all' && matchingReceivedGroups.length > 0 && (
+        <Button type="button" variant="outline" size="sm" onClick={() => setReceivedYearFilter('all')}>
+          Mostra tutti gli anni ({matchingReceivedGroups.length})
+        </Button>
+      )}
+      {matchingOpenGroups.length > 0 && (
+        <div className="flex items-center gap-3 rounded-lg border bg-muted/40 px-4 py-3 text-sm text-foreground">
+          <span>
+            Trovati <strong>{matchingOpenGroups.length}</strong> ordini in <strong>Ordini Aperti</strong>
+          </span>
+          <Button type="button" size="sm" onClick={() => setActiveTab('open')}>
+            Apri scheda <ArrowRight className="ml-1.5 h-4 w-4" />
+          </Button>
+        </div>
+      )}
+    </div>
+  );
+
+  const tabsContentNode = (
+    <Tabs
+      value={activeTab}
+      onValueChange={(v) => setActiveTab(v as 'open' | 'received')}
+      className={cn(embedded ? "flex-1 min-h-0 flex flex-col gap-3" : "space-y-4")}
+    >
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 shrink-0">
+        <TabsList className="w-full lg:w-auto grid grid-cols-2 lg:inline-flex">
+          <TabsTrigger value="open" className="gap-2">
+            <span>Ordini Aperti</span>
+            <Badge variant="secondary" className="font-mono text-xs px-1.5 py-0">
+              {matchingOpenGroups.length}
+            </Badge>
+          </TabsTrigger>
+          <TabsTrigger value="received" className="gap-2">
+            <span>Evasi / Ricevuti</span>
+            <Badge variant="secondary" className="font-mono text-xs px-1.5 py-0">
+              {matchingReceivedGroups.length}
+            </Badge>
+          </TabsTrigger>
+        </TabsList>
+
+        {activeTab === 'open' ? (
+          <div className="flex flex-wrap items-center gap-2 justify-between lg:justify-end">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button
+                type="button"
+                size="sm"
+                variant={openStatusFilter === 'all' ? 'default' : 'outline'}
+                onClick={() => setOpenStatusFilter('all')}
+                className="h-8 text-xs"
+              >
+                Tutti ({openStatusCounts.total})
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant={openStatusFilter === 'late' ? 'destructive' : 'outline'}
+                onClick={() => setOpenStatusFilter('late')}
+                className={cn("h-8 text-xs", openStatusFilter !== 'late' && openStatusCounts.late > 0 && "border-red-300 text-red-700 hover:bg-red-50 dark:text-red-400")}
+              >
+                In Ritardo ({openStatusCounts.late})
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant={openStatusFilter === 'partial' ? 'default' : 'outline'}
+                onClick={() => setOpenStatusFilter('partial')}
+                className={cn("h-8 text-xs", openStatusFilter === 'partial' ? "bg-amber-500 hover:bg-amber-600 text-white" : (openStatusCounts.partial > 0 && "border-amber-300 text-amber-700 hover:bg-amber-50 dark:text-amber-400"))}
+              >
+                Parziali ({openStatusCounts.partial})
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant={openStatusFilter === 'pending' ? 'default' : 'outline'}
+                onClick={() => setOpenStatusFilter('pending')}
+                className={cn("h-8 text-xs", openStatusFilter === 'pending' && "bg-blue-600 hover:bg-blue-700 text-white")}
+              >
+                In Attesa ({openStatusCounts.pending})
+              </Button>
             </div>
-            <div className="relative w-full md:w-72">
-              <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
-              <Input
-                placeholder="Cerca N° ordine, fornitore, materiale..."
-                className="pl-9 pr-8"
-                value={searchTerm}
-                onChange={(e) => setSearchTerm(e.target.value)}
-              />
-              {searchTerm && (
-                <button
-                  type="button"
-                  onClick={() => setSearchTerm('')}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
-                  title="Pulisci ricerca"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              )}
-            </div>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setOpenSortDirection(prev => prev === 'asc' ? 'desc' : 'asc')}
+              className="h-8 text-xs whitespace-nowrap"
+            >
+              <ArrowUpDown className="mr-1.5 h-3.5 w-3.5" />
+              Scadenza {openSortDirection === 'asc' ? '↑' : '↓'}
+            </Button>
           </div>
-        </CardHeader>
-        <CardContent>
-          <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as 'open' | 'received')} className="space-y-4">
-            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-              <TabsList className="w-full lg:w-auto grid grid-cols-2 lg:inline-flex">
-                <TabsTrigger value="open" className="gap-2">
-                  <span>Ordini Aperti</span>
-                  <Badge variant="secondary" className="font-mono text-xs px-1.5 py-0">
-                    {matchingOpenGroups.length}
-                  </Badge>
-                </TabsTrigger>
-                <TabsTrigger value="received" className="gap-2">
-                  <span>Evasi / Ricevuti</span>
-                  <Badge variant="secondary" className="font-mono text-xs px-1.5 py-0">
-                    {matchingReceivedGroups.length}
-                  </Badge>
-                </TabsTrigger>
-              </TabsList>
+        ) : (
+          <div className="flex flex-wrap items-center gap-2 justify-end">
+            <Select value={receivedYearFilter} onValueChange={setReceivedYearFilter}>
+              <SelectTrigger className="w-[150px] h-8 text-xs">
+                <SelectValue placeholder="Tutti gli anni" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">Tutti gli anni</SelectItem>
+                {availableReceivedYears.map((yr) => (
+                  <SelectItem key={yr} value={String(yr)}>{yr}</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setReceivedSortDirection(prev => prev === 'desc' ? 'asc' : 'desc')}
+              className="h-8 text-xs whitespace-nowrap"
+            >
+              <ArrowUpDown className="mr-1.5 h-3.5 w-3.5" />
+              Data {receivedSortDirection === 'desc' ? '↓' : '↑'}
+            </Button>
+          </div>
+        )}
+      </div>
 
-              {activeTab === 'open' ? (
-                <div className="flex flex-wrap items-center gap-2 justify-between lg:justify-end">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant={openStatusFilter === 'all' ? 'default' : 'outline'}
-                      onClick={() => setOpenStatusFilter('all')}
-                      className="h-8 text-xs"
-                    >
-                      Tutti ({openStatusCounts.total})
-                    </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant={openStatusFilter === 'late' ? 'destructive' : 'outline'}
-                      onClick={() => setOpenStatusFilter('late')}
-                      className={cn("h-8 text-xs", openStatusFilter !== 'late' && openStatusCounts.late > 0 && "border-red-300 text-red-700 hover:bg-red-50 dark:text-red-400")}
-                    >
-                      In Ritardo ({openStatusCounts.late})
-                    </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant={openStatusFilter === 'partial' ? 'default' : 'outline'}
-                      onClick={() => setOpenStatusFilter('partial')}
-                      className={cn("h-8 text-xs", openStatusFilter === 'partial' ? "bg-amber-500 hover:bg-amber-600 text-white" : (openStatusCounts.partial > 0 && "border-amber-300 text-amber-700 hover:bg-amber-50 dark:text-amber-400"))}
-                    >
-                      Parziali ({openStatusCounts.partial})
-                    </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant={openStatusFilter === 'pending' ? 'default' : 'outline'}
-                      onClick={() => setOpenStatusFilter('pending')}
-                      className={cn("h-8 text-xs", openStatusFilter === 'pending' && "bg-blue-600 hover:bg-blue-700 text-white")}
-                    >
-                      In Attesa ({openStatusCounts.pending})
-                    </Button>
-                  </div>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={() => setOpenSortDirection(prev => prev === 'asc' ? 'desc' : 'asc')}
-                    className="h-8 text-xs whitespace-nowrap"
-                  >
-                    <ArrowUpDown className="mr-1.5 h-3.5 w-3.5" />
-                    Scadenza {openSortDirection === 'asc' ? '↑' : '↓'}
-                  </Button>
-                </div>
-              ) : (
-                <div className="flex flex-wrap items-center gap-2 justify-end">
-                  <Select value={receivedYearFilter} onValueChange={setReceivedYearFilter}>
-                    <SelectTrigger className="w-[150px] h-8 text-xs">
-                      <SelectValue placeholder="Tutti gli anni" />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="all">Tutti gli anni</SelectItem>
-                      {availableReceivedYears.map((yr) => (
-                        <SelectItem key={yr} value={String(yr)}>{yr}</SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={() => setReceivedSortDirection(prev => prev === 'desc' ? 'asc' : 'desc')}
-                    className="h-8 text-xs whitespace-nowrap"
-                  >
-                    <ArrowUpDown className="mr-1.5 h-3.5 w-3.5" />
-                    Data {receivedSortDirection === 'desc' ? '↓' : '↑'}
-                  </Button>
-                </div>
-              )}
+      <TabsContent
+        value="open"
+        className={cn("mt-0", embedded && "flex-1 min-h-0 overflow-y-auto pr-2")}
+      >
+        {embedded ? openListBody : (
+          <ScrollArea className="h-[600px] pr-4">
+            {openListBody}
+          </ScrollArea>
+        )}
+      </TabsContent>
+
+      <TabsContent
+        value="received"
+        className={cn("mt-0", embedded && "flex-1 min-h-0 overflow-y-auto pr-2")}
+      >
+        {embedded ? receivedListBody : (
+          <ScrollArea className="h-[600px] pr-4">
+            {receivedListBody}
+          </ScrollArea>
+        )}
+      </TabsContent>
+    </Tabs>
+  );
+
+  return (
+    <div className={cn(embedded ? "flex flex-col h-full min-h-0 p-4 gap-3 overflow-hidden" : "space-y-6")}>
+      {embedded ? (
+        <>
+          <div className="shrink-0 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2.5 pb-1 border-b">
+            {searchInputNode}
+            {actionButtonsNode}
+          </div>
+          {tabsContentNode}
+        </>
+      ) : (
+        <>
+          <header className="flex flex-col sm:flex-row justify-between items-start gap-4">
+            <div>
+              <h1 className="text-3xl font-bold font-headline flex items-center gap-3">
+                <Truck className="h-8 w-8 text-primary" /> Ordini Fornitore
+              </h1>
             </div>
+            {actionButtonsNode}
+          </header>
 
-            <TabsContent value="open" className="mt-0">
-              <ScrollArea className="h-[600px] pr-4">
-                {displayedOpenGroups.length > 0 ? (
-                  renderOrderAccordionList(displayedOpenGroups)
-                ) : (
-                  <div className="flex flex-col items-center justify-center py-16 text-center text-muted-foreground space-y-4">
-                    <Package2 className="h-14 w-14 opacity-20" />
-                    <p>Nessun ordine aperto trovato con i filtri correnti.</p>
-                    {openStatusFilter !== 'all' && matchingOpenGroups.length > 0 && (
-                      <Button type="button" variant="outline" size="sm" onClick={() => setOpenStatusFilter('all')}>
-                        Mostra tutti gli ordini aperti ({matchingOpenGroups.length})
-                      </Button>
-                    )}
-                    {matchingReceivedGroups.length > 0 && (
-                      <div className="flex items-center gap-3 rounded-lg border bg-muted/40 px-4 py-3 text-sm text-foreground">
-                        <span>
-                          Trovati <strong>{matchingReceivedGroups.length}</strong> ordini in <strong>Evasi / Ricevuti</strong>
-                        </span>
-                        <Button type="button" size="sm" onClick={() => setActiveTab('received')}>
-                          Apri scheda <ArrowRight className="ml-1.5 h-4 w-4" />
-                        </Button>
-                      </div>
-                    )}
-                  </div>
-                )}
-              </ScrollArea>
-            </TabsContent>
-
-            <TabsContent value="received" className="mt-0">
-              <ScrollArea className="h-[600px] pr-4">
-                {displayedReceivedGroups.length > 0 ? (
-                  renderOrderAccordionList(displayedReceivedGroups)
-                ) : (
-                  <div className="flex flex-col items-center justify-center py-16 text-center text-muted-foreground space-y-4">
-                    <Package2 className="h-14 w-14 opacity-20" />
-                    <p>Nessun ordine evaso/ricevuto trovato con i filtri correnti.</p>
-                    {receivedYearFilter !== 'all' && matchingReceivedGroups.length > 0 && (
-                      <Button type="button" variant="outline" size="sm" onClick={() => setReceivedYearFilter('all')}>
-                        Mostra tutti gli anni ({matchingReceivedGroups.length})
-                      </Button>
-                    )}
-                    {matchingOpenGroups.length > 0 && (
-                      <div className="flex items-center gap-3 rounded-lg border bg-muted/40 px-4 py-3 text-sm text-foreground">
-                        <span>
-                          Trovati <strong>{matchingOpenGroups.length}</strong> ordini in <strong>Ordini Aperti</strong>
-                        </span>
-                        <Button type="button" size="sm" onClick={() => setActiveTab('open')}>
-                          Apri scheda <ArrowRight className="ml-1.5 h-4 w-4" />
-                        </Button>
-                      </div>
-                    )}
-                  </div>
-                )}
-              </ScrollArea>
-            </TabsContent>
-          </Tabs>
-        </CardContent>
-      </Card>
+          <Card>
+            <CardHeader>
+              <div className="flex flex-col md:flex-row justify-between items-center gap-4">
+                <div>
+                  <CardTitle>Riepilogo Ordini Raggruppati</CardTitle>
+                  <CardDescription>Visualizza e gestisci gli ordini completi per fornitore e anno.</CardDescription>
+                </div>
+                {searchInputNode}
+              </div>
+            </CardHeader>
+            <CardContent>
+              {tabsContentNode}
+            </CardContent>
+          </Card>
+        </>
+      )}
 
       <Dialog open={isDialogOpen} onOpenChange={setIsDialogOpen}>
         <DialogContent className="max-w-4xl h-[90vh] max-h-[90vh] flex flex-col p-6 overflow-hidden">

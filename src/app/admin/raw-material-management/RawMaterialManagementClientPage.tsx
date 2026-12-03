@@ -10,8 +10,9 @@ import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { useToast } from '@/hooks/use-toast';
 import { format, parseISO } from 'date-fns';
-import Link from 'next/link';
 import { useAuth } from '@/components/auth/AuthProvider';
+import { getMaterialTypeBadgeClasses, getMaterialTypeDotClasses } from '@/lib/material-type-colors';
+import PurchaseOrderDrawer from '@/components/admin/PurchaseOrderDrawer';
 import { useMasterData } from '@/contexts/MasterDataProvider';
 
 import {
@@ -302,6 +303,7 @@ export default function RawMaterialManagementClientPage({
   const [searchTerm, setSearchTerm] = useState(codeFromUrl || '');
   const debouncedSearchTerm = useDebounce(searchTerm, 600);
   const [selectedTypeFilter, setSelectedTypeFilter] = useState<string>('ALL');
+  const [isOrdersDrawerOpen, setIsOrdersDrawerOpen] = useState(false);
 
   const [isPending, setIsPending] = useState(false);
   const [isCommitmentDialogOpen, setIsCommitmentDialogOpen] = useState(false);
@@ -436,6 +438,22 @@ export default function RawMaterialManagementClientPage({
       }
     }
   }, [debouncedSearchTerm, selectedTypeFilter, toast]);
+
+  const handleSilentOrdersChanged = useCallback(async () => {
+    const currentSearch = debouncedSearchTerm;
+    const currentType = selectedTypeFilter;
+    const queryKey = `${currentSearch}::${currentType}`;
+    try {
+      const result = await searchMaterialsAndGetStatus(currentSearch, undefined, currentType);
+      if (queryKey === lastQueryKeyRef.current) {
+        setRawMaterials(result.materials);
+        setMaterialStatus(result.status);
+        setHasMore(result.hasMore ?? (result.materials.length >= 50));
+      }
+    } catch {
+      // Refresh silenzioso: non disturba il flusso del cassetto laterale aperto
+    }
+  }, [debouncedSearchTerm, selectedTypeFilter]);
 
   const handleLoadMore = async () => {
     if (rawMaterials.length === 0) return;
@@ -572,7 +590,17 @@ export default function RawMaterialManagementClientPage({
                       <SelectContent>
                         <SelectItem value="ALL">Tutte le tipologie</SelectItem>
                         {effectiveGlobalSettings.rawMaterialTypes.map((t) => (
-                          <SelectItem key={t.id} value={t.id}>{t.label}</SelectItem>
+                          <SelectItem key={t.id} value={t.id}>
+                            <span className="inline-flex items-center gap-2">
+                              <span
+                                className={cn(
+                                  "h-2 w-2 rounded-full shrink-0",
+                                  getMaterialTypeDotClasses(t.id, effectiveGlobalSettings.rawMaterialTypes)
+                                )}
+                              />
+                              <span>{t.label}</span>
+                            </span>
+                          </SelectItem>
                         ))}
                       </SelectContent>
                     </Select>
@@ -614,7 +642,9 @@ export default function RawMaterialManagementClientPage({
                       {isImporting ? <Loader2 className="mr-2 h-3 w-4 animate-spin" /> : <Upload className="mr-2 h-3 w-4" />}
                       Importa Excel
                     </Button>
-                    <Button asChild variant="outline" size="sm"><Link href="/admin/purchase-orders"><Truck className="mr-2 h-4 w-4" /> Ordini</Link></Button>
+                    <Button variant="outline" size="sm" onClick={() => setIsOrdersDrawerOpen(true)}>
+                      <Truck className="mr-2 h-4 w-4" /> Ordini
+                    </Button>
                     <Button onClick={openCreateMaterialDialog} size="sm"><PlusCircle className="mr-2 h-4 w-4" /> Aggiungi</Button>
                   </div>
                 </div>
@@ -635,7 +665,17 @@ export default function RawMaterialManagementClientPage({
                           <TableRow key={m.id}>
                             <TableCell className="font-bold">{m.code}</TableCell>
                             <TableCell className="truncate max-w-[200px] text-xs text-muted-foreground">{m.description}</TableCell>
-                            <TableCell><Badge variant="secondary" className="text-[10px] font-medium whitespace-nowrap">{matTypeCfg?.label || m.type || 'N/D'}</Badge></TableCell>
+                            <TableCell>
+                              <Badge
+                                variant="outline"
+                                className={cn(
+                                  "text-[10px] font-semibold whitespace-nowrap border",
+                                  getMaterialTypeBadgeClasses(m.type, effectiveGlobalSettings.rawMaterialTypes)
+                                )}
+                              >
+                                {matTypeCfg?.label || m.type || 'N/D'}
+                              </Badge>
+                            </TableCell>
                             <TableCell className="text-xs font-medium text-muted-foreground uppercase">{m.unitOfMeasure}</TableCell>
                             <TableCell className="font-semibold">{formatDisplayStock(s ? s.stock : m.currentStockUnits, m.unitOfMeasure)}</TableCell>
                             <TableCell className="text-xs text-muted-foreground">{m.minStockLevel ? formatDisplayStock(m.minStockLevel, m.unitOfMeasure) : '-'}</TableCell>
@@ -1175,6 +1215,12 @@ export default function RawMaterialManagementClientPage({
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <PurchaseOrderDrawer
+        open={isOrdersDrawerOpen}
+        onOpenChange={setIsOrdersDrawerOpen}
+        onOrdersChanged={handleSilentOrdersChanged}
+      />
     </>
   );
 }
