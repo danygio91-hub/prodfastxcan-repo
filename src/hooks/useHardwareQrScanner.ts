@@ -4,11 +4,27 @@ import * as React from 'react';
 import {
   HidBurstTracker,
   createScannerPriorityRegistry,
+  SCANNER_MODE_STORAGE_KEY,
+  LAST_LOGIN_TARGET_STORAGE_KEY,
+  PRESERVED_DEVICE_STORAGE_KEYS,
+  readPersistedScannerMode,
+  writePersistedScannerMode,
+  clearStoragePreservingDevicePrefs,
+  type ScannerInputMode,
+  type ScannerPersistenceEnv,
 } from '@/lib/qr-scanner-utils';
 
-export type ScannerInputMode = 'camera' | 'gun';
+export {
+  SCANNER_MODE_STORAGE_KEY,
+  LAST_LOGIN_TARGET_STORAGE_KEY,
+  PRESERVED_DEVICE_STORAGE_KEYS,
+  readPersistedScannerMode,
+  writePersistedScannerMode,
+  clearStoragePreservingDevicePrefs,
+  type ScannerInputMode,
+  type ScannerPersistenceEnv,
+};
 
-export const SCANNER_MODE_STORAGE_KEY = 'prodfast_scanner_mode_v1';
 export const SCANNER_MODE_CHANGED_EVENT = 'prodfast:scanner-mode-changed';
 export const HID_SCAN_EVENT = 'prodfast:hid-scan';
 
@@ -23,27 +39,30 @@ let activeSubscribersCount = 0;
 let isWindowListenerAttached = false;
 let subscriberAutoId = 1;
 let sharedAudioCtx: AudioContext | null = null;
+const scannerModeStoreListeners = new Set<() => void>();
 
-export function getScannerMode(): ScannerInputMode {
-  if (typeof window === 'undefined') return 'camera';
-  try {
-    const saved = window.localStorage.getItem(SCANNER_MODE_STORAGE_KEY);
-    return saved === 'gun' ? 'gun' : 'camera';
-  } catch {
-    return 'camera';
+function notifyScannerModeListeners(): void {
+  for (const listener of scannerModeStoreListeners) {
+    try {
+      listener();
+    } catch {
+      // ignora errori nei singoli subscriber React
+    }
   }
 }
 
+export function getScannerMode(): ScannerInputMode {
+  return readPersistedScannerMode();
+}
+
 export function setScannerMode(mode: ScannerInputMode): void {
-  if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(SCANNER_MODE_STORAGE_KEY, mode);
-  } catch {
-    // ignora storage bloccato
+  writePersistedScannerMode(mode);
+  notifyScannerModeListeners();
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent<ScannerInputMode>(SCANNER_MODE_CHANGED_EVENT, { detail: mode })
+    );
   }
-  window.dispatchEvent(
-    new CustomEvent<ScannerInputMode>(SCANNER_MODE_CHANGED_EVENT, { detail: mode })
-  );
 }
 
 /**
@@ -162,47 +181,84 @@ function detachGlobalHidListenerIfUnused(): void {
   }
 }
 
+function subscribeScannerMode(callback: () => void): () => void {
+  scannerModeStoreListeners.add(callback);
+  if (typeof window === 'undefined') {
+    return () => {
+      scannerModeStoreListeners.delete(callback);
+    };
+  }
+
+  const handleCustom = () => {
+    callback();
+  };
+
+  const handleStorage = (ev: StorageEvent) => {
+    if (ev.key === SCANNER_MODE_STORAGE_KEY || ev.key === null) {
+      callback();
+    }
+  };
+
+  const handlePageShow = () => {
+    callback();
+  };
+
+  const handleVisibility = () => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+      callback();
+    }
+  };
+
+  window.addEventListener(SCANNER_MODE_CHANGED_EVENT, handleCustom);
+  window.addEventListener('storage', handleStorage);
+  window.addEventListener('pageshow', handlePageShow);
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', handleVisibility);
+  }
+
+  return () => {
+    scannerModeStoreListeners.delete(callback);
+    window.removeEventListener(SCANNER_MODE_CHANGED_EVENT, handleCustom);
+    window.removeEventListener('storage', handleStorage);
+    window.removeEventListener('pageshow', handlePageShow);
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', handleVisibility);
+    }
+  };
+}
+
+function subscribeHydrationNoop(): () => void {
+  return () => {};
+}
+
+const getHydratedClient = () => true;
+const getHydratedServer = () => false;
+const getServerScannerSnapshot = (): ScannerInputMode => 'camera';
+
 /**
- * Hook sincronizzato per leggere e commutare la preferenza locale Pistola / Fotocamera del dispositivo.
+ * Hook sincronizzato tramite `useSyncExternalStore` per leggere e commutare
+ * la preferenza persistente Pistola / Fotocamera del dispositivo senza flash né reset su reload/SSR.
+ * Nessun useEffect scrive su storage al mount: le scritture avvengono solo in setMode / toggleMode.
  */
 export function useScannerMode() {
-  const [mode, setModeState] = React.useState<ScannerInputMode>(() => getScannerMode());
-
-  React.useEffect(() => {
-    setModeState(getScannerMode());
-
-    const handleCustom = (ev: Event) => {
-      const next = (ev as CustomEvent<ScannerInputMode>)?.detail;
-      if (next === 'camera' || next === 'gun') {
-        setModeState(next);
-      } else {
-        setModeState(getScannerMode());
-      }
-    };
-
-    const handleStorage = (ev: StorageEvent) => {
-      if (ev.key === SCANNER_MODE_STORAGE_KEY) {
-        setModeState(getScannerMode());
-      }
-    };
-
-    window.addEventListener(SCANNER_MODE_CHANGED_EVENT, handleCustom);
-    window.addEventListener('storage', handleStorage);
-    return () => {
-      window.removeEventListener(SCANNER_MODE_CHANGED_EVENT, handleCustom);
-      window.removeEventListener('storage', handleStorage);
-    };
-  }, []);
+  const mode = React.useSyncExternalStore(
+    subscribeScannerMode,
+    readPersistedScannerMode,
+    getServerScannerSnapshot
+  );
+  const isHydrated = React.useSyncExternalStore(
+    subscribeHydrationNoop,
+    getHydratedClient,
+    getHydratedServer
+  );
 
   const setMode = React.useCallback((nextMode: ScannerInputMode) => {
     setScannerMode(nextMode);
-    setModeState(nextMode);
   }, []);
 
   const toggleMode = React.useCallback(() => {
     const next: ScannerInputMode = getScannerMode() === 'gun' ? 'camera' : 'gun';
     setScannerMode(next);
-    setModeState(next);
     return next;
   }, []);
 
@@ -211,6 +267,8 @@ export function useScannerMode() {
     setMode,
     toggleMode,
     isGunMode: mode === 'gun',
+    isHydrated,
+    modeReady: isHydrated,
   };
 }
 
@@ -271,3 +329,4 @@ export function useHardwareQrScanner({
     });
   }, [priority, enabled, debounceMs]);
 }
+

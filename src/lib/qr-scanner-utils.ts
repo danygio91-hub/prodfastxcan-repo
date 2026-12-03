@@ -1,6 +1,249 @@
 export const US_KEYBOARD_LAYOUT_WARNING =
   "Pistola configurata in layout US: spara il codice 'Italian Keyboard' dal manuale Tera.";
 
+export type ScannerInputMode = 'camera' | 'gun';
+
+export const SCANNER_MODE_STORAGE_KEY = 'prodfast_scanner_mode_v1';
+export const LAST_LOGIN_TARGET_STORAGE_KEY = 'prodfast_last_login_target';
+export const SCANNER_MODE_COOKIE_MAX_AGE_SECONDS = 31536000; // 1 anno
+
+/**
+ * Chiavi hardware/dispositivo che NON devono mai essere cancellate al logout o cambio operatore.
+ */
+export const PRESERVED_DEVICE_STORAGE_KEYS = [
+  SCANNER_MODE_STORAGE_KEY,
+  LAST_LOGIN_TARGET_STORAGE_KEY,
+  'theme',
+] as const;
+
+export interface ScannerStorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem?(key: string): void;
+  clear?(): void;
+}
+
+export interface ScannerDocumentCookieLike {
+  cookie: string;
+}
+
+export interface ScannerPersistenceEnv {
+  storage?: ScannerStorageLike | null;
+  cookieDoc?: ScannerDocumentCookieLike | null;
+}
+
+function resolveDefaultPersistenceEnv(env?: ScannerPersistenceEnv): {
+  storage: ScannerStorageLike | null;
+  cookieDoc: ScannerDocumentCookieLike | null;
+} {
+  if (env) {
+    return {
+      storage: env.storage ?? null,
+      cookieDoc: env.cookieDoc ?? null,
+    };
+  }
+  if (typeof window === 'undefined') {
+    return { storage: null, cookieDoc: null };
+  }
+  let storage: ScannerStorageLike | null = null;
+  try {
+    storage = window.localStorage ?? null;
+  } catch {
+    storage = null;
+  }
+  const cookieDoc: ScannerDocumentCookieLike | null =
+    typeof document !== 'undefined' ? document : null;
+  return { storage, cookieDoc };
+}
+
+export function normalizeScannerInputMode(raw: unknown): ScannerInputMode | null {
+  const val = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (val === 'gun' || val === 'camera') return val;
+  return null;
+}
+
+export function parseScannerModeFromCookieString(
+  cookieString: string | null | undefined
+): ScannerInputMode | null {
+  if (!cookieString) return null;
+  const parts = String(cookieString).split(';');
+  for (const part of parts) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const eqIdx = trimmed.indexOf('=');
+    if (eqIdx === -1) continue;
+    const name = trimmed.slice(0, eqIdx).trim();
+    if (name !== SCANNER_MODE_STORAGE_KEY) continue;
+    const rawVal = trimmed.slice(eqIdx + 1).trim();
+    try {
+      const decoded = decodeURIComponent(rawVal);
+      return normalizeScannerInputMode(decoded);
+    } catch {
+      return normalizeScannerInputMode(rawVal);
+    }
+  }
+  return null;
+}
+
+export function buildScannerModeCookieHeader(mode: ScannerInputMode): string {
+  return `${SCANNER_MODE_STORAGE_KEY}=${mode}; path=/; max-age=${SCANNER_MODE_COOKIE_MAX_AGE_SECONDS}; SameSite=Lax`;
+}
+
+/**
+ * FASE 117-TER: Scrive la sola preferenza hardware `'gun' | 'camera'` sia in `localStorage`
+ * sia in un cookie locale leggero di backup (1 anno, `path=/; SameSite=Lax`).
+ */
+export function writePersistedScannerMode(
+  mode: ScannerInputMode,
+  env?: ScannerPersistenceEnv
+): void {
+  const normalized = normalizeScannerInputMode(mode);
+  if (!normalized) return;
+
+  const { storage, cookieDoc } = resolveDefaultPersistenceEnv(env);
+
+  if (storage) {
+    try {
+      storage.setItem(SCANNER_MODE_STORAGE_KEY, normalized);
+    } catch {
+      // ignora storage bloccato (es. navigazione privata / WebView restrittiva)
+    }
+  }
+
+  if (cookieDoc) {
+    try {
+      cookieDoc.cookie = buildScannerModeCookieHeader(normalized);
+    } catch {
+      // ignora cookie bloccati
+    }
+  }
+}
+
+/**
+ * FASE 117-TER: Legge la preferenza hardware `'gun' | 'camera'` con doppia persistenza:
+ * 1) `localStorage` (`prodfast_scanner_mode_v1`)
+ * 2) fallback cookie locale (`prodfast_scanner_mode_v1=...`) con ripristino automatico su `localStorage`.
+ * Se nessuno dei due è valorizzato, restituisce `'camera'` SENZA scrivere nulla su storage/cookie.
+ */
+export function readPersistedScannerMode(env?: ScannerPersistenceEnv): ScannerInputMode {
+  const { storage, cookieDoc } = resolveDefaultPersistenceEnv(env);
+
+  let fromStorage: ScannerInputMode | null = null;
+  if (storage) {
+    try {
+      fromStorage = normalizeScannerInputMode(storage.getItem(SCANNER_MODE_STORAGE_KEY));
+    } catch {
+      fromStorage = null;
+    }
+  }
+
+  let fromCookie: ScannerInputMode | null = null;
+  if (cookieDoc) {
+    try {
+      fromCookie = parseScannerModeFromCookieString(cookieDoc.cookie);
+    } catch {
+      fromCookie = null;
+    }
+  }
+
+  if (fromStorage) {
+    if (cookieDoc && fromCookie !== fromStorage) {
+      try {
+        cookieDoc.cookie = buildScannerModeCookieHeader(fromStorage);
+      } catch {
+        // ignora cookie bloccati
+      }
+    }
+    return fromStorage;
+  }
+
+  if (fromCookie) {
+    if (storage) {
+      try {
+        storage.setItem(SCANNER_MODE_STORAGE_KEY, fromCookie);
+      } catch {
+        // ignora storage bloccato
+      }
+    }
+    return fromCookie;
+  }
+
+  return 'camera';
+}
+
+/**
+ * FASE 117-TER: Svuota i dati di sessione in `localStorage` al logout/cambio operatore
+ * preservando e ripristinando sempre le preferenze hardware del dispositivo
+ * (`prodfast_scanner_mode_v1`, `prodfast_last_login_target`, `theme`).
+ */
+export function clearStoragePreservingDevicePrefs(
+  storage?: ScannerStorageLike | null,
+  options?: {
+    keysToPreserve?: readonly string[];
+    cookieDoc?: ScannerDocumentCookieLike | null;
+  }
+): void {
+  const targetStorage =
+    storage !== undefined
+      ? storage
+      : typeof window !== 'undefined'
+        ? (() => {
+            try {
+              return window.localStorage ?? null;
+            } catch {
+              return null;
+            }
+          })()
+        : null;
+
+  if (!targetStorage) return;
+
+  const keysToPreserve = options?.keysToPreserve ?? PRESERVED_DEVICE_STORAGE_KEYS;
+  const cookieDoc =
+    options?.cookieDoc !== undefined
+      ? options.cookieDoc
+      : typeof document !== 'undefined'
+        ? document
+        : null;
+
+  const preservedValues = new Map<string, string>();
+  for (const key of keysToPreserve) {
+    try {
+      const value = targetStorage.getItem(key);
+      if (value !== null) {
+        preservedValues.set(key, value);
+      }
+    } catch {
+      // ignora errori di lettura
+    }
+  }
+
+  if (!preservedValues.has(SCANNER_MODE_STORAGE_KEY) && cookieDoc) {
+    try {
+      const fromCookie = parseScannerModeFromCookieString(cookieDoc.cookie);
+      if (fromCookie) {
+        preservedValues.set(SCANNER_MODE_STORAGE_KEY, fromCookie);
+      }
+    } catch {
+      // ignora
+    }
+  }
+
+  try {
+    targetStorage.clear?.();
+  } catch {
+    // ignora errori di clear
+  }
+
+  for (const [key, value] of preservedValues.entries()) {
+    try {
+      targetStorage.setItem(key, value);
+    } catch {
+      // ignora errori di scrittura
+    }
+  }
+}
+
 export const MODIFIER_KEYS = new Set<string>([
   'Shift',
   'Control',
@@ -324,3 +567,4 @@ export function createScannerPriorityRegistry() {
     },
   };
 }
+

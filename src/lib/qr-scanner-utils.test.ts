@@ -1,13 +1,23 @@
 import { describe, it, expect, vi } from 'vitest';
 import {
   HidBurstTracker,
+  SCANNER_MODE_STORAGE_KEY,
+  LAST_LOGIN_TARGET_STORAGE_KEY,
+  buildScannerModeCookieHeader,
+  clearStoragePreservingDevicePrefs,
   createScannerPriorityRegistry,
   detectUsKeyboardLayoutAnomaly,
   extractOrderPfToken,
   parseJobOrderQr,
   parseOperatorLoginQr,
+  parseScannerModeFromCookieString,
+  readPersistedScannerMode,
   sanitizeHidScanFrame,
   US_KEYBOARD_LAYOUT_WARNING,
+  writePersistedScannerMode,
+  type ScannerDocumentCookieLike,
+  type ScannerPersistenceEnv,
+  type ScannerStorageLike,
 } from './qr-scanner-utils';
 
 function simulateHidBurst(
@@ -205,3 +215,147 @@ describe('qr-scanner-utils (FASE 117-BIS)', () => {
     expect(baseHandler).toHaveBeenCalledWith('1010/PF@ART@10');
   });
 });
+
+function createMockScannerPersistenceEnv(): {
+  env: ScannerPersistenceEnv;
+  store: Map<string, string>;
+  cookieMap: Map<string, string>;
+  storage: ScannerStorageLike;
+  cookieDoc: ScannerDocumentCookieLike;
+  setItemSpy: ReturnType<typeof vi.fn>;
+} {
+  const store = new Map<string, string>();
+  const cookieMap = new Map<string, string>();
+  const setItemSpy = vi.fn((key: string, value: string) => {
+    store.set(key, value);
+  });
+
+  const storage: ScannerStorageLike = {
+    getItem: (key: string) => (store.has(key) ? store.get(key)! : null),
+    setItem: setItemSpy,
+    removeItem: (key: string) => {
+      store.delete(key);
+    },
+    clear: () => {
+      store.clear();
+    },
+  };
+
+  const cookieDoc: ScannerDocumentCookieLike = {
+    get cookie() {
+      return Array.from(cookieMap.entries())
+        .map(([k, v]) => `${k}=${v}`)
+        .join('; ');
+    },
+    set cookie(header: string) {
+      const firstSegment = String(header || '').split(';')[0] || '';
+      const eqIdx = firstSegment.indexOf('=');
+      if (eqIdx === -1) return;
+      const name = firstSegment.slice(0, eqIdx).trim();
+      const value = firstSegment.slice(eqIdx + 1).trim();
+      if (/max-age\s*=\s*0/i.test(header)) {
+        cookieMap.delete(name);
+      } else {
+        cookieMap.set(name, value);
+      }
+    },
+  };
+
+  return {
+    env: { storage, cookieDoc },
+    store,
+    cookieMap,
+    storage,
+    cookieDoc,
+    setItemSpy,
+  };
+}
+
+describe('persistenza modalità scanner (FASE 117-TER)', () => {
+  it("1. writePersistedScannerMode('gun') salva in localStorage e cookie (1 anno) e sopravvive a un rimount/reload", () => {
+    const mock = createMockScannerPersistenceEnv();
+
+    expect(buildScannerModeCookieHeader('gun')).toBe(
+      `${SCANNER_MODE_STORAGE_KEY}=gun; path=/; max-age=31536000; SameSite=Lax`
+    );
+
+    writePersistedScannerMode('gun', mock.env);
+
+    expect(mock.store.get(SCANNER_MODE_STORAGE_KEY)).toBe('gun');
+    expect(parseScannerModeFromCookieString(mock.cookieDoc.cookie)).toBe('gun');
+
+    // Simula un rimount / cambio pagina / F5 leggendo dal nuovo environment sugli stessi store
+    expect(readPersistedScannerMode(mock.env)).toBe('gun');
+  });
+
+  it("2. sopravvivenza se localStorage viene svuotato: readPersistedScannerMode recupera 'gun' dal cookie e ripristina localStorage", () => {
+    const mock = createMockScannerPersistenceEnv();
+    writePersistedScannerMode('gun', mock.env);
+
+    // Simula cancellazione di localStorage da pulizia esterna / WebView
+    mock.store.clear();
+    expect(mock.store.has(SCANNER_MODE_STORAGE_KEY)).toBe(false);
+
+    const recovered = readPersistedScannerMode(mock.env);
+    expect(recovered).toBe('gun');
+    expect(mock.store.get(SCANNER_MODE_STORAGE_KEY)).toBe('gun');
+  });
+
+  it("3. sopravvivenza se il cookie viene cancellato mentre localStorage ha 'gun': ripristina il cookie", () => {
+    const mock = createMockScannerPersistenceEnv();
+    writePersistedScannerMode('gun', mock.env);
+
+    mock.cookieMap.clear();
+    expect(parseScannerModeFromCookieString(mock.cookieDoc.cookie)).toBeNull();
+
+    const mode = readPersistedScannerMode(mock.env);
+    expect(mode).toBe('gun');
+    expect(parseScannerModeFromCookieString(mock.cookieDoc.cookie)).toBe('gun');
+  });
+
+  it("4. stato vergine restituisce 'camera' senza scrivere valori di default su localStorage o cookie", () => {
+    const mock = createMockScannerPersistenceEnv();
+
+    expect(readPersistedScannerMode(mock.env)).toBe('camera');
+    expect(mock.setItemSpy).not.toHaveBeenCalled();
+    expect(mock.store.size).toBe(0);
+    expect(mock.cookieMap.size).toBe(0);
+
+    // Commutazione esplicita gun -> camera aggiorna entrambi
+    writePersistedScannerMode('gun', mock.env);
+    expect(readPersistedScannerMode(mock.env)).toBe('gun');
+    writePersistedScannerMode('camera', mock.env);
+    expect(readPersistedScannerMode(mock.env)).toBe('camera');
+    expect(mock.store.get(SCANNER_MODE_STORAGE_KEY)).toBe('camera');
+    expect(parseScannerModeFromCookieString(mock.cookieDoc.cookie)).toBe('camera');
+  });
+
+  it('5. clearStoragePreservingDevicePrefs al logout pulisce la sessione ma preserva prodfast_scanner_mode_v1, target login e tema', () => {
+    const mock = createMockScannerPersistenceEnv();
+    writePersistedScannerMode('gun', mock.env);
+    mock.store.set(LAST_LOGIN_TARGET_STORAGE_KEY, '/scan-job');
+    mock.store.set('theme', 'dark');
+    mock.store.set('prodtime_tracker_auth', '{"id":"op-1"}');
+    mock.store.set('last_login_timestamp', '1733220000000');
+    mock.store.set('login_redirect_path', '/scan-job');
+    mock.store.set('prodtime_tracker_active_material_sessions_op1', '["sess-1"]');
+
+    clearStoragePreservingDevicePrefs(mock.storage, { cookieDoc: mock.cookieDoc });
+
+    expect(mock.store.get(SCANNER_MODE_STORAGE_KEY)).toBe('gun');
+    expect(mock.store.get(LAST_LOGIN_TARGET_STORAGE_KEY)).toBe('/scan-job');
+    expect(mock.store.get('theme')).toBe('dark');
+
+    expect(mock.store.has('prodtime_tracker_auth')).toBe(false);
+    expect(mock.store.has('last_login_timestamp')).toBe(false);
+    expect(mock.store.has('login_redirect_path')).toBe(false);
+    expect(mock.store.has('prodtime_tracker_active_material_sessions_op1')).toBe(false);
+
+    // Anche se localStorage era privo della chiave prima del clear, la recupera dal cookie backup
+    mock.store.delete(SCANNER_MODE_STORAGE_KEY);
+    clearStoragePreservingDevicePrefs(mock.storage, { cookieDoc: mock.cookieDoc });
+    expect(mock.store.get(SCANNER_MODE_STORAGE_KEY)).toBe('gun');
+    expect(readPersistedScannerMode(mock.env)).toBe('gun');
+  });
+});
+

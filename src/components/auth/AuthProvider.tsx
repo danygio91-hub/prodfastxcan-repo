@@ -10,6 +10,7 @@ import { useRouter, usePathname } from 'next/navigation';
 import { collection, query, where, getDocs, doc, setDoc, updateDoc, onSnapshot, deleteField } from 'firebase/firestore';
 import { logout as firebaseLogout } from '@/lib/auth';
 import { withNetworkRetry, emitNetworkStatus, handleFirestoreListenerError } from '@/lib/network-resilience';
+import { clearStoragePreservingDevicePrefs } from '@/lib/qr-scanner-utils';
 
 const ACTIVE_MATERIAL_SESSION_KEY_PREFIX = 'prodtime_tracker_active_material_sessions_';
 const LAST_LOGIN_TIMESTAMP_KEY = 'last_login_timestamp';
@@ -45,7 +46,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
     
     if (typeof window !== 'undefined') {
-      localStorage.clear();
+      clearStoragePreservingDevicePrefs(window.localStorage);
       sessionStorage.clear();
       window.location.href = '/';
     }

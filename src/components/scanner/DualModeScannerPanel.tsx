@@ -68,13 +68,14 @@ export function ScannerModeToggle({
           : 'Fotocamera attiva su questo dispositivo — Clicca per passare a Pistola USB'
       }
       aria-label={isGunMode ? 'Passa a modalità Fotocamera' : 'Passa a modalità Pistola USB'}
+      suppressHydrationWarning
     >
       {isGunMode ? (
         <ScanBarcode className="h-4 w-4 shrink-0" />
       ) : (
         <Camera className="h-4 w-4 shrink-0" />
       )}
-      <span>{isGunMode ? 'Pistola USB' : compact ? 'Fotocamera' : 'Modalità Fotocamera'}</span>
+      <span suppressHydrationWarning>{isGunMode ? 'Pistola USB' : compact ? 'Fotocamera' : 'Modalità Fotocamera'}</span>
     </Button>
   );
 }
@@ -114,7 +115,7 @@ export function DualModeScannerPanel({
   darkSurface = false,
 }: DualModeScannerPanelProps) {
   const { toast } = useToast();
-  const { mode, setMode } = useScannerMode();
+  const { mode, setMode, isHydrated } = useScannerMode();
   const [cameraOverride, setCameraOverride] = useState(false);
   const [isCapturing, setIsCapturing] = useState(false);
   const [flash, setFlash] = useState(false);
@@ -129,7 +130,7 @@ export function DualModeScannerPanel({
     }
   }, [active]);
 
-  const showCamera = active && (mode === 'camera' || cameraOverride);
+  const showCamera = active && isHydrated && (mode === 'camera' || cameraOverride);
   const { hasPermission } = useCameraStream(showCamera, videoRef);
 
   const handleResolvedScan = useCallback(
@@ -402,3 +403,4 @@ export function DualModeScannerPanel({
     </div>
   );
 }
+
