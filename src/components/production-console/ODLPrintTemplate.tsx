@@ -12,6 +12,8 @@ import {
 import {
   paginateOdlSectionsByHeight,
   estimateInitialOdlPaginationInput,
+  computeMeasuredHeightMm,
+  DEFAULT_CONTINUATION_HEADER_MM,
   type OdlPaginatedPage,
   type OdlSectionType,
 } from '@/lib/odl-pagination-logic';
@@ -94,7 +96,9 @@ const PAGE_META_BAR_STYLE: React.CSSProperties = {
   width: '100%',
 };
 
-const CONTINUATION_QR_SIZE = 56;
+// FASE 118: QR Code ingrandito nello specchietto di continuazione (~24-25mm) per scansione istantanea 2D/smartphone
+const CONTINUATION_QR_SIZE = 92;
+const CONTINUATION_QR_BOX_MM = '25mm';
 
 const STATION_LABELS: Record<OdlSectionType, string> = {
   treccia: 'TRECCIA/CORDA',
@@ -111,6 +115,9 @@ const MEASURE_ROOT_STYLE: React.CSSProperties = {
   left: '-9999mm',
   top: 0,
   width: '284mm', // 297mm - 2 * 6.5mm safe zone
+  fontFamily: "'PT Sans', 'Calibri', sans-serif",
+  color: 'black',
+  boxSizing: 'border-box',
   zIndex: -9999,
   overflow: 'hidden',
 };
@@ -150,11 +157,13 @@ function formatDateSafe(dateInput: any): string {
 const MemoizedQRCode = React.memo(function MemoizedQRCode({
   value,
   size,
+  style,
 }: {
   value: string;
   size: number;
+  style?: React.CSSProperties;
 }) {
-  return <QRCode value={value} size={size} />;
+  return <QRCode value={value} size={size} style={style} />;
 });
 
 function ODLPrintTemplate({ 
@@ -471,7 +480,7 @@ function ODLPrintTemplate({
         };
         const contCellStyle: React.CSSProperties = {
           border: `1px solid ${config.colors.border}`,
-          padding: '0.8mm 1.5mm',
+          padding: '1.2mm 1.8mm',
           verticalAlign: 'middle',
           textAlign: 'left',
         };
@@ -486,33 +495,33 @@ function ODLPrintTemplate({
             <div style={{ marginBottom: '2mm', flexShrink: 0 }}>
                 <table style={{ ...styles.masterTable }}>
                     <colgroup>
-                        <col width="12%" />
-                        <col width="32%" />
-                        <col width="45%" />
                         <col width="11%" />
+                        <col width="31%" />
+                        <col width="45%" />
+                        <col width="13%" />
                     </colgroup>
                     <tbody>
                         <tr>
-                            <td style={{ ...styles.cell, padding: '1mm' }}>
+                            <td style={{ ...styles.cell, padding: '1.2mm', verticalAlign: 'middle' }}>
                                 <div style={styles.qrWrapper}>
                                     {logoSrc && (isMeasureProbe
-                                      ? <div style={{ height: '9mm', width: '14mm' }} />
-                                      : <img src={logoSrc} alt="Logo" decoding="async" loading="eager" onError={(e) => { e.currentTarget.style.display = 'none'; }} style={{ height: '9mm', maxWidth: '95%', objectFit: 'contain' }} />
+                                      ? <div style={{ height: '12mm', width: '16mm' }} />
+                                      : <img src={logoSrc} alt="Logo" decoding="async" loading="eager" onError={(e) => { e.currentTarget.style.display = 'none'; }} style={{ height: '12mm', maxWidth: '95%', objectFit: 'contain' }} />
                                     )}
                                 </div>
                             </td>
-                            <td style={{ ...styles.cell, backgroundColor: config.colors.primary, color: 'white', fontWeight: 'bold', fontSize: '10pt' }}>
-                                <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '1mm', padding: '1mm', textAlign: 'center' }}>
+                            <td style={{ ...styles.cell, backgroundColor: config.colors.primary, color: 'white', fontWeight: 'bold', fontSize: '10pt', verticalAlign: 'middle' }}>
+                                <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '1.2mm', padding: '1.5mm', textAlign: 'center' }}>
                                     <span>SCHEDA DI LAVORAZIONE - CONTINUAZIONE</span>
                                     {stationLabel && (
-                                        <span style={{ backgroundColor: 'white', color: config.colors.primary, fontSize: '6.5pt', fontWeight: 900, padding: '0.4mm 2mm', borderRadius: '1mm', letterSpacing: '0.3px', lineHeight: '1.2' }}>
+                                        <span style={{ backgroundColor: 'white', color: config.colors.primary, fontSize: '6.5pt', fontWeight: 900, padding: '0.5mm 2.2mm', borderRadius: '1mm', letterSpacing: '0.3px', lineHeight: '1.2' }}>
                                             STAZIONE DEDICATA: {stationLabel}
                                         </span>
                                     )}
                                 </div>
                             </td>
-                            <td style={{ ...styles.cell, padding: 0 }}>
-                                <table style={{ width: '100%', borderCollapse: 'collapse', tableLayout: 'fixed', borderStyle: 'hidden' }}>
+                            <td style={{ ...styles.cell, padding: 0, verticalAlign: 'middle' }}>
+                                <table style={{ width: '100%', height: '100%', borderCollapse: 'collapse', tableLayout: 'fixed', borderStyle: 'hidden' }}>
                                     <colgroup>
                                         <col width="50%" />
                                         <col width="50%" />
@@ -531,11 +540,23 @@ function ODLPrintTemplate({
                                     </tbody>
                                 </table>
                             </td>
-                            <td style={{ ...styles.cell, padding: '1mm', backgroundColor: 'white' }}>
-                                <div style={styles.qrWrapper}>
+                            <td style={{ ...styles.cell, padding: '1.2mm', backgroundColor: 'white', verticalAlign: 'middle' }}>
+                                <div
+                                  style={{
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
+                                    width: CONTINUATION_QR_BOX_MM,
+                                    height: CONTINUATION_QR_BOX_MM,
+                                    margin: '0 auto',
+                                    padding: '0.6mm',
+                                    backgroundColor: '#ffffff',
+                                    boxSizing: 'border-box',
+                                  }}
+                                >
                                     {isMeasureProbe
-                                      ? <div style={{ width: `${CONTINUATION_QR_SIZE}px`, height: `${CONTINUATION_QR_SIZE}px` }} />
-                                      : <MemoizedQRCode value={qrValue} size={CONTINUATION_QR_SIZE} />
+                                      ? <div style={{ width: '100%', height: '100%' }} />
+                                      : <MemoizedQRCode value={qrValue} size={CONTINUATION_QR_SIZE} style={{ width: '100%', height: '100%', display: 'block' }} />
                                     }
                                 </div>
                             </td>
@@ -1211,65 +1232,104 @@ function ODLPrintTemplate({
   const pageMetaMeasureRef = React.useRef<HTMLDivElement | null>(null);
 
   React.useLayoutEffect(() => {
-    const rootEl = measureRootRef.current;
-    if (!rootEl) {
-      setIsMeasureReady(true);
-      return;
-    }
+    let isMounted = true;
 
-    const rulerHeight = rulerRef.current?.getBoundingClientRect().height || 0;
-    const pxPerMm = rulerHeight > 0 ? rulerHeight / USABLE_PAGE_HEIGHT_MM : 96 / 25.4;
-    const toMm = (el: Element | null | undefined, fallbackMm: number): number => {
-      if (!el) return fallbackMm;
-      const h = el.getBoundingClientRect().height;
-      return h > 0 ? h / pxPerMm : fallbackMm;
+    const runMeasurement = () => {
+      if (!isMounted) return;
+      const rootEl = measureRootRef.current;
+      if (!rootEl) {
+        setIsMeasureReady(true);
+        return;
+      }
+
+      const rulerEl = rulerRef.current;
+      const rulerRectHeight = rulerEl?.getBoundingClientRect().height || 0;
+      const rulerOffsetHeight = rulerEl?.offsetHeight || 0;
+      const toMm = (el: Element | null | undefined, fallbackMm: number): number => {
+        if (!el) return fallbackMm;
+        const htmlEl = el as HTMLElement;
+        return computeMeasuredHeightMm({
+          elRectHeight: el.getBoundingClientRect().height || 0,
+          elOffsetHeight: htmlEl.offsetHeight || 0,
+          rulerRectHeight,
+          rulerOffsetHeight,
+          usablePageHeightMm: USABLE_PAGE_HEIGHT_MM,
+          fallbackMm,
+        });
+      };
+
+      const hHeader1 = toMm(headerFirstMeasureRef.current, 32);
+      const hHeaderCont = toMm(headerContMeasureRef.current, DEFAULT_CONTINUATION_HEADER_MM);
+      const hDetails = toMm(jobDetailsMeasureRef.current, 45);
+      const hFooter = toMm(footerMeasureRef.current, 23);
+      const hPageMeta = toMm(pageMetaMeasureRef.current, 6);
+
+      const measuredSections = activeSectionsData.map((sec) => {
+        const secWrap = rootEl.querySelector(`[data-measure-sec="${sec.sectionType}"]`);
+        const secHeaderEl = secWrap?.querySelector(`[data-measure-sec-header="${sec.sectionType}"]`);
+        // FASE 118: Legge ESCLUSIVAMENTE la tabella dati ([data-measure-sec-table]) così la riga <tbody><tr>
+        // dell'intestazione di sezione non viene mai conteggiata due volte come riga BOM fantasma!
+        const secTableWrap = secWrap?.querySelector(`[data-measure-sec-table="${sec.sectionType}"]`);
+        const theadEl = secTableWrap?.querySelector('thead');
+        const rawRowEls = secTableWrap ? Array.from(secTableWrap.querySelectorAll('tbody > tr')) : [];
+        const rowEls = rawRowEls.slice(0, sec.items.length);
+
+        const sectionHeaderMm = toMm(secHeaderEl, 6.5);
+        const rawTheadMm = toMm(theadEl, 7.5);
+        const rowHeightsMm =
+          rowEls.length > 0
+            ? rowEls.map((tr) => toMm(tr, 9.2))
+            : sec.items.map(() => 9.2);
+        const rowsSumMm = rowHeightsMm.reduce((acc, v) => acc + v, 0);
+        const tableTotalMm = toMm(secTableWrap, 0);
+        const borderOverheadMm =
+          tableTotalMm > 0
+            ? Math.min(1.2, Math.max(0, tableTotalMm - rawTheadMm - rowsSumMm))
+            : 0.4;
+        const tableHeaderMm = rawTheadMm + borderOverheadMm;
+
+        return {
+          sectionType: sec.sectionType,
+          categoryName: sec.categoryName,
+          sectionHeaderMm,
+          tableHeaderMm,
+          rowHeightsMm,
+          pageBreakMode: resolveOdlSectionPageBreakMode(config, sec.sectionType),
+        };
+      });
+
+      const nextPages = paginateOdlSectionsByHeight({
+        usablePageHeightMm: USABLE_PAGE_HEIGHT_MM,
+        safetyMarginMm: 1.5,
+        page1HeaderPlusDetailsMm: hHeader1 + hDetails,
+        subsequentHeaderMm: hHeaderCont,
+        footerMm: hFooter,
+        pageMetaFooterMm: hPageMeta,
+        sections: measuredSections,
+        splitByCategoryThreshold: resolveOdlLegacyCategorySplitThreshold(config),
+        repeatFooterOnDedicatedPages: resolveOdlRepeatFooterOnDedicatedPages(config),
+      });
+
+      const nextKey = JSON.stringify(nextPages);
+      if (lastPlanKeyRef.current !== nextKey) {
+        lastPlanKeyRef.current = nextKey;
+        setMeasuredPlan({ key: nextKey, pages: nextPages });
+      }
+      setIsMeasureReady(true);
     };
 
-    const hHeader1 = toMm(headerFirstMeasureRef.current, 32);
-    const hHeaderCont = toMm(headerContMeasureRef.current, 20.5);
-    const hDetails = toMm(jobDetailsMeasureRef.current, 45);
-    const hFooter = toMm(footerMeasureRef.current, 23);
-    const hPageMeta = toMm(pageMetaMeasureRef.current, 6);
+    runMeasurement();
 
-    const measuredSections = activeSectionsData.map((sec) => {
-      const secWrap = rootEl.querySelector(`[data-measure-sec="${sec.sectionType}"]`);
-      const secHeaderEl = secWrap?.querySelector(`[data-measure-sec-header="${sec.sectionType}"]`);
-      const theadEl = secWrap?.querySelector('thead');
-      const rowEls = secWrap ? Array.from(secWrap.querySelectorAll('tbody > tr')) : [];
-
-      const sectionHeaderMm = toMm(secHeaderEl, 6.8);
-      // +1.0mm per bordi masterTable di tabella separata
-      const tableHeaderMm = toMm(theadEl, 7.5) + 1.0;
-      const rowHeightsMm = rowEls.map((tr) => toMm(tr, 9.2));
-
-      return {
-        sectionType: sec.sectionType,
-        categoryName: sec.categoryName,
-        sectionHeaderMm,
-        tableHeaderMm,
-        rowHeightsMm,
-        pageBreakMode: resolveOdlSectionPageBreakMode(config, sec.sectionType),
-      };
-    });
-
-    const nextPages = paginateOdlSectionsByHeight({
-      usablePageHeightMm: USABLE_PAGE_HEIGHT_MM,
-      safetyMarginMm: 1.5,
-      page1HeaderPlusDetailsMm: hHeader1 + hDetails,
-      subsequentHeaderMm: hHeaderCont,
-      footerMm: hFooter,
-      pageMetaFooterMm: hPageMeta,
-      sections: measuredSections,
-      splitByCategoryThreshold: resolveOdlLegacyCategorySplitThreshold(config),
-      repeatFooterOnDedicatedPages: resolveOdlRepeatFooterOnDedicatedPages(config),
-    });
-
-    const nextKey = JSON.stringify(nextPages);
-    if (lastPlanKeyRef.current !== nextKey) {
-      lastPlanKeyRef.current = nextKey;
-      setMeasuredPlan({ key: nextKey, pages: nextPages });
+    // Se i font web (PT Sans) non erano ancora pronti al primo tick sincrono, riallinea appena caricati
+    if (typeof document !== 'undefined' && document.fonts && document.fonts.status !== 'loaded') {
+      document.fonts.ready.then(() => {
+        runMeasurement();
+      }).catch(() => {});
     }
-    setIsMeasureReady(true);
+
+    return () => {
+      isMounted = false;
+    };
   }, [
     activeSectionsData,
     config,
@@ -1326,7 +1386,9 @@ function ODLPrintTemplate({
             <div data-measure-sec-header={sec.sectionType} style={MEASURE_FLOW_ROOT_STYLE}>
               {renderSectionHeader(sec.categoryName, false)}
             </div>
-            {renderTableRows(sec.items, sec.colConfig, sec.sectionType, sec.hasNotes)}
+            <div data-measure-sec-table={sec.sectionType} style={MEASURE_FLOW_ROOT_STYLE}>
+              {renderTableRows(sec.items, sec.colConfig, sec.sectionType, sec.hasNotes)}
+            </div>
           </div>
         ))}
       </div>

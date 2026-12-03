@@ -2,6 +2,8 @@ import { describe, it, expect } from 'vitest';
 import {
   paginateOdlSectionsByHeight,
   estimateInitialOdlPaginationInput,
+  computeMeasuredHeightMm,
+  DEFAULT_CONTINUATION_HEADER_MM,
 } from './odl-pagination-logic';
 import {
   DEFAULT_ODL_CONFIG,
@@ -281,5 +283,181 @@ describe('odl-pagination-logic (FASE 107-QUINQUIES & FASE 115-BIS Step A)', () =
     expect(pages[2].chunks.map((c) => c.sectionType)).toEqual(['guaina']);
     expect(pages[2].hasFooter).toBe(true);
     expect(pages[2].stationMode).toBe('dedicated_page');
+  });
+
+  it('FASE 118 caso PROVA.14: box disegno + note + 1 riga TRECCIA + 1 riga TUBI + 1 riga GUAINA -> esattamente 2 pagine (Pag.1 TRECCIA+TUBI+Footer, Pag.2 GUAINA+Footer)', () => {
+    // Box disegno + note attivi (~63mm) + intestazione Pagina 1 (~45mm) = 108mm
+    // Capacità utile Pagina 1 = (197 - 1.5) - 108 - 5.7 = 81.8mm
+    // TRECCIA (1 riga reale, senza doppio conteggio header) = 6.5 + 8.0 + 9.5 = 24.0mm
+    // TUBI (1 riga reale, senza doppio conteggio header) = 6.5 + 8.0 + 9.5 = 24.0mm
+    // Footer = 23.0mm -> Totale 24 + 24 + 23 = 71.0mm <= 81.8mm -> entra comodamente su Pagina 1!
+    const pages = paginateOdlSectionsByHeight({
+      usablePageHeightMm: 197,
+      safetyMarginMm: 1.5,
+      page1HeaderPlusDetailsMm: 108,
+      subsequentHeaderMm: DEFAULT_CONTINUATION_HEADER_MM,
+      footerMm: 23,
+      pageMetaFooterMm: 5.7,
+      repeatFooterOnDedicatedPages: true,
+      sections: [
+        {
+          sectionType: 'treccia',
+          categoryName: 'Componenti Treccia/Corda',
+          sectionHeaderMm: 6.5,
+          tableHeaderMm: 8.0,
+          rowHeightsMm: [9.5],
+          pageBreakMode: 'packable',
+        },
+        {
+          sectionType: 'tubi',
+          categoryName: 'Componenti Tubi',
+          sectionHeaderMm: 6.5,
+          tableHeaderMm: 8.0,
+          rowHeightsMm: [9.5],
+          pageBreakMode: 'packable',
+        },
+        {
+          sectionType: 'guaina',
+          categoryName: 'Componenti Guaina',
+          sectionHeaderMm: 6.5,
+          tableHeaderMm: 8.0,
+          rowHeightsMm: [9.5],
+          pageBreakMode: 'dedicated_page',
+        },
+      ],
+    });
+
+    expect(pages).toHaveLength(2);
+
+    // Pagina 1: TRECCIA + TUBI aggregati con Footer firma
+    expect(pages[0].chunks.map((c) => c.sectionType)).toEqual(['treccia', 'tubi']);
+    expect(pages[0].chunks[0].isContinuation).toBe(false);
+    expect(pages[0].chunks[0].rowIndices).toEqual([0]);
+    expect(pages[0].chunks[1].isContinuation).toBe(false);
+    expect(pages[0].chunks[1].rowIndices).toEqual([0]);
+    expect(pages[0].hasFooter).toBe(true);
+    expect(pages[0].stationMode).toBe('packable');
+
+    // Pagina 2: GUAINA dedicata su foglio separato con proprio Footer firma
+    expect(pages[1].chunks.map((c) => c.sectionType)).toEqual(['guaina']);
+    expect(pages[1].chunks[0].isContinuation).toBe(false);
+    expect(pages[1].chunks[0].rowIndices).toEqual([0]);
+    expect(pages[1].hasFooter).toBe(true);
+    expect(pages[1].stationMode).toBe('dedicated_page');
+  });
+
+  it('FASE 118 caso overflow: 1 riga TRECCIA + 10 righe TUBI + GUAINA con header continuazione QR 25mm -> TUBI intera a Pag. 2 e GUAINA a Pag. 3', () => {
+    // Pagina 1 cap = 195.5 - 108 - 5.7 = 81.8mm -> TRECCIA (24mm) entra; TUBI (14.5 + 10*9.5 = 109.5mm) + 23mm footer non entra -> TUBI intera a Pag. 2
+    // Pagina 2 cap con QR ingrandito (DEFAULT_CONTINUATION_HEADER_MM = 30.5mm) = 195.5 - 30.5 - 5.7 = 159.3mm
+    // TUBI (109.5mm) + Footer (23mm) = 132.5mm <= 159.3mm -> tutta su Pagina 2 con hasFooter=true
+    // GUAINA (dedicated_page) -> Pagina 3 con hasFooter=true
+    const tenTubiRows = Array.from({ length: 10 }, () => 9.5);
+    const pages = paginateOdlSectionsByHeight({
+      usablePageHeightMm: 197,
+      safetyMarginMm: 1.5,
+      page1HeaderPlusDetailsMm: 108,
+      subsequentHeaderMm: DEFAULT_CONTINUATION_HEADER_MM,
+      footerMm: 23,
+      pageMetaFooterMm: 5.7,
+      repeatFooterOnDedicatedPages: true,
+      sections: [
+        {
+          sectionType: 'treccia',
+          categoryName: 'Componenti Treccia/Corda',
+          sectionHeaderMm: 6.5,
+          tableHeaderMm: 8.0,
+          rowHeightsMm: [9.5],
+          pageBreakMode: 'packable',
+        },
+        {
+          sectionType: 'tubi',
+          categoryName: 'Componenti Tubi',
+          sectionHeaderMm: 6.5,
+          tableHeaderMm: 8.0,
+          rowHeightsMm: tenTubiRows,
+          pageBreakMode: 'packable',
+        },
+        {
+          sectionType: 'guaina',
+          categoryName: 'Componenti Guaina',
+          sectionHeaderMm: 6.5,
+          tableHeaderMm: 8.0,
+          rowHeightsMm: [9.5],
+          pageBreakMode: 'dedicated_page',
+        },
+      ],
+    });
+
+    expect(DEFAULT_CONTINUATION_HEADER_MM).toBeGreaterThanOrEqual(29);
+    expect(pages).toHaveLength(3);
+
+    expect(pages[0].chunks.map((c) => c.sectionType)).toEqual(['treccia']);
+    expect(pages[0].chunks[0].rowIndices).toEqual([0]);
+    expect(pages[0].hasFooter).toBe(false);
+    expect(pages[0].stationMode).toBe('packable');
+
+    expect(pages[1].chunks.map((c) => c.sectionType)).toEqual(['tubi']);
+    expect(pages[1].chunks[0].isContinuation).toBe(false);
+    expect(pages[1].chunks[0].rowIndices).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    expect(pages[1].hasFooter).toBe(true);
+    expect(pages[1].stationMode).toBe('packable');
+
+    expect(pages[2].chunks.map((c) => c.sectionType)).toEqual(['guaina']);
+    expect(pages[2].chunks[0].isContinuation).toBe(false);
+    expect(pages[2].chunks[0].rowIndices).toEqual([0]);
+    expect(pages[2].hasFooter).toBe(true);
+    expect(pages[2].stationMode).toBe('dedicated_page');
+  });
+
+  it('FASE 118 computeMeasuredHeightMm restituisce valori identici tra #odl-pdf-pages (1:1) e ODLPreviewModal (scalato/animato)', () => {
+    const pxPerMm = 96 / 25.4;
+    const rulerUnscaledPx = 197 * pxPerMm;
+    const targetHeightMm = 24.3;
+    const elUnscaledPx = targetHeightMm * pxPerMm;
+
+    // 1. Contenitore stampa #odl-pdf-pages (scala 1.0)
+    const printMm = computeMeasuredHeightMm({
+      elRectHeight: elUnscaledPx,
+      elOffsetHeight: Math.round(elUnscaledPx),
+      rulerRectHeight: rulerUnscaledPx,
+      rulerOffsetHeight: Math.round(rulerUnscaledPx),
+      usablePageHeightMm: 197,
+      fallbackMm: 10,
+    });
+
+    // 2. Anteprima ODLPreviewModal (transform: scale(0.75))
+    const previewScaledMm = computeMeasuredHeightMm({
+      elRectHeight: elUnscaledPx * 0.75,
+      elOffsetHeight: Math.round(elUnscaledPx),
+      rulerRectHeight: rulerUnscaledPx * 0.75,
+      rulerOffsetHeight: Math.round(rulerUnscaledPx),
+      usablePageHeightMm: 197,
+      fallbackMm: 10,
+    });
+
+    // 3. Animazione di apertura Dialog con rect temporaneamente a 0 -> fallback pulito su offsetHeight
+    const zeroRectMm = computeMeasuredHeightMm({
+      elRectHeight: 0,
+      elOffsetHeight: Math.round(elUnscaledPx),
+      rulerRectHeight: 0,
+      rulerOffsetHeight: Math.round(rulerUnscaledPx),
+      usablePageHeightMm: 197,
+      fallbackMm: 10,
+    });
+
+    // 4. Distorsione asimmetrica (rect sporco vs offsetHeight pulito) -> prevale offsetHeight
+    const distortedRectMm = computeMeasuredHeightMm({
+      elRectHeight: elUnscaledPx * 1.4,
+      elOffsetHeight: Math.round(elUnscaledPx),
+      rulerRectHeight: rulerUnscaledPx * 0.75,
+      rulerOffsetHeight: Math.round(rulerUnscaledPx),
+      usablePageHeightMm: 197,
+      fallbackMm: 10,
+    });
+
+    expect(printMm).toBeCloseTo(targetHeightMm, 2);
+    expect(previewScaledMm).toBeCloseTo(printMm, 2);
+    expect(zeroRectMm).toBeCloseTo(targetHeightMm, 0);
+    expect(distortedRectMm).toBeCloseTo(targetHeightMm, 0);
   });
 });

@@ -51,6 +51,53 @@ export interface OdlPaginatedPage {
 
 const DEFAULT_USABLE_PAGE_HEIGHT_MM = 197; // A4 landscape 210mm - 2 * 6.5mm laser safe zone
 const DEFAULT_SAFETY_MARGIN_MM = 1.5;
+/** FASE 118: Altezza stimata intestazione di continuazione con QR Code ingrandito 25mm × 25mm + quiet zone */
+export const DEFAULT_CONTINUATION_HEADER_MM = 30.5;
+
+export interface MeasureHeightMmParams {
+  elRectHeight: number;
+  elOffsetHeight: number;
+  rulerRectHeight: number;
+  rulerOffsetHeight: number;
+  usablePageHeightMm?: number;
+  fallbackMm: number;
+}
+
+/**
+ * FASE 118: Conversione px -> mm immune allo scaling CSS (es. transform: scale(...) in ODLPreviewModal
+ * o animazioni zoom-in del Dialog), garantendo metriche identiche tra Anteprima e #odl-pdf-pages.
+ */
+export function computeMeasuredHeightMm({
+  elRectHeight,
+  elOffsetHeight,
+  rulerRectHeight,
+  rulerOffsetHeight,
+  usablePageHeightMm = DEFAULT_USABLE_PAGE_HEIGHT_MM,
+  fallbackMm,
+}: MeasureHeightMmParams): number {
+  const safeUsableMm = usablePageHeightMm > 0 ? usablePageHeightMm : DEFAULT_USABLE_PAGE_HEIGHT_MM;
+  const defaultPxPerMm = 96 / 25.4;
+  const unscaledPxPerMm =
+    rulerOffsetHeight > 0 ? rulerOffsetHeight / safeUsableMm : defaultPxPerMm;
+  const offsetMm = elOffsetHeight > 0 ? elOffsetHeight / unscaledPxPerMm : 0;
+
+  if (rulerRectHeight > 0 && elRectHeight > 0) {
+    const scaledPxPerMm = rulerRectHeight / safeUsableMm;
+    const rectMm = elRectHeight / scaledPxPerMm;
+    // Cross-check con offsetHeight non scalato: se una transizione/transform distorce
+    // getBoundingClientRect() in modo asimmetrico, prevale offsetHeight deterministico.
+    if (offsetMm > 0 && Math.abs(rectMm - offsetMm) > 1.5) {
+      return offsetMm;
+    }
+    return rectMm;
+  }
+
+  if (offsetMm > 0) {
+    return offsetMm;
+  }
+
+  return fallbackMm;
+}
 
 function sumHeights(values: number[], start: number = 0, end: number = values.length): number {
   let total = 0;
@@ -329,7 +376,7 @@ export function estimateInitialOdlPaginationInput(
     usablePageHeightMm: DEFAULT_USABLE_PAGE_HEIGHT_MM,
     safetyMarginMm: DEFAULT_SAFETY_MARGIN_MM,
     page1HeaderPlusDetailsMm: headerFirstMm + detailsMm,
-    subsequentHeaderMm: 20.5,
+    subsequentHeaderMm: DEFAULT_CONTINUATION_HEADER_MM,
     footerMm: 23.0,
     pageMetaFooterMm: 6.0,
     splitByCategoryThreshold: resolveOdlLegacyCategorySplitThreshold(config),
