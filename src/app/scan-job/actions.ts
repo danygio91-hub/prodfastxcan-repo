@@ -353,13 +353,37 @@ export async function getJobOrderById(id: string): Promise<JobOrder | null> {
 }
 
 export async function verifyAndGetJobOrder(scannedData: { ordinePF: string; codice: string; qta: string; }): Promise<JobOrder | { error: string; title?: string }> {
-    const scannedCode = scannedData.ordinePF || '';
+    const scannedCode = String(scannedData.ordinePF || '').replace(/[\r\n\t\x00-\x1F\x7F]+/g, '').trim();
     if (!scannedCode) return { error: 'ID Commessa non valido.', title: 'Errore' };
 
     // NUCLEAR FIX: SSoT 'ordinePF' for QR SCANS (predilige commessa attiva dell'anno corrente)
-    const querySnap = await adminDb.collection('jobOrders')
+    let querySnap = await adminDb.collection('jobOrders')
         .where('ordinePF', '==', scannedCode)
         .get();
+
+    // FASE 117-BIS: Fallback sicuro per separatori / <-> - e maiuscole da etichette/pistole
+    if (querySnap.empty) {
+        const candidates = Array.from(
+            new Set(
+                [
+                    scannedCode.toUpperCase(),
+                    scannedCode.replace(/-/g, '/'),
+                    scannedCode.replace(/-/g, '/').toUpperCase(),
+                    scannedCode.replace(/\//g, '-'),
+                    scannedCode.replace(/\//g, '-').toUpperCase(),
+                ].filter((c) => c && c !== scannedCode)
+            )
+        );
+        for (const candidate of candidates) {
+            const altSnap = await adminDb.collection('jobOrders')
+                .where('ordinePF', '==', candidate)
+                .get();
+            if (!altSnap.empty) {
+                querySnap = altSnap;
+                break;
+            }
+        }
+    }
 
     if (querySnap.empty) {
         return { error: `Commessa "${scannedCode}" non trovata (Ricerca esatta fallita).`, title: 'Errore SSoT' };
@@ -1712,11 +1736,20 @@ export async function findLastWeightForLotto(materialId: string | undefined, lot
 
     // 2. Lookup da inventoryRecords approvati per ottenere il materialId associato al lotto + metadati tara,
     //    ma restituendo sempre il residuo idratato SSoT (currentWeightKg / currentQuantity) post-prelievi!
-    const snap = await adminDb
+    let snap = await adminDb
         .collection("inventoryRecords")
         .where("lotto", "==", cleanLotto)
         .where("status", "==", "approved")
         .get();
+
+    // FASE 117-BIS: Fallback case-insensitive/maiuscolo su inventoryRecords prima dello scan su rawMaterials
+    if (snap.empty && cleanLotto.toUpperCase() !== cleanLotto) {
+        snap = await adminDb
+            .collection("inventoryRecords")
+            .where("lotto", "==", cleanLotto.toUpperCase())
+            .where("status", "==", "approved")
+            .get();
+    }
 
     if (!snap.empty) {
         const records = snap.docs

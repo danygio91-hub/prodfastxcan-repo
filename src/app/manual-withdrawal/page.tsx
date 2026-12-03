@@ -25,10 +25,12 @@ import { extractHydratedLots, getHydratedTotalStockUnits, normStockLot, previewW
 import { WithdrawalLivePreviewCard } from '@/components/operator/WithdrawalLivePreviewCard';
 import type { RawMaterial, ActiveMaterialSessionData } from '@/types';
 
-import { MinusSquare, QrCode, Loader2, Camera, AlertTriangle, ArrowLeft, Send, Barcode, Package, Search, Boxes, Info, PlayCircle, Weight, X, Lock, CheckCircle2, AlertCircle, Edit3 } from 'lucide-react';
+import { MinusSquare, QrCode, Loader2, Camera, ArrowLeft, Send, Barcode, Package, Search, Boxes, Info, PlayCircle, Weight, X, Lock, CheckCircle2, AlertCircle, Edit3, ScanBarcode } from 'lucide-react';
 
 
-import { useCameraStream } from '@/hooks/use-camera-stream';
+import { useHardwareQrScanner, useScannerMode } from '@/hooks/useHardwareQrScanner';
+import { DualModeScannerPanel } from '@/components/scanner/DualModeScannerPanel';
+import { extractOrderPfToken, sanitizeHidScanFrame } from '@/lib/qr-scanner-utils';
 import { useBatchSelection } from '@/hooks/useBatchSelection';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 
@@ -65,10 +67,9 @@ export default function ManualWithdrawalPage() {
   const router = useRouter();
   const { toast } = useToast();
 
+  const { isGunMode } = useScannerMode();
   const [scannedMaterial, setScannedMaterial] = useState<RawMaterial | null>(null);
   const [allLots, setAllLots] = useState<LotInfo[]>([]);
-  const [isCapturing, setIsCapturing] = useState(false);
-  const [flash, setFlash] = useState(false);
   const [scanType, setScanType] = useState<ScanType>(null);
   const [jobScannerOpen, setJobScannerOpen] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -78,10 +79,6 @@ export default function ManualWithdrawalPage() {
 
 
   const { activeSessions, startSession, closeSession, getSessionByMaterialId } = useActiveMaterialSession();
-
-
-  const videoRef = useRef<HTMLVideoElement>(null);
-  const { hasPermission } = useCameraStream(!!scanType, videoRef);
 
   const form = useForm<WithdrawalFormValues>({
     resolver: zodResolver(withdrawalFormSchema),
@@ -154,9 +151,11 @@ export default function ManualWithdrawalPage() {
   }, [operator, authLoading, router, toast]);
 
   const handleScan = useCallback(async (code: string) => {
-    setIsCapturing(true);
+    const cleanCode = sanitizeHidScanFrame(code).trim();
+    if (!cleanCode) return;
+
     if (scanType === 'material') {
-      const result = await getRawMaterialByCode(code.trim());
+      const result = await getRawMaterialByCode(cleanCode);
       if ('error' in result) {
         toast({ variant: 'destructive', title: result.title, description: result.error });
       } else {
@@ -165,83 +164,75 @@ export default function ManualWithdrawalPage() {
         toast({ title: "Materiale Trovato", description: result.code });
       }
     } else if (scanType === 'lotto') {
-        const lottoData = await findLastWeightForLotto(scannedMaterial?.id, code.trim());
+        const lottoData = await findLastWeightForLotto(scannedMaterial?.id, cleanCode);
         if (lottoData?.material) {
             setScannedMaterial(lottoData.material);
             form.setValue('materialId', lottoData.material.id);
-            form.setValue('lotto', code.trim());
-            toast({ title: "Lotto Riconosciuto", description: `Materiale: ${lottoData.material.code}, Lotto: ${code.trim()}` });
+            form.setValue('lotto', cleanCode);
+            toast({ title: "Lotto Riconosciuto", description: `Materiale: ${lottoData.material.code}, Lotto: ${cleanCode}` });
         } else {
-            form.setValue('lotto', code.trim());
+            form.setValue('lotto', cleanCode);
             toast({ title: 'Lotto Nuovo', description: 'Nessuno storico trovato per questo lotto.' });
         }
     }
 
     setScanType(null);
-    setIsCapturing(false);
-  }, [scanType, form, toast]);
+  }, [scanType, scannedMaterial?.id, form, toast]);
 
-  const handleJobScanManual = useCallback(async () => {
-    if (!jobVideoRef.current || jobVideoRef.current.paused || jobVideoRef.current.readyState < 2) return;
-    if (!('BarcodeDetector' in window)) return;
+  // FASE 117-BIS: Sparata diretta in attesa iniziale (risolve Materiale o Lotto in 1 colpo)
+  const handleDirectInitialScan = useCallback(async (raw: string) => {
+    const cleanCode = sanitizeHidScanFrame(raw).trim();
+    if (!cleanCode) return;
 
-    setIsCapturing(true);
-    try {
-      const barcodeDetector = new (window as any).BarcodeDetector({ formats: ['qr_code', 'code_128', 'ean_13', 'code_39'] });
-      const barcodes = await barcodeDetector.detect(jobVideoRef.current);
-      if (barcodes.length > 0) {
-        const rawCode = barcodes[0].rawValue.trim();
-        const code = rawCode.includes('@') ? rawCode.split('@')[0].trim() : rawCode;
-        
-        if (code) {
-            const currentJobs = form.getValues('jobOrderPFs') || [];
-            if (!currentJobs.includes(code)) {
-                form.setValue('jobOrderPFs', [...currentJobs, code]);
-                setFlash(true);
-                setTimeout(() => setFlash(false), 500);
-                toast({ title: "Commessa Aggiunta", description: code });
-            } else {
-                toast({ variant: 'destructive', title: "Già in lista", description: code });
-            }
-        }
-      } else {
-        toast({ variant: 'destructive', title: "Nessun QR", description: "Inquadra meglio il codice." });
-      }
-    } catch (error) {
-      console.error("Job scan error:", error);
-    } finally {
-      setIsCapturing(false);
+    const result = await getRawMaterialByCode(cleanCode);
+    if (!('error' in result)) {
+      setScannedMaterial(result);
+      form.setValue('materialId', result.id);
+      toast({ title: "Materiale Trovato", description: result.code });
+      return;
     }
+
+    const lottoData = await findLastWeightForLotto(undefined, cleanCode);
+    if (lottoData?.material) {
+      setScannedMaterial(lottoData.material);
+      form.setValue('materialId', lottoData.material.id);
+      form.setValue('lotto', cleanCode);
+      toast({ title: "Lotto Riconosciuto", description: `Materiale: ${lottoData.material.code}, Lotto: ${cleanCode}` });
+      return;
+    }
+
+    toast({
+      variant: 'destructive',
+      title: 'Codice Non Trovato',
+      description: `Nessun materiale o lotto trovato per "${cleanCode}".`,
+    });
   }, [form, toast]);
 
+  useHardwareQrScanner({
+    enabled: !scannedMaterial && !scanType && !jobScannerOpen && !isSubmitting,
+    priority: 5,
+    onScan: handleDirectInitialScan,
+  });
 
-  const triggerScan = async () => {
-    if (!videoRef.current || videoRef.current.paused || videoRef.current.readyState < 2) {
-      toast({ variant: 'destructive', title: 'Fotocamera non pronta.' });
+  const handleJobCodeAcquired = useCallback((rawValue: string) => {
+    const parsed = extractOrderPfToken(rawValue);
+    if (!parsed.ok) {
+      toast({
+        variant: 'destructive',
+        title: parsed.isLayoutAnomaly ? 'Layout Tastiera Pistola Non Valido' : 'QR non Valido',
+        description: parsed.error,
+      });
       return;
     }
-    if (!('BarcodeDetector' in window)) {
-      toast({ variant: 'destructive', title: 'Funzionalità non supportata.' });
-      return;
+    const code = parsed.ordinePF;
+    const currentJobs = form.getValues('jobOrderPFs') || [];
+    if (!currentJobs.includes(code)) {
+      form.setValue('jobOrderPFs', [...currentJobs, code]);
+      toast({ title: "Commessa Aggiunta", description: code });
+    } else {
+      toast({ variant: 'destructive', title: "Già in lista", description: code });
     }
-
-    setIsCapturing(true);
-    try {
-      const barcodeDetector = new (window as any).BarcodeDetector({ formats: ['qr_code', 'code_128', 'ean_13', 'code_39'] });
-      const barcodes = await barcodeDetector.detect(videoRef.current);
-      if (barcodes.length > 0) {
-        setFlash(true);
-        setTimeout(() => setFlash(false), 500);
-        await handleScan(barcodes[0].rawValue);
-      } else {
-        toast({ variant: 'destructive', title: 'Nessun codice trovato.' });
-      }
-    } catch (error) {
-      toast({ variant: 'destructive', title: 'Errore durante la scansione.' });
-    } finally {
-      setIsCapturing(false);
-    }
-  };
+  }, [form, toast]);
 
   const onSubmit = async (values: WithdrawalFormValues, isFinished: boolean = false) => {
     if (!operator || !scannedMaterial) return;
@@ -365,49 +356,24 @@ export default function ManualWithdrawalPage() {
         <DialogTitle className="text-lg font-black uppercase tracking-tight text-white flex items-center gap-2">
             <Camera className="h-5 w-5 text-primary" /> Scansione {scanType === 'material' ? 'Materiale' : 'Lotto'}
         </DialogTitle>
-        <DialogDescription className="text-[10px] font-bold uppercase text-slate-500">Inquadra e premi SPARA</DialogDescription>
+        <DialogDescription className="text-[10px] font-bold uppercase text-slate-500">
+          {isGunMode ? 'Pistola pronta — Spara il codice' : 'Inquadra e scansiona oppure spara con pistola USB'}
+        </DialogDescription>
       </DialogHeader>
-      <div className="p-6 pt-0">
-        <div className="relative aspect-video bg-black rounded-2xl overflow-hidden my-4 border-4 border-slate-700 shadow-inner group">
-            <video ref={videoRef} className="w-full h-full object-cover" autoPlay muted playsInline />
-            
-            {/* Flash Effect */}
-            <div className={cn(
-                "absolute inset-0 bg-green-500/40 transition-opacity duration-300 pointer-events-none",
-                flash ? "opacity-100" : "opacity-0"
-            )} />
-
-            {!hasPermission && (
-                <div className="absolute inset-0 bg-black/80 flex flex-col items-center justify-center text-center p-4">
-                    <AlertTriangle className="h-12 w-12 text-destructive mb-4" />
-                    <p className="text-white font-semibold">Accesso Fotocamera Negato</p>
-                </div>
-            )}
-
-            {/* SPARA BUTTON Overlay */}
-            <div className="absolute inset-x-0 bottom-4 flex justify-center">
-                <Button 
-                    onClick={triggerScan}
-                    disabled={isCapturing || !hasPermission}
-                    className="h-16 w-16 rounded-full bg-white/20 hover:bg-white/40 border-4 border-white shadow-2xl transition-all active:scale-90"
-                >
-                    <div className="h-10 w-10 rounded-full bg-red-600 group-hover:bg-red-500 shadow-inner" />
-                </Button>
-            </div>
-            <div className="absolute bottom-2 w-full text-center">
-                <span className="text-[10px] font-black uppercase text-white shadow-black drop-shadow-md">Tasto SPARA</span>
-            </div>
-        </div>
-        <div className="flex flex-col gap-2">
-             <Button variant="outline" onClick={() => setScanType(null)} className="w-full h-12 border-slate-700 text-slate-300 uppercase font-black text-xs tracking-widest">Annulla</Button>
-        </div>
+      <div className="p-6 pt-3">
+        <DualModeScannerPanel
+          priority={30}
+          active={!!scanType}
+          formats={['qr_code', 'code_128', 'ean_13', 'code_39']}
+          scanButtonLabel="Scansiona"
+          darkSurface
+          onScan={handleScan}
+          onCancel={() => setScanType(null)}
+          cancelLabel="Annulla"
+        />
       </div>
     </DialogContent>
   );
-  
-  const jobVideoRef = useRef<HTMLVideoElement>(null);
-  const { hasPermission: hasJobPermission } = useCameraStream(jobScannerOpen, jobVideoRef);
-
 
   const renderJobScannerView = () => (
     <DialogContent className="max-w-md p-0 overflow-hidden border-2 border-primary/20 shadow-2xl bg-slate-900 text-white">
@@ -415,39 +381,19 @@ export default function ManualWithdrawalPage() {
         <DialogTitle className="text-lg font-black uppercase tracking-tight flex items-center gap-2 text-white">
             <Camera className="h-5 w-5 text-primary" /> Scanner Commesse
         </DialogTitle>
-        <DialogDescription className="text-[10px] font-bold uppercase text-slate-500 italic">Inquadra e premi SPARA (Scansione Multipla)</DialogDescription>
+        <DialogDescription className="text-[10px] font-bold uppercase text-slate-500 italic">
+          {isGunMode ? 'Pistola pronta — Spara gli ODL in sequenza' : 'Inquadra e premi Scansiona (Scansione Multipla)'}
+        </DialogDescription>
       </DialogHeader>
-      <div className="p-6 pt-0 space-y-4">
-        <div className="relative aspect-video bg-black rounded-2xl overflow-hidden my-4 border-4 border-slate-700 shadow-inner group">
-            <video ref={jobVideoRef} className="w-full h-full object-cover" autoPlay muted playsInline />
-            
-            {/* Flash Effect */}
-            <div className={cn(
-                "absolute inset-0 bg-green-500/40 transition-opacity duration-300 pointer-events-none",
-                flash ? "opacity-100" : "opacity-0"
-            )} />
-
-            {!hasJobPermission && (
-                <div className="absolute inset-0 bg-black/80 flex flex-col items-center justify-center text-center p-4">
-                    <AlertTriangle className="h-12 w-12 text-destructive mb-4" />
-                    <p className="text-white font-semibold">Accesso Fotocamera Negato</p>
-                </div>
-            )}
-
-            {/* SPARA BUTTON Overlay */}
-            <div className="absolute inset-x-0 bottom-4 flex justify-center">
-                <Button 
-                    onClick={handleJobScanManual}
-                    disabled={isCapturing || !hasJobPermission}
-                    className="h-16 w-16 rounded-full bg-white/20 hover:bg-white/40 border-4 border-white shadow-2xl transition-all active:scale-90"
-                >
-                    <div className="h-10 w-10 rounded-full bg-red-600 group-hover:bg-red-500 shadow-inner" />
-                </Button>
-            </div>
-            <div className="absolute bottom-2 w-full text-center">
-                <span className="text-[10px] font-black uppercase text-white shadow-black drop-shadow-md">Tasto SPARA</span>
-            </div>
-        </div>
+      <div className="p-6 pt-3 space-y-4">
+        <DualModeScannerPanel
+          priority={30}
+          active={jobScannerOpen}
+          formats={['qr_code', 'code_128', 'ean_13', 'code_39']}
+          scanButtonLabel="Scansiona Commessa"
+          darkSurface
+          onScan={handleJobCodeAcquired}
+        />
 
         <div className="space-y-4">
             <div className="bg-slate-950/50 p-4 rounded-xl space-y-2 border border-slate-800">
@@ -858,6 +804,19 @@ export default function ManualWithdrawalPage() {
                           </p>
                       </div>
                       <div className="flex flex-col gap-3 max-w-sm mx-auto w-full">
+                        <div className={cn(
+                          "flex items-center justify-center gap-2 px-3 py-2 rounded-lg border text-xs font-semibold",
+                          isGunMode
+                            ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-700 dark:text-emerald-300"
+                            : "bg-muted/40 border-border text-muted-foreground"
+                        )}>
+                          <ScanBarcode className="h-4 w-4 shrink-0" />
+                          <span>
+                            {isGunMode
+                              ? 'Pistola pronta — Spara materiale o lotto in 1 colpo'
+                              : 'Pistola USB attiva — Spara oppure usa i pulsanti'}
+                          </span>
+                        </div>
                         <Button type="button" onClick={() => setScanType('material')} className="h-16 rounded-2xl shadow-lg hover:shadow-primary/20 transition-all font-black uppercase text-xs tracking-widest w-full">
                           <QrCode className="mr-2 h-6 w-6" /> Scansiona Materiale
                         </Button>

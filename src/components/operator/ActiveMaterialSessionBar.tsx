@@ -30,7 +30,9 @@ import { addJobsToSession, abortMaterialSession } from '@/app/actions/material-s
 import { getMaterialWithdrawalsForMaterial } from '@/app/admin/batch-management/actions';
 import { format } from 'date-fns';
 import { it } from 'date-fns/locale';
-import { useCameraStream } from '@/hooks/use-camera-stream';
+import { useHardwareQrScanner } from '@/hooks/useHardwareQrScanner';
+import { DualModeScannerPanel } from '@/components/scanner/DualModeScannerPanel';
+import { extractOrderPfToken } from '@/lib/qr-scanner-utils';
 import { cn } from '@/lib/utils';
 import { doc, getDoc } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
@@ -305,42 +307,35 @@ function AddJobDialog({ sessionId, isOpen, onOpenChange }: { sessionId: string; 
     const [isLinking, setIsLinking] = useState(false);
     const { toast } = useToast();
 
-    const videoRef = React.useRef<HTMLVideoElement>(null);
     const [scannerOpen, setScannerOpen] = useState(false);
-    const [isCapturing, setIsCapturing] = useState(false);
-    const [flash, setFlash] = useState(false);
-    const { hasPermission } = useCameraStream(scannerOpen && isOpen, videoRef);
 
-    const triggerScan = useCallback(async () => {
-        if (!videoRef.current || videoRef.current.paused || videoRef.current.readyState < 2) return;
-        if (!('BarcodeDetector' in window)) return;
-
-        setIsCapturing(true);
-        try {
-            const detector = new (window as any).BarcodeDetector({ formats: ['qr_code', 'code_128'] });
-            const barcodes = await detector.detect(videoRef.current);
-            if (barcodes.length > 0) {
-                const rawCode = barcodes[0].rawValue.trim();
-                const code = rawCode.includes('@') ? rawCode.split('@')[0].trim() : rawCode;
-                if (code) {
-                    if (stagingPFs.includes(code)) {
-                        toast({ variant: 'destructive', title: "Già in lista", description: code });
-                    } else {
-                        setStagingPFs(prev => [...prev, code]);
-                        setFlash(true);
-                        setTimeout(() => setFlash(false), 500);
-                        toast({ title: "Acquisito", description: code });
-                    }
-                }
-            } else {
-                toast({ variant: 'destructive', title: "Nessun codice", description: "Inquadra meglio il QR." });
-            }
-        } catch (e) {
-            console.error("Scan error:", e);
-        } finally {
-            setIsCapturing(false);
+    const handleAcquireCode = useCallback((rawValue: string) => {
+        const parsed = extractOrderPfToken(rawValue);
+        if (!parsed.ok) {
+            toast({
+                variant: 'destructive',
+                title: parsed.isLayoutAnomaly ? 'Layout Tastiera Pistola Non Valido' : 'QR non Valido',
+                description: parsed.error,
+            });
+            return;
         }
-    }, [stagingPFs, toast]);
+        const code = parsed.ordinePF;
+        setStagingPFs(prev => {
+            if (prev.includes(code)) {
+                toast({ variant: 'destructive', title: "Già in lista", description: code });
+                return prev;
+            }
+            toast({ title: "Acquisito", description: code });
+            return [...prev, code];
+        });
+    }, [toast]);
+
+    // FASE 117-BIS: Consente di sparare in sequenza più ODL direttamente sulla Staging Area
+    useHardwareQrScanner({
+        enabled: isOpen && !scannerOpen && !isLinking,
+        priority: 25,
+        onScan: handleAcquireCode,
+    });
 
     const handleConfirmLinking = async () => {
         if (stagingPFs.length === 0) return;
@@ -385,34 +380,16 @@ function AddJobDialog({ sessionId, isOpen, onOpenChange }: { sessionId: string; 
                 
                 <div className="space-y-4 py-2">
                     {scannerOpen ? (
-                        <div className="space-y-4">
-                            <div className="relative aspect-video bg-black rounded-2xl overflow-hidden border-4 border-slate-700 shadow-inner">
-                                <video ref={videoRef} className="w-full h-full object-cover" autoPlay muted playsInline />
-                                
-                                {/* Flash Effect */}
-                                <div className={cn(
-                                    "absolute inset-0 bg-green-500/40 transition-opacity duration-300 pointer-events-none",
-                                    flash ? "opacity-100" : "opacity-0"
-                                )} />
-
-                                {/* SPARA BUTTON Overlay */}
-                                <div className="absolute inset-x-0 bottom-4 flex justify-center">
-                                    <Button 
-                                        onClick={triggerScan}
-                                        disabled={isCapturing}
-                                        className="h-16 w-16 rounded-full bg-white/20 hover:bg-white/40 border-4 border-white shadow-2xl transition-all active:scale-90 group"
-                                    >
-                                        <div className="h-10 w-10 rounded-full bg-red-600 group-hover:bg-red-500 shadow-inner" />
-                                    </Button>
-                                </div>
-                                <div className="absolute bottom-2 w-full text-center">
-                                    <span className="text-[10px] font-black uppercase text-white shadow-black drop-shadow-md">Tasto SPARA</span>
-                                </div>
-                            </div>
-                            <Button variant="outline" className="w-full h-12 font-black uppercase text-xs tracking-widest border-slate-700 text-slate-300" onClick={() => setScannerOpen(false)}>
-                                <X className="mr-2 h-4 w-4" /> Chiudi Scanner
-                            </Button>
-                        </div>
+                        <DualModeScannerPanel
+                            priority={30}
+                            active={isOpen && scannerOpen}
+                            formats={['qr_code', 'code_128']}
+                            scanButtonLabel="Scansiona Commessa"
+                            darkSurface
+                            onScan={handleAcquireCode}
+                            onCancel={() => setScannerOpen(false)}
+                            cancelLabel="Chiudi Scanner"
+                        />
                     ) : (
                         <div className="space-y-4">
                             {/* STAGING AREA LIST */}

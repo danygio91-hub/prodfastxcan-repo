@@ -49,7 +49,6 @@ import {
   Warehouse,
   QrCode,
   Loader2,
-  Camera,
   AlertTriangle,
   ArrowLeft,
   Weight,
@@ -70,7 +69,8 @@ import {
   DialogTitle,
   DialogFooter,
 } from '@/components/ui/dialog';
-import { useCameraStream } from '@/hooks/use-camera-stream';
+import { DualModeScannerPanel } from '@/components/scanner/DualModeScannerPanel';
+import { sanitizeHidScanFrame } from '@/lib/qr-scanner-utils';
 import {
   computeInventoryMetrics,
   getAggregatedLotsForMaterial,
@@ -104,7 +104,6 @@ export default function InventoryPage() {
   const [scannedMaterial, setScannedMaterial] = useState<RawMaterial | null>(null);
   const [packagingItems, setPackagingItems] = useState<Packaging[]>([]);
   const [activeSession, setActiveSession] = useState<InventoryCountingSession | null>(null);
-  const [isCapturing, setIsCapturing] = useState(false);
   const [isLottoScanOpen, setIsLottoScanOpen] = useState(false);
   const [showAllPackaging, setShowAllPackaging] = useState(false);
 
@@ -112,12 +111,6 @@ export default function InventoryPage() {
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState<RawMaterial[]>([]);
   const [isSearchingMaterials, setIsSearchingMaterials] = useState(false);
-
-  const videoRef = useRef<HTMLVideoElement>(null);
-  const { hasPermission: hasCameraPermission } = useCameraStream(
-    step === 'scan_material' || isLottoScanOpen,
-    videoRef
-  );
 
   const form = useForm<InventoryFormValues>({
     resolver: zodResolver(inventoryFormSchema),
@@ -269,7 +262,9 @@ export default function InventoryPage() {
   const handleMaterialScanned = useCallback(
     async (code: string) => {
       setIsLottoScanOpen(false);
-      const result = await getRawMaterialByCode(code.trim());
+      const clean = sanitizeHidScanFrame(code).trim();
+      if (!clean) return;
+      const result = await getRawMaterialByCode(clean);
       if ('error' in result) {
         toast({
           variant: 'destructive',
@@ -298,7 +293,8 @@ export default function InventoryPage() {
 
   const handleLottoScanned = useCallback(
     (code: string) => {
-      const trimmed = code.trim();
+      const trimmed = sanitizeHidScanFrame(code).trim();
+      if (!trimmed) return;
       form.setValue('lotto', trimmed, { shouldValidate: true });
       const matched = aggregatedLots.find(
         (l) => l.normLotto === normInventoryLot(trimmed)
@@ -316,42 +312,6 @@ export default function InventoryPage() {
     },
     [form, toast, aggregatedLots, inputUnit]
   );
-
-  const triggerScan = async (onScan: (code: string) => void) => {
-    if (
-      !videoRef.current ||
-      videoRef.current.paused ||
-      videoRef.current.readyState < 2
-    ) {
-      toast({ variant: 'destructive', title: 'Fotocamera non pronta.' });
-      return;
-    }
-    if (!('BarcodeDetector' in window)) {
-      toast({
-        variant: 'destructive',
-        title: 'Funzionalità non supportata.',
-        description: 'Usa la ricerca manuale qui sotto per selezionare materiale e lotto.',
-      });
-      return;
-    }
-
-    setIsCapturing(true);
-    try {
-      const barcodeDetector = new (window as any).BarcodeDetector({
-        formats: ['qr_code', 'code_128', 'ean_13', 'code_39'],
-      });
-      const barcodes = await barcodeDetector.detect(videoRef.current);
-      if (barcodes.length > 0) {
-        onScan(barcodes[0].rawValue);
-      } else {
-        toast({ variant: 'destructive', title: 'Nessun codice trovato.' });
-      }
-    } catch {
-      toast({ variant: 'destructive', title: 'Errore durante la scansione.' });
-    } finally {
-      setIsCapturing(false);
-    }
-  };
 
   const onSubmit = async (values: InventoryFormValues) => {
     if (!operator || !scannedMaterial) {
@@ -500,66 +460,26 @@ export default function InventoryPage() {
 
           {step === 'scan_material' && (
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-              {/* Colonna 1: Scanner QR/Barcode */}
+              {/* Colonna 1: Scanner QR/Barcode Dual-Mode */}
               <Card className="flex flex-col justify-between">
                 <CardHeader>
                   <CardTitle className="flex items-center gap-2">
-                    <Camera className="h-5 w-5 text-primary" />
-                    1A. Scansione Fotocamera
+                    <QrCode className="h-5 w-5 text-primary" />
+                    1A. Scansione Materiale
                   </CardTitle>
                   <CardDescription>
-                    Inquadra il codice a barre o QR code della materia prima.
+                    Inquadra con la fotocamera o spara direttamente con la pistola USB il codice della materia prima.
                   </CardDescription>
                 </CardHeader>
                 <CardContent>
-                  <div className="relative grid place-items-center aspect-video bg-black rounded-lg overflow-hidden">
-                    <video
-                      ref={videoRef}
-                      className="w-full h-full object-cover"
-                      autoPlay
-                      muted
-                      playsInline
-                    />
-                    {hasCameraPermission === false && (
-                      <div className="absolute inset-0 bg-black/80 flex flex-col items-center justify-center text-center p-4">
-                        <Alert variant="destructive">
-                          <AlertTriangle className="h-4 w-4" />
-                          <AlertTitle>Fotocamera Non Disponibile</AlertTitle>
-                          <AlertDescription>
-                            Usa la ricerca manuale a fianco per selezionare Materiale e Lotto.
-                          </AlertDescription>
-                        </Alert>
-                      </div>
-                    )}
-                    {hasCameraPermission && (
-                      <div className="absolute inset-0 grid place-items-center pointer-events-none">
-                        <div className="w-5/6 h-2/5 relative">
-                          <div className="absolute top-0 left-0 w-8 h-8 border-t-4 border-l-4 border-primary rounded-tl-lg"></div>
-                          <div className="absolute top-0 right-0 w-8 h-8 border-t-4 border-r-4 border-primary rounded-tr-lg"></div>
-                          <div className="absolute bottom-0 left-0 w-8 h-8 border-b-4 border-l-4 border-primary rounded-bl-lg"></div>
-                          <div className="absolute bottom-0 right-0 w-8 h-8 border-b-4 border-r-4 border-primary rounded-br-lg"></div>
-                          <div className="absolute w-full top-1/2 -translate-y-1/2 h-0.5 bg-red-500/80 shadow-[0_0_4px_1px_#ef4444]"></div>
-                        </div>
-                      </div>
-                    )}
-                  </div>
+                  <DualModeScannerPanel
+                    priority={10}
+                    active={step === 'scan_material' && !isLottoScanOpen}
+                    formats={['qr_code', 'code_128', 'ean_13', 'code_39']}
+                    scanButtonLabel="Scansiona Materiale"
+                    onScan={handleMaterialScanned}
+                  />
                 </CardContent>
-                <CardFooter>
-                  <Button
-                    onClick={() => triggerScan(handleMaterialScanned)}
-                    disabled={isCapturing || !hasCameraPermission}
-                    className="w-full h-12"
-                  >
-                    {isCapturing ? (
-                      <Loader2 className="h-5 w-5 animate-spin" />
-                    ) : (
-                      <Camera className="h-5 w-5" />
-                    )}
-                    <span className="ml-2">
-                      {isCapturing ? 'Scansionando...' : 'Scansiona Materiale'}
-                    </span>
-                  </Button>
-                </CardFooter>
               </Card>
 
               {/* Colonna 2: Fallback di Ricerca Manuale Materiale / Lotto */}
@@ -1113,38 +1033,15 @@ export default function InventoryPage() {
             <DialogHeader>
               <DialogTitle>Scansiona Codice Lotto</DialogTitle>
             </DialogHeader>
-            <div className="relative grid place-items-center aspect-video bg-black rounded-lg overflow-hidden my-4">
-              <video
-                ref={videoRef}
-                className="w-full h-full object-cover"
-                autoPlay
-                muted
-                playsInline
-              />
-              <div className="absolute inset-0 grid place-items-center pointer-events-none">
-                <div className="w-5/6 h-2/5 relative">
-                  <div className="absolute top-0 left-0 w-8 h-8 border-t-4 border-l-4 border-primary rounded-tl-lg"></div>
-                  <div className="absolute top-0 right-0 w-8 h-8 border-t-4 border-r-4 border-primary rounded-tr-lg"></div>
-                  <div className="absolute bottom-0 left-0 w-8 h-8 border-b-4 border-l-4 border-primary rounded-bl-lg"></div>
-                  <div className="absolute bottom-0 right-0 w-8 h-8 border-b-4 border-r-4 border-primary rounded-br-lg"></div>
-                  <div className="absolute w-full top-1/2 -translate-y-1/2 h-0.5 bg-red-500/80 shadow-[0_0_4px_1px_#ef4444]"></div>
-                </div>
-              </div>
-            </div>
-            <DialogFooter>
-              <Button
-                onClick={() => triggerScan(handleLottoScanned)}
-                disabled={isCapturing || !hasCameraPermission}
-                className="w-full"
-              >
-                {isCapturing ? (
-                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                ) : (
-                  <Camera className="mr-2 h-4 w-4" />
-                )}
-                {isCapturing ? 'Scansionando...' : 'Scansiona Lotto'}
-              </Button>
-            </DialogFooter>
+            <DualModeScannerPanel
+              priority={30}
+              active={isLottoScanOpen}
+              formats={['qr_code', 'code_128', 'ean_13', 'code_39']}
+              scanButtonLabel="Scansiona Lotto"
+              onScan={handleLottoScanned}
+              onCancel={() => setIsLottoScanOpen(false)}
+              cancelLabel="Annulla"
+            />
           </DialogContent>
         </Dialog>
       </AppShell>

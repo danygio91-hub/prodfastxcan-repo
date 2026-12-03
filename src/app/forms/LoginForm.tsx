@@ -9,7 +9,9 @@ import * as z from 'zod';
 
 import { login } from '@/lib/auth';
 import { useAuth } from '@/components/auth/AuthProvider';
-import { useCameraStream } from '@/hooks/use-camera-stream';
+import { useHardwareQrScanner, useScannerMode } from '@/hooks/useHardwareQrScanner';
+import { parseOperatorLoginQr } from '@/lib/qr-scanner-utils';
+import { DualModeScannerPanel, ScannerModeToggle } from '@/components/scanner/DualModeScannerPanel';
 
 import { useToast } from '@/hooks/use-toast';
 import { cn } from '@/lib/utils';
@@ -19,7 +21,7 @@ import { Label } from '@/components/ui/label';
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from '@/components/ui/card';
 import { Form, FormControl, FormField, FormItem, FormLabel, FormMessage } from '@/components/ui/form';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
-import { QrCode, Lock, LogIn, User, Loader2, KeyRound, AlertTriangle, Clock, ScanLine, Download, PackagePlus, Camera, TestTube } from 'lucide-react';
+import { QrCode, Lock, LogIn, User, Loader2, KeyRound, Clock, ScanLine, Download, PackagePlus, ScanBarcode } from 'lucide-react';
 
 
 // Add type for the install prompt event
@@ -40,14 +42,14 @@ const manualLoginSchema = z.object({
 
 type LoginStep = 'initial' | 'camera' | 'logging_in' | 'manual_login';
 
+const LAST_LOGIN_TARGET_KEY = 'prodfast_last_login_target';
+
 export default function LoginForm() {
     const [step, setStep] = useState<LoginStep>('initial');
-    const [isScanning, setIsScanning] = useState(false);
-    const videoRef = useRef<HTMLVideoElement>(null);
-    const { hasPermission: hasCameraPermission } = useCameraStream(step === 'camera', videoRef);
 
     const { toast } = useToast();
     const { user, operator, loading: authLoading } = useAuth();
+    const { isGunMode } = useScannerMode();
 
     const manualForm = useForm<z.infer<typeof manualLoginSchema>>({
         resolver: zodResolver(manualLoginSchema),
@@ -70,55 +72,49 @@ export default function LoginForm() {
             setStep('manual_login');
         }
     }, [toast]);
+
+    const handleQrBadgeScan = useCallback(
+      (raw: string, applySavedTargetIfInitial: boolean = false) => {
+        const parsed = parseOperatorLoginQr(raw);
+        if (!parsed.ok) {
+          toast({
+            variant: 'destructive',
+            title: parsed.isLayoutAnomaly ? 'Layout Tastiera Pistola Non Valido' : 'Dati QR non Validi',
+            description: parsed.error,
+          });
+          return;
+        }
+
+        if (applySavedTargetIfInitial && typeof window !== 'undefined') {
+          const savedTarget = localStorage.getItem(LAST_LOGIN_TARGET_KEY);
+          if (savedTarget) {
+            localStorage.setItem('login_redirect_path', savedTarget);
+          } else {
+            localStorage.removeItem('login_redirect_path');
+          }
+        }
+
+        void performLogin(parsed.username, parsed.password);
+      },
+      [performLogin, toast]
+    );
+
+    // FASE 117-BIS: Ascolto "spara subito" sul badge direttamente dalla schermata iniziale
+    useHardwareQrScanner({
+      enabled: step === 'initial',
+      priority: 5,
+      onScan: (raw) => handleQrBadgeScan(raw, true),
+    });
     
     const handleQrLoginClick = (targetPath: string | null) => {
       if (targetPath) {
         localStorage.setItem('login_redirect_path', targetPath);
+        localStorage.setItem(LAST_LOGIN_TARGET_KEY, targetPath);
       } else {
         localStorage.removeItem('login_redirect_path');
+        localStorage.removeItem(LAST_LOGIN_TARGET_KEY);
       }
       setStep('camera');
-    };
-    
-    const triggerScan = async () => {
-        if (typeof window === 'undefined' || !('BarcodeDetector' in window)) {
-          toast({ variant: 'destructive', title: 'Funzionalità non Supportata', description: 'Il tuo browser non supporta la scansione dei codici a barre.' });
-          return;
-        }
-
-        if (!videoRef.current || videoRef.current.paused || videoRef.current.readyState < 2) {
-            toast({ variant: 'destructive', title: 'Fotocamera non Pronta', description: 'Attendere che il video sia attivo.' });
-            return;
-        }
-
-        setIsScanning(true);
-        toast({ title: 'Scansione...', description: 'Alla ricerca di un codice nel frame.' });
-        
-        try {
-            const barcodeDetector = new (window as any).BarcodeDetector({ formats: ['qr_code'] });
-            const barcodes = await barcodeDetector.detect(videoRef.current);
-
-            if (barcodes.length > 0) {
-                setStep('initial'); // Stop the camera
-                const [username, password] = barcodes[0].rawValue.split('@');
-                if (username && password) {
-                     performLogin(username, password);
-                } else {
-                    toast({
-                        variant: 'destructive',
-                        title: 'Dati QR non Validi',
-                        description: 'Il formato del QR code per il login non è corretto.',
-                    });
-                    setStep('initial');
-                }
-            } else {
-                toast({ variant: 'destructive', title: 'Nessun Codice Trovato', description: 'Assicurati che il codice sia ben visibile e riprova.' });
-            }
-        } catch (error) {
-            toast({ variant: 'destructive', title: 'Errore di Scansione', description: 'Impossibile processare l\'immagine.' });
-        } finally {
-            setIsScanning(false);
-        }
     };
 
 
@@ -153,12 +149,28 @@ export default function LoginForm() {
             case 'initial':
                 return (
                     <>
-                        <CardHeader className="items-center text-center">
+                        <CardHeader className="items-center text-center relative space-y-2">
+                            <div className="w-full flex justify-end">
+                              <ScannerModeToggle compact />
+                            </div>
                             <Image src="/logo.png" alt="PFXcan Logo" width={150} height={100} unoptimized={true} priority={true} />
                             <CardTitle className="text-2xl font-headline">Benvenuto in PFXcan</CardTitle>
-                             <CardDescription className="text-muted-foreground">Seleziona una modalità di accesso.</CardDescription>
+                            <CardDescription className="text-muted-foreground">Seleziona una modalità di accesso o spara il badge.</CardDescription>
                         </CardHeader>
                         <CardContent className="flex flex-col gap-4">
+                            <div className={cn(
+                              "flex items-center justify-center gap-2 px-3 py-2 rounded-lg border text-xs font-semibold",
+                              isGunMode
+                                ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-700 dark:text-emerald-300"
+                                : "bg-muted/40 border-border text-muted-foreground"
+                            )}>
+                              <ScanBarcode className="h-4 w-4 shrink-0" />
+                              <span>
+                                {isGunMode
+                                  ? 'Pistola pronta — Spara il tuo badge per entrare'
+                                  : 'Pistola USB attiva — Spara il badge oppure usa i pulsanti'}
+                              </span>
+                            </div>
                             <Button onClick={() => handleQrLoginClick(null)} size="lg" className="h-14 text-lg">
                                <QrCode className="mr-3 h-6 w-6" />
                                 Accesso Standard (QR)
@@ -206,36 +218,24 @@ export default function LoginForm() {
             case 'camera':
                 return (
                     <div>
-                         <CardHeader>
-                            <CardTitle className="text-center font-headline">Scansione QR Code</CardTitle>
-                            <CardDescription className="text-center">Inquadra il QR code e premi il pulsante per scansionare.</CardDescription>
+                         <CardHeader className="space-y-2">
+                            <div className="flex justify-end">
+                              <ScannerModeToggle compact />
+                            </div>
+                            <CardTitle className="text-center font-headline">Scansione Badge QR</CardTitle>
+                            <CardDescription className="text-center">Inquadra il QR code oppure spara direttamente il badge.</CardDescription>
                         </CardHeader>
-                        <CardContent className="relative grid place-items-center aspect-square bg-black rounded-lg overflow-hidden">
-                             <video ref={videoRef} className="w-full h-full object-cover" autoPlay muted playsInline />
-                             <div className="absolute inset-0 grid place-items-center pointer-events-none">
-                                <div className="w-2/3 h-2/3 relative">
-                                    <div className="absolute top-0 left-0 w-8 h-8 border-t-4 border-l-4 border-primary rounded-tl-lg"></div>
-                                    <div className="absolute top-0 right-0 w-8 h-8 border-t-4 border-r-4 border-primary rounded-tr-lg"></div>
-                                    <div className="absolute bottom-0 left-0 w-8 h-8 border-b-4 border-l-4 border-primary rounded-bl-lg"></div>
-                                    <div className="absolute bottom-0 right-0 w-8 h-8 border-b-4 border-r-4 border-primary rounded-br-lg"></div>
-                                    <div className="absolute w-full top-1/2 -translate-y-1/2 h-0.5 bg-red-500/80 shadow-[0_0_4px_1px_#ef4444]"></div>
-                                </div>
-                             </div>
-                             {hasCameraPermission === false && (
-                                <div className="absolute inset-0 bg-black/80 flex flex-col items-center justify-center text-center p-4">
-                                    <AlertTriangle className="h-12 w-12 text-destructive mb-4" />
-                                    <p className="text-destructive-foreground font-semibold">Accesso alla fotocamera negato</p>
-                                    <p className="text-sm text-muted-foreground mt-2">Controlla i permessi del browser per continuare.</p>
-                                </div>
-                            )}
+                        <CardContent>
+                          <DualModeScannerPanel
+                            priority={15}
+                            active={step === 'camera'}
+                            formats={['qr_code']}
+                            aspectClassName="aspect-square"
+                            scanButtonLabel="Scansiona"
+                            onScan={(raw) => handleQrBadgeScan(raw, false)}
+                            onCancel={() => setStep('initial')}
+                          />
                         </CardContent>
-                        <CardFooter className="pt-6 flex flex-col gap-2">
-                             <Button onClick={triggerScan} disabled={isScanning || !hasCameraPermission} className="w-full h-14">
-                                {isScanning ? <Loader2 className="h-6 w-6 animate-spin" /> : <Camera className="h-6 w-6" />}
-                                <span className="ml-2 text-lg">{isScanning ? 'Scansionando...' : 'Scansiona'}</span>
-                             </Button>
-                            <Button variant="outline" className="w-full" onClick={() => setStep('initial')}>Annulla</Button>
-                        </CardFooter>
                     </div>
                 );
             case 'manual_login':

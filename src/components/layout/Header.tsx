@@ -26,6 +26,7 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { Avatar, AvatarImage, AvatarFallback } from "@/components/ui/avatar";
+import { ScannerModeToggle } from '@/components/scanner/DualModeScannerPanel';
 import { cn } from '@/lib/utils';
 
 const adminNavItems = [
@@ -180,6 +181,7 @@ export default function Header() {
         )}
 
         <div className="flex items-center space-x-2">
+          {!isAdminPage && <ScannerModeToggle compact />}
           <TooltipProvider delayDuration={0}>
             {showExitButton && (
               <Tooltip>

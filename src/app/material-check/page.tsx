@@ -26,7 +26,10 @@ import { extractHydratedLots, normStockLot, type HydratedLotInfo as LotInfo } fr
 import type { RawMaterial } from '@/types';
 import { db } from '@/lib/firebase';
 import { collection, getDocs } from 'firebase/firestore';
-import { QrCode, AlertTriangle, SearchCheck, Send, Loader2, Keyboard, History, ArrowUpCircle, ArrowDownCircle, Camera, Barcode, Package, Info, Boxes } from 'lucide-react';
+import { QrCode, AlertTriangle, SearchCheck, Send, Loader2, Keyboard, History, ArrowUpCircle, ArrowDownCircle, Barcode, Package, Info, Boxes, ScanBarcode } from 'lucide-react';
+import { useHardwareQrScanner, useScannerMode } from '@/hooks/useHardwareQrScanner';
+import { DualModeScannerPanel } from '@/components/scanner/DualModeScannerPanel';
+import { sanitizeHidScanFrame } from '@/lib/qr-scanner-utils';
 import { cn } from '@/lib/utils';
 import { formatDisplayStock } from '@/lib/utils';
 import { Separator } from '@/components/ui/separator';
@@ -47,20 +50,16 @@ export default function MaterialCheckPage() {
     const router = useRouter();
     const { toast } = useToast();
 
+    const { isGunMode } = useScannerMode();
     const [step, setStep] = useState<Step>('initial');
     const [foundMaterial, setFoundMaterial] = useState<RawMaterial | null>(null);
     const [foundLotInfo, setFoundLotInfo] = useState<LotInfo | null>(null);
     const [allLots, setAllLots] = useState<LotInfo[]>([]);
     const [manualCode, setManualCode] = useState('');
     const [isSearching, setIsSearching] = useState(false);
-    const [isCapturing, setIsCapturing] = useState(false);
     
     const [isHistoryDialogOpen, setIsHistoryDialogOpen] = useState(false);
     const [materialMovements, setMaterialMovements] = useState<Movement[]>([]);
-
-    const videoRef = useRef<HTMLVideoElement>(null);
-    const streamRef = useRef<MediaStream | null>(null);
-    const [hasCameraPermission, setHasCameraPermission] = useState(true);
 
     useEffect(() => {
         if (!authLoading && operator) {
@@ -77,14 +76,6 @@ export default function MaterialCheckPage() {
             }
         }
     }, [operator, authLoading, router, toast]);
-
-    const stopCamera = useCallback(() => {
-        if (streamRef.current) {
-            streamRef.current.getTracks().forEach(track => track.stop());
-            streamRef.current = null;
-        }
-        setIsCapturing(false);
-    }, []);
 
     const fetchMaterialDetails = async (material: RawMaterial, specificLotto?: string) => {
         try {
@@ -104,8 +95,7 @@ export default function MaterialCheckPage() {
     };
 
     const handleCodeSubmit = useCallback(async (code: string) => {
-        stopCamera();
-        const trimmedCode = code.trim();
+        const trimmedCode = sanitizeHidScanFrame(code).trim();
         if (!trimmedCode) {
             toast({ variant: 'destructive', title: "Codice Vuoto", description: "Inserisci un codice valido." });
             return;
@@ -135,59 +125,43 @@ export default function MaterialCheckPage() {
             }
         }
         setIsSearching(false);
-    }, [stopCamera, toast, step]);
+    }, [toast, step]);
 
-    useEffect(() => {
-        if (step !== 'scanning_material' && step !== 'scanning_lotto') {
-            stopCamera();
-            return;
-        }
-
-        const startCamera = async () => {
-            setHasCameraPermission(true);
-            try {
-                const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
-                streamRef.current = stream;
-                if (videoRef.current) {
-                    videoRef.current.srcObject = stream;
-                    await videoRef.current.play();
-                }
-            } catch (err) {
-                setHasCameraPermission(false);
-                toast({ variant: "destructive", title: "Errore Fotocamera", description: "Accesso negato o non disponibile." });
-                stopCamera(); 
-            }
-        };
-
-        startCamera();
-        return () => { stopCamera(); };
-    }, [step, stopCamera, toast]);
-    
-     const triggerScan = async () => {
-        if (!videoRef.current || videoRef.current.paused || videoRef.current.readyState < 2) {
-            toast({ variant: 'destructive', title: 'Fotocamera non pronta.' });
-            return;
-        }
-        if (!('BarcodeDetector' in window)) {
-            toast({ variant: 'destructive', title: 'Funzionalità non supportata.' });
-            return;
-        }
-
-        setIsCapturing(true);
+    // FASE 117-BIS: Sparata diretta da schermata iniziale (cerca Materiale, altrimenti Lotto)
+    const handleAutoCheckScan = useCallback(async (raw: string) => {
+        const trimmedCode = sanitizeHidScanFrame(raw).trim();
+        if (!trimmedCode) return;
+        setIsSearching(true);
         try {
-            const barcodeDetector = new (window as any).BarcodeDetector({ formats: ['qr_code', 'code_128', 'ean_13', 'code_39'] });
-            const barcodes = await barcodeDetector.detect(videoRef.current);
-            if (barcodes.length > 0) {
-                handleCodeSubmit(barcodes[0].rawValue);
-            } else {
-                toast({ variant: 'destructive', title: 'Nessun codice trovato.' });
+            const matRes = await getRawMaterialByCode(trimmedCode);
+            if (!('error' in matRes)) {
+                setFoundMaterial(matRes);
+                await fetchMaterialDetails(matRes);
+                setStep('result');
+                return;
             }
-        } catch (error) {
-            toast({ variant: 'destructive', title: 'Errore durante la scansione.' });
+            const lottoData = await findLastWeightForLotto(undefined, trimmedCode);
+            if (lottoData?.material) {
+                setFoundMaterial(lottoData.material);
+                await fetchMaterialDetails(lottoData.material, trimmedCode);
+                setStep('result');
+                return;
+            }
+            toast({
+                variant: 'destructive',
+                title: 'Nessuna Corrispondenza',
+                description: `Nessun materiale o lotto trovato per "${trimmedCode}".`,
+            });
         } finally {
-            setIsCapturing(false);
+            setIsSearching(false);
         }
-    };
+    }, [toast]);
+
+    useHardwareQrScanner({
+        enabled: step === 'initial' && !isSearching && !isHistoryDialogOpen,
+        priority: 5,
+        onScan: handleAutoCheckScan,
+    });
     
     const resetFlow = () => {
         setFoundMaterial(null);
@@ -238,6 +212,19 @@ export default function MaterialCheckPage() {
                                 <CardDescription>Cerca una materia prima per codice o lotto per visualizzare stock e dettagli.</CardDescription>
                             </CardHeader>
                             <CardContent className="grid grid-cols-1 gap-4 pt-4">
+                                <div className={cn(
+                                    "flex items-center justify-center gap-2 px-3 py-2 rounded-lg border text-xs font-semibold",
+                                    isGunMode
+                                      ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-700 dark:text-emerald-300"
+                                      : "bg-muted/40 border-border text-muted-foreground"
+                                )}>
+                                    <ScanBarcode className="h-4 w-4 shrink-0" />
+                                    <span>
+                                        {isGunMode
+                                          ? 'Pistola pronta — Spara un materiale o un lotto per verificare subito'
+                                          : 'Pistola USB attiva — Spara un codice oppure scegli Fotocamera'}
+                                    </span>
+                                </div>
                                 <Button onClick={() => setStep('scanning_material')} className="h-16 text-lg" variant="default">
                                     <QrCode className="mr-2 h-6 w-6" />
                                     Scansione Materiale
@@ -287,29 +274,21 @@ export default function MaterialCheckPage() {
                     {(step === 'scanning_material' || step === 'scanning_lotto') && (
                         <Card>
                             <CardHeader>
-                                <CardTitle className="text-center">Inquadra il Codice {step === 'scanning_lotto' ? 'Lotto' : 'Materiale'}</CardTitle>
+                                <CardTitle className="text-center">
+                                  {step === 'scanning_lotto' ? 'Scansione Lotto' : 'Scansione Materiale'}
+                                </CardTitle>
                             </CardHeader>
-                            <CardContent className="relative grid place-items-center aspect-video bg-black rounded-lg overflow-hidden">
-                                <video ref={videoRef} className="w-full h-full object-cover" autoPlay muted playsInline />
-                                {!hasCameraPermission && (
-                                    <div className="absolute inset-0 bg-black/80 flex flex-col items-center justify-center text-center p-4">
-                                        <AlertTriangle className="h-12 w-12 text-destructive mb-4" />
-                                        <p className="text-white font-semibold">Accesso fotocamera negato</p>
-                                    </div>
-                                )}
-                                <div className="absolute inset-0 grid place-items-center pointer-events-none">
-                                    <div className="w-5/6 h-2/5 border-2 border-primary/50 rounded-lg relative">
-                                        <div className="absolute w-full top-1/2 -translate-y-1/2 h-0.5 bg-red-500/80 shadow-[0_0_4px_1px_#ef4444]"></div>
-                                    </div>
-                                </div>
+                            <CardContent>
+                                <DualModeScannerPanel
+                                    priority={15}
+                                    active={step === 'scanning_material' || step === 'scanning_lotto'}
+                                    formats={['qr_code', 'code_128', 'ean_13', 'code_39']}
+                                    scanButtonLabel="Scansiona Ora"
+                                    onScan={handleCodeSubmit}
+                                    onCancel={() => setStep('initial')}
+                                    cancelLabel="Annulla"
+                                />
                             </CardContent>
-                            <CardFooter className="flex-col gap-2">
-                                <Button onClick={triggerScan} disabled={isCapturing || !hasCameraPermission} className="w-full h-12">
-                                    {isCapturing ? <Loader2 className="h-5 w-5 animate-spin"/> : <Camera className="mr-2 h-5 w-5" />}
-                                    <span className="ml-2">Scansiona Ora</span>
-                                </Button>
-                                <Button variant="outline" className="w-full" onClick={() => setStep('initial')}>Annulla</Button>
-                            </CardFooter>
                         </Card>
                     )}
 

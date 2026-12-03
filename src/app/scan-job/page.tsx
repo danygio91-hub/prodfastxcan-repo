@@ -18,7 +18,7 @@ import {
   AlertDialogTitle,
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
-import { QrCode, CheckCircle, PlayCircle, PauseCircle as PausePhaseIcon, CheckCircle2 as PhaseCompletedIcon, Circle, Hourglass, PackageCheck, PackageX, Loader2, Camera, LogOut, EyeOff, AlertTriangle, Combine, Trash2, Check, ArrowLeft, Unlink, View, RefreshCw, FastForward, Clock, Skull, Zap, AlertCircle, Truck } from 'lucide-react';
+import { QrCode, CheckCircle, PlayCircle, PauseCircle as PausePhaseIcon, CheckCircle2 as PhaseCompletedIcon, Circle, Hourglass, PackageCheck, PackageX, Loader2, LogOut, EyeOff, AlertTriangle, Combine, Trash2, Check, ArrowLeft, Unlink, View, RefreshCw, FastForward, Clock, Skull, Zap, AlertCircle, Truck, ScanBarcode } from 'lucide-react';
 
 import { useToast } from "@/hooks/use-toast";
 import { Label } from '@/components/ui/label';
@@ -38,7 +38,9 @@ import { useActiveMaterialSession } from '@/contexts/ActiveMaterialSessionProvid
 import { useMasterData } from '@/contexts/MasterDataProvider';
 import { cn, expandOperatorDepartments } from '@/lib/utils';
 import MaterialAssociationDialog from './MaterialAssociationDialog';
-import { useCameraStream } from '@/hooks/use-camera-stream';
+import { useHardwareQrScanner, useScannerMode } from '@/hooks/useHardwareQrScanner';
+import { DualModeScannerPanel } from '@/components/scanner/DualModeScannerPanel';
+import { parseJobOrderQr } from '@/lib/qr-scanner-utils';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Badge } from '@/components/ui/badge';
 import PauseReasonDialog, { PauseReason } from '@/components/production-console/PauseReasonDialog';
@@ -239,8 +241,8 @@ export default function ScanJobPage() {
 
   const { startSession } = useActiveMaterialSession();
   
+  const { isGunMode } = useScannerMode();
   const [step, setStep] = useState<'initial' | 'scanning' | 'manual_input' | 'processing' | 'finished' | 'loading'>('loading');
-  const [isCapturing, setIsCapturing] = useState(false);
   const [manualCode, setManualCode] = useState('');
   
 
@@ -267,12 +269,6 @@ export default function ScanJobPage() {
   const [isAttachmentsDialogOpen, setIsAttachmentsDialogOpen] = useState(false);
   const [isFastForwarding, setIsFastForwarding] = useState(false);
   const [isProcessingAction, setIsProcessingAction] = useState(false);
-
-  const videoRef = useRef<HTMLVideoElement>(null);
-  const groupingVideoRef = useRef<HTMLVideoElement>(null);
-
-  const { hasPermission: hasCameraPermission } = useCameraStream(step === 'scanning', videoRef);
-  const { hasPermission: hasGroupingCameraPermission } = useCameraStream(isGroupingScanActive, groupingVideoRef);
 
   useEffect(() => { 
     if (!jobLoading) {
@@ -318,39 +314,17 @@ export default function ScanJobPage() {
   }, [triggerJobRefresh, clearUpdatesIndicator, toast]);
 
 
-  const triggerScan = useCallback(async (vRef: React.RefObject<HTMLVideoElement>, onScan: (data: string) => void) => {
-      if (!vRef.current || vRef.current.readyState < 2) {
-          toast({ variant: 'destructive', title: 'Fotocamera non pronta' });
-          return;
-      }
-      if (!('BarcodeDetector' in window)) {
-          toast({ variant: 'destructive', title: 'Funzionalità non supportata', description: 'Il tuo browser non supporta la scansione dei codici.' });
-          return;
-      }
-
-      setIsCapturing(true);
-      try {
-          const detector = new (window as any).BarcodeDetector({ formats: ['qr_code', 'code_128', 'ean_13'] });
-          const codes = await detector.detect(vRef.current);
-          if (codes.length > 0) {
-              onScan(codes[0].rawValue);
-          } else {
-              toast({ variant: 'destructive', title: 'Nessun Codice Trovato' });
-          }
-      } catch (e) {
-          toast({ variant: 'destructive', title: 'Errore Scansione' });
-      } finally {
-          setIsCapturing(false);
-      }
-  }, [toast]);
-
   const handleScannedData = useCallback(async (data: string) => {
-    const parts = data.split('@');
-    if (parts.length !== 3) {
-        toast({ variant: 'destructive', title: 'QR non Valido' });
+    const parsed = parseJobOrderQr(data);
+    if (!parsed.ok) {
+        toast({
+          variant: 'destructive',
+          title: parsed.isLayoutAnomaly ? 'Layout Tastiera Pistola Non Valido' : 'QR non Valido',
+          description: parsed.error,
+        });
         return;
     }
-    const result = await verifyAndGetJobOrder({ ordinePF: parts[0], codice: parts[1], qta: parts[2] });
+    const result = await verifyAndGetJobOrder({ ordinePF: parsed.ordinePF, codice: parsed.codice, qta: parsed.qta });
     if ('error' in result) {
         toast({ variant: 'destructive', title: result.title, description: result.error });
     } else {
@@ -359,12 +333,16 @@ export default function ScanJobPage() {
   }, [toast, setActiveJobId]);
 
   const handleGroupingScan = useCallback(async (data: string) => {
-    const parts = data.split('@');
-    if (parts.length !== 3) {
-        toast({ variant: 'destructive', title: 'QR non Valido' });
+    const parsed = parseJobOrderQr(data);
+    if (!parsed.ok) {
+        toast({
+          variant: 'destructive',
+          title: parsed.isLayoutAnomaly ? 'Layout Tastiera Pistola Non Valido' : 'QR non Valido',
+          description: parsed.error,
+        });
         return;
     }
-    const result = await verifyAndGetJobOrder({ ordinePF: parts[0], codice: parts[1], qta: parts[2] });
+    const result = await verifyAndGetJobOrder({ ordinePF: parsed.ordinePF, codice: parsed.codice, qta: parsed.qta });
     if ('error' in result) {
         toast({ variant: 'destructive', title: result.title, description: result.error });
     } else {
@@ -383,6 +361,20 @@ export default function ScanJobPage() {
         setIsGroupingScanActive(false);
     }
   }, [toast, jobsToGroup]);
+
+  // FASE 117-BIS: Ascolto diretto su schermata iniziale (Priority 5)
+  useHardwareQrScanner({
+    enabled: step === 'initial' && !isGroupingDialogOpen && !isMaterialAssociationDialogOpen,
+    priority: 5,
+    onScan: handleScannedData,
+  });
+
+  // FASE 117-BIS: Ascolto diretto dentro modale Concatena Commesse quando in lista (Priority 20 > base 5)
+  useHardwareQrScanner({
+    enabled: isGroupingDialogOpen && !isGroupingScanActive && !isCreatingGroup,
+    priority: 20,
+    onScan: handleGroupingScan,
+  });
 
   const handleCreateGroup = async () => {
     if (!operator || jobsToGroup.length < 2) return;
@@ -600,29 +592,18 @@ export default function ScanJobPage() {
   };
 
   const handleManualCodeSubmit = async () => {
-    const parts = manualCode.split('@');
-    if (parts.length !== 3) {
-      toast({ variant: 'destructive', title: 'Codice non valido', description: 'Inserisci il formato ORDINE@CODICE@QTA' });
+    const parsed = parseJobOrderQr(manualCode);
+    if (!parsed.ok) {
+      toast({
+        variant: 'destructive',
+        title: parsed.isLayoutAnomaly ? 'Layout Tastiera Pistola Non Valido' : 'Codice non valido',
+        description: parsed.error,
+      });
       return;
     }
-    const result = await verifyAndGetJobOrder({ ordinePF: parts[0], codice: parts[1], qta: parts[2] });
+    const result = await verifyAndGetJobOrder({ ordinePF: parsed.ordinePF, codice: parsed.codice, qta: parsed.qta });
     if ('error' in result) toast({ variant: 'destructive', title: result.title, description: result.error });
     else setActiveJobId(result.id);
-  };
-
-  const renderScanArea = (vRef: React.RefObject<HTMLVideoElement>, hasPerm: boolean | null) => {
-    return (
-      <div className="relative aspect-video bg-black rounded overflow-hidden">
-        <video ref={vRef} className="w-full h-full object-cover" autoPlay muted playsInline />
-        {!hasPerm && (
-            <div className="absolute inset-0 bg-black/80 flex flex-col items-center justify-center text-center p-4">
-                <AlertTriangle className="h-12 w-12 text-destructive mb-4" />
-                <p className="text-white font-semibold">Accesso alla fotocamera negato</p>
-            </div>
-        )}
-        <div className="absolute inset-0 border-2 border-primary/50 m-8 rounded pointer-events-none" />
-      </div>
-    );
   };
 
   if (step === 'loading') return <AppShell><div className="flex items-center justify-center h-64"><Loader2 className="animate-spin text-primary" /></div></AppShell>;
@@ -639,6 +620,19 @@ export default function ScanJobPage() {
                   <CardTitle>Inizia Nuova Commessa</CardTitle>
                 </CardHeader>
                 <CardContent className="space-y-4">
+                  <div className={cn(
+                    "flex items-center justify-center gap-2 px-3 py-2 rounded-lg border text-xs font-semibold",
+                    isGunMode
+                      ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-700 dark:text-emerald-300"
+                      : "bg-muted/40 border-border text-muted-foreground"
+                  )}>
+                    <ScanBarcode className="h-4 w-4 shrink-0" />
+                    <span>
+                      {isGunMode
+                        ? "Pistola pronta — Spara il QR dell'ODL senza toccare nessun pulsante"
+                        : "Pistola USB attiva — Spara il QR dell'ODL oppure avvia la fotocamera"}
+                    </span>
+                  </div>
                   <Button onClick={() => setStep('scanning')} className="w-full h-16 text-lg sm:h-20" size="lg">
                     <QrCode className="mr-2 h-6 w-6" /> Avvia Scansione
                   </Button>
@@ -665,11 +659,15 @@ export default function ScanJobPage() {
             {step === 'scanning' && (
               <Card>
                 <CardContent className="pt-6">
-                  {renderScanArea(videoRef, hasCameraPermission)}
-                  <div className="flex flex-col gap-2 mt-4">
-                    <Button onClick={() => triggerScan(videoRef, handleScannedData)} className="w-full h-14">{isCapturing ? <Loader2 className="animate-spin" /> : <Camera />} Scansiona</Button>
-                    <Button variant="outline" onClick={() => setStep('initial')}>Indietro</Button>
-                  </div>
+                  <DualModeScannerPanel
+                    priority={15}
+                    active={step === 'scanning'}
+                    formats={['qr_code', 'code_128', 'ean_13']}
+                    scanButtonLabel="Scansiona"
+                    onScan={handleScannedData}
+                    onCancel={() => setStep('initial')}
+                    cancelLabel="Indietro"
+                  />
                 </CardContent>
               </Card>
             )}
@@ -853,13 +851,15 @@ export default function ScanJobPage() {
                 </DialogHeader>
                 <div className="flex-1 flex flex-col overflow-hidden space-y-4 py-2">
                     {isGroupingScanActive ? (
-                        <div className="space-y-4">
-                            {renderScanArea(groupingVideoRef, hasGroupingCameraPermission)}
-                            <Button onClick={() => triggerScan(groupingVideoRef, handleGroupingScan)} className="w-full h-12">
-                                {isCapturing ? <Loader2 className="animate-spin" /> : <Camera className="mr-2" />} Scansiona Commessa
-                            </Button>
-                            <Button variant="ghost" onClick={() => setIsGroupingScanActive(false)} className="w-full">Annulla Scansione</Button>
-                        </div>
+                        <DualModeScannerPanel
+                          priority={25}
+                          active={isGroupingDialogOpen && isGroupingScanActive}
+                          formats={['qr_code', 'code_128', 'ean_13']}
+                          scanButtonLabel="Scansiona Commessa"
+                          onScan={handleGroupingScan}
+                          onCancel={() => setIsGroupingScanActive(false)}
+                          cancelLabel="Annulla Scansione"
+                        />
                     ) : (
                         <>
                             <div className="flex items-center justify-between">

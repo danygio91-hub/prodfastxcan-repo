@@ -7,7 +7,9 @@ import { zodResolver } from '@hookform/resolvers/zod';
 import * as z from 'zod';
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from '@/components/auth/AuthProvider';
-import { useCameraStream } from '@/hooks/use-camera-stream';
+import { useHardwareQrScanner } from '@/hooks/useHardwareQrScanner';
+import { DualModeScannerPanel } from '@/components/scanner/DualModeScannerPanel';
+import { sanitizeHidScanFrame } from '@/lib/qr-scanner-utils';
 
 import type { JobOrder, JobPhase, RawMaterial, ActiveMaterialSessionData, RawMaterialType, Packaging, MaterialConsumption, IndependentMaterialSession } from '@/types';
 import { findLastWeightForLotto, logTubiGuainaWithdrawal, getRawMaterialByCode, markPhaseMaterialReady } from './actions';
@@ -72,14 +74,9 @@ export default function MaterialAssociationDialog({
   const { globalSettings } = useMasterData();
   
   const [isProcessing, setIsProcessing] = useState(false);
-  const [isCapturing, setIsCapturing] = useState(false);
-  const [flash, setFlash] = useState(false);
   const [scanType, setScanType] = useState<ScanType>(null);
   const [inputUnit, setInputUnit] = useState<'primary' | 'kg'>('primary');
   const [packagingItems, setPackagingItems] = useState<Packaging[]>([]);
-
-  const videoRef = React.useRef<HTMLVideoElement>(null);
-  const { hasPermission } = useCameraStream(!!scanType, videoRef);
 
   const form = useForm<FormValues>({
     resolver: zodResolver(formSchema),
@@ -217,56 +214,77 @@ export default function MaterialAssociationDialog({
     setScanType(type);
   };
 
-  const triggerScan = async () => {
-    if (!videoRef.current || videoRef.current.paused || videoRef.current.readyState < 2) {
-      toast({ variant: 'destructive', title: 'Fotocamera non pronta.' });
-      return;
-    }
-    if (!('BarcodeDetector' in window)) {
-        toast({ variant: 'destructive', title: 'Funzionalità non supportata.' });
-        return;
-    }
-
-    setIsCapturing(true);
-    try {
-        const barcodeDetector = new (window as any).BarcodeDetector({ formats: ['qr_code', 'code_128', 'ean_13', 'code_39'] });
-        const barcodes = await barcodeDetector.detect(videoRef.current);
-        if (barcodes.length > 0) {
-            setFlash(true);
-            setTimeout(() => setFlash(false), 500);
-            await handleScan(barcodes[0].rawValue);
-        } else {
-            toast({ variant: 'destructive', title: 'Nessun codice trovato.', description: 'Inquadra meglio il QR.' });
-        }
-    } catch (error) {
-        toast({ variant: 'destructive', title: 'Errore durante la scansione.' });
-    } finally {
-        setIsCapturing(false);
-    }
-  };
-
   const handleScan = useCallback(async (scannedValue: string) => {
+    const cleanValue = sanitizeHidScanFrame(scannedValue).trim();
+    if (!cleanValue) return;
     if (scanType === 'material') {
-      const materialResult = await getRawMaterialByCode(scannedValue);
+      const materialResult = await getRawMaterialByCode(cleanValue);
       if ('error' in materialResult) {
         toast({ variant: 'destructive', title: materialResult.title, description: materialResult.error });
       } else {
          form.setValue('material', materialResult);
       }
     } else if (scanType === 'lotto') {
-        const lottoData = await findLastWeightForLotto(selectedMaterial?.id, scannedValue.trim());
+        const lottoData = await findLastWeightForLotto(selectedMaterial?.id, cleanValue);
         if (lottoData?.material) {
             form.setValue('material', lottoData.material);
-            form.setValue('lotto', scannedValue.trim());
-            toast({ title: "Lotto Riconosciuto", description: `Materiale: ${lottoData.material.code}, Lotto: ${scannedValue.trim()}` });
+            form.setValue('lotto', cleanValue);
+            toast({ title: "Lotto Riconosciuto", description: `Materiale: ${lottoData.material.code}, Lotto: ${cleanValue}` });
         } else {
-            form.setValue('lotto', scannedValue.trim());
+            form.setValue('lotto', cleanValue);
             toast({ title: 'Lotto Nuovo', description: 'Nessuno storico trovato per questo lotto.' });
         }
     }
 
     setScanType(null); 
-  }, [scanType, form, toast]);
+  }, [scanType, selectedMaterial?.id, form, toast]);
+
+  // FASE 117-BIS: Auto-routing sparata HID diretta quando il dialog è aperto e non in vista scanner
+  const handleDirectDialogGunScan = useCallback(async (scannedValue: string) => {
+    const cleanValue = sanitizeHidScanFrame(scannedValue).trim();
+    if (!cleanValue) return;
+
+    if (!selectedMaterial) {
+      const materialResult = await getRawMaterialByCode(cleanValue);
+      if (!('error' in materialResult)) {
+        form.setValue('material', materialResult);
+        toast({ title: 'Materiale Selezionato', description: materialResult.code });
+        return;
+      }
+      const lottoData = await findLastWeightForLotto(undefined, cleanValue);
+      if (lottoData?.material) {
+        form.setValue('material', lottoData.material);
+        form.setValue('lotto', cleanValue);
+        toast({ title: 'Lotto Riconosciuto', description: `Materiale: ${lottoData.material.code}, Lotto: ${cleanValue}` });
+        return;
+      }
+      toast({ variant: 'destructive', title: 'Codice Non Trovato', description: `Nessun materiale o lotto trovato per "${cleanValue}".` });
+      return;
+    }
+
+    const materialResult = await getRawMaterialByCode(cleanValue);
+    if (!('error' in materialResult)) {
+      form.setValue('material', materialResult);
+      toast({ title: 'Materiale Selezionato', description: materialResult.code });
+      return;
+    }
+
+    const lottoData = await findLastWeightForLotto(selectedMaterial.id, cleanValue);
+    if (lottoData?.material) {
+      form.setValue('material', lottoData.material);
+      form.setValue('lotto', cleanValue);
+      toast({ title: 'Lotto Riconosciuto', description: `Materiale: ${lottoData.material.code}, Lotto: ${cleanValue}` });
+    } else {
+      form.setValue('lotto', cleanValue);
+      toast({ title: 'Lotto Impostato', description: `Lotto "${cleanValue}" inserito manualmente.` });
+    }
+  }, [selectedMaterial, form, toast]);
+
+  useHardwareQrScanner({
+    enabled: isOpen && scanType === null && !isProcessing,
+    priority: 25,
+    onScan: handleDirectDialogGunScan,
+  });
 
 
   const onAvviaSessione = async () => {
@@ -377,42 +395,17 @@ export default function MaterialAssociationDialog({
   };
   
   const renderScanView = () => (
-    <div className="animate-in fade-in zoom-in-95 duration-300">
-        <div className="relative aspect-video bg-black rounded-2xl overflow-hidden my-4 border-4 border-slate-700 shadow-inner group">
-            <video ref={videoRef} className="w-full h-full object-cover" autoPlay muted playsInline />
-            
-            {/* Flash Effect */}
-            <div className={cn(
-                "absolute inset-0 bg-green-500/40 transition-opacity duration-300 pointer-events-none",
-                flash ? "opacity-100" : "opacity-0"
-            )} />
-
-            {hasPermission === false && (
-                <div className="absolute inset-0 bg-black/80 flex flex-col items-center justify-center text-center p-4">
-                    <AlertTriangle className="h-12 w-12 text-destructive mb-4" />
-                    <p className="text-white font-semibold">Accesso Fotocamera Negato</p>
-                </div>
-            )}
-
-            {/* SPARA BUTTON Overlay */}
-            <div className="absolute inset-x-0 bottom-4 flex justify-center">
-                <Button 
-                    onClick={triggerScan}
-                    disabled={isCapturing || !hasPermission}
-                    className="h-16 w-16 rounded-full bg-white/20 hover:bg-white/40 border-4 border-white shadow-2xl transition-all active:scale-90"
-                >
-                    <div className="h-10 w-10 rounded-full bg-red-600 group-hover:bg-red-500 shadow-inner" />
-                </Button>
-            </div>
-            <div className="absolute bottom-2 w-full text-center">
-                <span className="text-[10px] font-black uppercase text-white shadow-black drop-shadow-md">Tasto SPARA</span>
-            </div>
-        </div>
-        <div className="flex flex-col gap-2">
-             <Button variant="outline" onClick={() => setScanType(null)} className="w-full h-12 border-slate-700 text-slate-300 uppercase font-bold text-[10px] tracking-widest">
-                 Indietro
-             </Button>
-        </div>
+    <div className="py-2 animate-in fade-in zoom-in-95 duration-200">
+      <DualModeScannerPanel
+        priority={30}
+        active={isOpen && scanType !== null}
+        title={scanType === 'material' ? 'Scansiona Materiale' : 'Scansiona Lotto / Bobina'}
+        formats={['qr_code', 'code_128', 'ean_13', 'code_39']}
+        scanButtonLabel="Scansiona"
+        onScan={handleScan}
+        onCancel={() => setScanType(null)}
+        cancelLabel="Indietro"
+      />
     </div>
   );
 
