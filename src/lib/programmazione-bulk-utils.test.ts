@@ -46,6 +46,10 @@ describe('classifyBulkSelection (FASE 113)', () => {
     expect(result.showRestoreButton).toBe(true);
     expect(result.restoreButtonLabel).toBe('Ripristina');
 
+    expect(result.resyncableJobs).toHaveLength(7);
+    expect(result.showResyncBomButton).toBe(true);
+    expect(result.resyncBomButtonLabel).toBe('Riallinea BOM');
+
     expect(result.deletableJobs).toHaveLength(0);
   });
 
@@ -112,6 +116,10 @@ describe('classifyBulkSelection (FASE 113)', () => {
     expect(result.restorableJobs.map((j) => j.id)).toEqual(['ip1', 'c1']);
     expect(result.showRestoreButton).toBe(true);
     expect(result.restoreButtonLabel).toBe('Ripristina (2)');
+
+    expect(result.resyncableJobs.map((j) => j.id)).toEqual(['ip1']);
+    expect(result.showResyncBomButton).toBe(true);
+    expect(result.resyncBomButtonLabel).toBe('Riallinea BOM (1)');
   });
 
   it('5. con sole commesse Spedite o Annullate nasconde Avvia, Spedisci e Ripristina', () => {
@@ -125,8 +133,11 @@ describe('classifyBulkSelection (FASE 113)', () => {
     expect(result.showStartButton).toBe(false);
     expect(result.showShipButton).toBe(false);
     expect(result.showRestoreButton).toBe(false);
+    expect(result.showResyncBomButton).toBe(false);
     expect(result.startableJobs).toHaveLength(0);
     expect(result.shippableJobs).toHaveLength(0);
     expect(result.restorableJobs).toHaveLength(0);
+    expect(result.resyncableJobs).toHaveLength(0);
   });
 });
+

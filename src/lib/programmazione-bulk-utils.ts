@@ -1,5 +1,6 @@
 import type { JobOrder } from '@/types';
 import { getJobDisplayStatus } from '@/lib/job-status';
+import { isJobEligibleForBomResync } from '@/lib/job-bom-resync';
 
 export const CANCELLED_JOB_STATUSES = [
   'annullata',
@@ -19,12 +20,15 @@ export interface BulkSelectionClassification {
   shippableJobs: JobOrder[];
   restorableJobs: JobOrder[];
   deletableJobs: JobOrder[];
+  resyncableJobs: JobOrder[];
   showStartButton: boolean;
   startButtonLabel: string;
   showShipButton: boolean;
   shipButtonLabel: string;
   showRestoreButton: boolean;
   restoreButtonLabel: string;
+  showResyncBomButton: boolean;
+  resyncBomButtonLabel: string;
 }
 
 /**
@@ -34,6 +38,7 @@ export interface BulkSelectionClassification {
  * - shippableJobs: tutte le commesse non ancora 'Spedito' / 'Annullata'
  * - restorableJobs: commesse in 'In Produzione' o 'Completato Prod.' (coerente con pulsante Undo/RotateCcw di riga)
  * - deletableJobs: solo commesse in stato 'Pianificata'
+ * - resyncableJobs (FASE 116): tutte le commesse aperte ('Pianificata' e 'In Produzione')
  */
 export function classifyBulkSelection(selectedJobs: JobOrder[]): BulkSelectionClassification {
   const jobs = Array.isArray(selectedJobs) ? selectedJobs : [];
@@ -41,6 +46,7 @@ export function classifyBulkSelection(selectedJobs: JobOrder[]): BulkSelectionCl
   const shippableJobs: JobOrder[] = [];
   const restorableJobs: JobOrder[] = [];
   const deletableJobs: JobOrder[] = [];
+  const resyncableJobs: JobOrder[] = [];
 
   for (const job of jobs) {
     if (!job) continue;
@@ -61,6 +67,10 @@ export function classifyBulkSelection(selectedJobs: JobOrder[]): BulkSelectionCl
 
     if (displayStatus === 'In Produzione' || displayStatus === 'Completato Prod.') {
       restorableJobs.push(job);
+    }
+
+    if (isJobEligibleForBomResync(job)) {
+      resyncableJobs.push(job);
     }
   }
 
@@ -84,17 +94,27 @@ export function classifyBulkSelection(selectedJobs: JobOrder[]): BulkSelectionCl
       ? `Ripristina (${restorableJobs.length})`
       : 'Ripristina';
 
+  const showResyncBomButton = resyncableJobs.length > 0;
+  const resyncBomButtonLabel =
+    resyncableJobs.length > 0 && resyncableJobs.length < totalSelected
+      ? `Riallinea BOM (${resyncableJobs.length})`
+      : 'Riallinea BOM';
+
   return {
     totalSelected,
     startableJobs,
     shippableJobs,
     restorableJobs,
     deletableJobs,
+    resyncableJobs,
     showStartButton,
     startButtonLabel,
     showShipButton,
     shipButtonLabel,
     showRestoreButton,
     restoreButtonLabel,
+    showResyncBomButton,
+    resyncBomButtonLabel,
   };
 }
+

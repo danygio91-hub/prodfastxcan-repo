@@ -56,6 +56,11 @@ export type { DayCapacityConfigData };
 import { hydrateMaterialWithWithdrawals } from '@/lib/stock-logic';
 import { bumpMrpSyncVersion, readMrpSyncMeta, DEFAULT_MRP_SYNC_META, type MrpSyncMeta } from '@/lib/mrp-sync';
 import { resolveDepartmentForNewJob } from '@/lib/department-utils';
+import {
+    buildResyncedJobBom,
+    extractJobArticleCandidateCodes,
+    isJobEligibleForBomResync,
+} from '@/lib/job-bom-resync';
 import type { JobOrder, JobPhase, Department, RawMaterial, PurchaseOrder, Article, WorkCycle, JobBillOfMaterialsItem, MaterialWithdrawal } from '@/types';
 import type { GlobalSettings } from '@/lib/settings-types';
 
@@ -3195,3 +3200,414 @@ export async function getOdlPrintData(
 export const getBulkOdlPrintData = getOdlPrintData;
 export const getMassiveOdlPrintData = getOdlPrintData;
 export const fetchMultipleJobsForPrint = getOdlPrintData;
+
+export interface ResyncJobsBomResult {
+    success: boolean;
+    message: string;
+    updatedCount: number;
+    unchangedCount: number;
+    skippedCount: number;
+    updatedBomsByJobId: Record<string, JobBillOfMaterialsItem[]>;
+    skippedDetails: Array<{ jobId: string; ordinePF: string; reason: string }>;
+}
+
+/**
+ * FASE 116: Riallinea la Distinta Base (BOM) di una o più commesse APERTE
+ * ('Pianificata' o 'In Produzione') partendo dall'anagrafica Articolo su Firestore.
+ * - Non modifica mai commesse Completato Prod., Spedito o Annullata.
+ * - Preserva lo stato di prelievo (withdrawn/committed) e le righe manuali esplicite.
+ * - Esegue fetch paralleli deduplicati (zero N+1) e commit in WriteBatch a blocchi <= 400.
+ */
+export async function resyncJobsBomFromCatalog(
+    jobIds: string[]
+): Promise<ResyncJobsBomResult> {
+    const emptyResult = (message: string, success = false): ResyncJobsBomResult => ({
+        success,
+        message,
+        updatedCount: 0,
+        unchangedCount: 0,
+        skippedCount: 0,
+        updatedBomsByJobId: {},
+        skippedDetails: [],
+    });
+
+    try {
+        const uniqueJobIds = Array.from(
+            new Set((jobIds || []).map((id) => String(id || '').trim()).filter(Boolean))
+        );
+        if (uniqueJobIds.length === 0) {
+            return emptyResult('Nessuna commessa selezionata per il riallineamento BOM.');
+        }
+
+        const chunkArray = <T,>(arr: T[], size: number): T[][] => {
+            const chunks: T[][] = [];
+            for (let i = 0; i < arr.length; i += size) {
+                chunks.push(arr.slice(i, i + size));
+            }
+            return chunks;
+        };
+
+        // 1. WAVE 1 PARALLELA: lettura commesse richieste + GlobalSettings
+        const directSafeIds = uniqueJobIds.filter((id) => !id.includes('/'));
+        const directIdChunks = chunkArray(directSafeIds, 100);
+
+        const [directSnapBatches, globalSettingsSnap] = await Promise.all([
+            Promise.all(
+                directIdChunks.map((chunk) =>
+                    adminDb.getAll(...chunk.map((id) => adminDb.collection('jobOrders').doc(id)))
+                )
+            ),
+            adminDb.collection('settings').doc('global').get(),
+        ]);
+
+        const globalSettings: Partial<GlobalSettings> | null = globalSettingsSnap.exists
+            ? (convertTimestampsToDates(globalSettingsSnap.data()) as Partial<GlobalSettings>)
+            : null;
+
+        const loadedJobsByRequestKey = new Map<
+            string,
+            { ref: FirebaseFirestore.DocumentReference; job: JobOrder }
+        >();
+        const loadedDocIds = new Set<string>();
+
+        for (const snaps of directSnapBatches) {
+            for (const snap of snaps) {
+                if (!snap.exists || loadedDocIds.has(snap.id)) continue;
+                loadedDocIds.add(snap.id);
+                const job = {
+                    ...convertTimestampsToDates(snap.data() || {}),
+                    id: snap.id,
+                } as JobOrder;
+                loadedJobsByRequestKey.set(snap.id, { ref: snap.ref, job });
+            }
+        }
+
+        // Fallback mirato solo per eventuali ID non trovati per docId diretto
+        const missingIds = uniqueJobIds.filter((id) => !loadedJobsByRequestKey.has(id));
+        if (missingIds.length > 0) {
+            const fallbackResults = await Promise.all(
+                missingIds.map(async (id) => {
+                    const found = await getJobOrderRefAndSnap(adminDb, id);
+                    return { id, found };
+                })
+            );
+            for (const { id, found } of fallbackResults) {
+                if (found?.jobSnap?.exists && !loadedDocIds.has(found.jobSnap.id)) {
+                    loadedDocIds.add(found.jobSnap.id);
+                    const job = {
+                        ...convertTimestampsToDates(found.jobSnap.data() || {}),
+                        id: found.jobSnap.id,
+                    } as JobOrder;
+                    loadedJobsByRequestKey.set(id, { ref: found.jobRef, job });
+                }
+            }
+        }
+
+        const skippedDetails: Array<{ jobId: string; ordinePF: string; reason: string }> = [];
+        const eligibleEntries: Array<{ ref: FirebaseFirestore.DocumentReference; job: JobOrder }> = [];
+        const articleCodesSet = new Set<string>();
+        const materialCodesSet = new Set<string>();
+
+        for (const reqId of uniqueJobIds) {
+            const entry = loadedJobsByRequestKey.get(reqId);
+            if (!entry) {
+                skippedDetails.push({
+                    jobId: reqId,
+                    ordinePF: reqId,
+                    reason: 'Commessa non trovata nel database',
+                });
+                continue;
+            }
+
+            if (!isJobEligibleForBomResync(entry.job)) {
+                skippedDetails.push({
+                    jobId: entry.job.id,
+                    ordinePF: entry.job.ordinePF || entry.job.id,
+                    reason: 'Commessa già conclusa, spedita o annullata',
+                });
+                continue;
+            }
+
+            eligibleEntries.push(entry);
+            for (const code of extractJobArticleCandidateCodes(entry.job)) {
+                articleCodesSet.add(code);
+            }
+            for (const bomItem of entry.job.billOfMaterials || []) {
+                const comp = String(bomItem?.component || '').trim().toUpperCase();
+                if (comp) materialCodesSet.add(comp);
+            }
+        }
+
+        if (eligibleEntries.length === 0) {
+            const reasonSummary = skippedDetails[0]?.reason || 'Nessuna commessa aperta selezionata.';
+            return serializeForClient({
+                success: false,
+                message:
+                    uniqueJobIds.length === 1
+                        ? `Riallineamento saltato: ${reasonSummary}.`
+                        : `Nessuna commessa aperta da riallineare (${skippedDetails.length} saltate).`,
+                updatedCount: 0,
+                unchangedCount: 0,
+                skippedCount: skippedDetails.length,
+                updatedBomsByJobId: {},
+                skippedDetails,
+            });
+        }
+
+        // 2. WAVE 2 PARALLELA: lettura anagrafiche articoli coinvolti (per campo `code` + docId diretto)
+        const uniqueArticleCodes = Array.from(articleCodesSet);
+        const articleChunks30 = chunkArray(uniqueArticleCodes, 30);
+        const directArticleIds = uniqueArticleCodes.filter((c) => !c.includes('/'));
+        const articleDirectChunks100 = chunkArray(directArticleIds, 100);
+
+        const [artQuerySnaps, artDirectSnapBatches] = await Promise.all([
+            articleChunks30.length > 0
+                ? Promise.all(
+                      articleChunks30.map((chunk) =>
+                          adminDb.collection('articles').where('code', 'in', chunk).get()
+                      )
+                  )
+                : Promise.resolve([]),
+            articleDirectChunks100.length > 0
+                ? Promise.all(
+                      articleDirectChunks100.map((chunk) =>
+                          adminDb.getAll(
+                              ...chunk.map((code) => adminDb.collection('articles').doc(code))
+                          )
+                      )
+                  )
+                : Promise.resolve([]),
+        ]);
+
+        const articlesByCode = new Map<string, Article>();
+        const registerArticle = (snap: FirebaseFirestore.DocumentSnapshot) => {
+            if (!snap.exists) return;
+            const raw = snap.data() || {};
+            const art = {
+                ...convertTimestampsToDates(raw),
+                id: snap.id,
+                code: String(raw.code || snap.id || '').trim(),
+            } as Article;
+            const codeKey = art.code.toUpperCase();
+            const idKey = snap.id.trim().toUpperCase();
+            if (codeKey) articlesByCode.set(codeKey, art);
+            if (idKey) articlesByCode.set(idKey, art);
+            for (const item of art.billOfMaterials || []) {
+                const comp = String(item?.component || '').trim().toUpperCase();
+                if (comp) materialCodesSet.add(comp);
+            }
+        };
+
+        for (const snap of artQuerySnaps) {
+            snap.forEach(registerArticle);
+        }
+        for (const batchSnaps of artDirectSnapBatches) {
+            for (const snap of batchSnaps) {
+                registerArticle(snap);
+            }
+        }
+
+        // 3. WAVE 3 PARALLELA: lettura materiali necessari per calcoli UoM / tagli / scarti / pesi
+        const uniqueMaterialCodes = Array.from(materialCodesSet);
+        const materialChunks30 = chunkArray(uniqueMaterialCodes, 30);
+        const matSelectFields = [
+            'code',
+            'description',
+            'type',
+            'unitOfMeasure',
+            'conversionFactor',
+            'rapportoKgMt',
+        ];
+
+        const [matByCodeSnaps, matByIdSnaps] =
+            materialChunks30.length > 0
+                ? await Promise.all([
+                      Promise.all(
+                          materialChunks30.map((chunk) =>
+                              adminDb
+                                  .collection('rawMaterials')
+                                  .where('code', 'in', chunk)
+                                  .select(...matSelectFields)
+                                  .get()
+                          )
+                      ),
+                      Promise.all(
+                          materialChunks30.map((chunk) =>
+                              adminDb
+                                  .collection('rawMaterials')
+                                  .where(admin.firestore.FieldPath.documentId(), 'in', chunk)
+                                  .select(...matSelectFields)
+                                  .get()
+                          )
+                      ),
+                  ])
+                : [[], []];
+
+        const rawMaterialsById = new Map<string, RawMaterial>();
+        const registerMaterial = (snap: FirebaseFirestore.QueryDocumentSnapshot) => {
+            if (rawMaterialsById.has(snap.id)) return;
+            const raw = snap.data() || {};
+            rawMaterialsById.set(snap.id, {
+                ...convertTimestampsToDates(raw),
+                id: snap.id,
+                code: String(raw.code || snap.id || '').trim(),
+                batches: [],
+            } as unknown as RawMaterial);
+        };
+        for (const snap of matByCodeSnaps) snap.forEach(registerMaterial);
+        for (const snap of matByIdSnaps) snap.forEach(registerMaterial);
+        const rawMaterials = Array.from(rawMaterialsById.values());
+
+        // 4. Calcolo puro SSoT per ogni commessa aperta
+        const pendingWrites: Array<{
+            ref: FirebaseFirestore.DocumentReference;
+            job: JobOrder;
+            nextBom: JobBillOfMaterialsItem[];
+            articleCode: string;
+            addedCount: number;
+            updatedCount: number;
+            removedCount: number;
+        }> = [];
+        const updatedBomsByJobId: Record<string, JobBillOfMaterialsItem[]> = {};
+        const affectedArticleCodes = new Set<string>();
+        let unchangedCount = 0;
+
+        for (const { ref, job } of eligibleEntries) {
+            const candidates = extractJobArticleCandidateCodes(job);
+            let matchedArticle: Article | undefined;
+            for (const c of candidates) {
+                const found = articlesByCode.get(c);
+                if (found) {
+                    matchedArticle = found;
+                    break;
+                }
+            }
+
+            const evaluation = buildResyncedJobBom({
+                job,
+                article: matchedArticle,
+                rawMaterials,
+                globalSettings,
+            });
+
+            if (!evaluation.eligible) {
+                const reasonText =
+                    evaluation.skipReason === 'article_not_found'
+                        ? `Articolo "${candidates[0] || 'N/D'}" non trovato in anagrafica`
+                        : evaluation.skipReason === 'empty_article_bom'
+                          ? `L'articolo "${matchedArticle?.code || candidates[0] || 'N/D'}" non ha componenti in distinta base`
+                          : 'Commessa non idonea al riallineamento';
+                skippedDetails.push({
+                    jobId: job.id,
+                    ordinePF: job.ordinePF || job.id,
+                    reason: reasonText,
+                });
+                continue;
+            }
+
+            if (!evaluation.changed) {
+                unchangedCount += 1;
+                continue;
+            }
+
+            const artCodeKey = (matchedArticle?.code || candidates[0] || '').trim().toUpperCase();
+            if (artCodeKey) affectedArticleCodes.add(artCodeKey);
+
+            pendingWrites.push({
+                ref,
+                job,
+                nextBom: evaluation.nextBom,
+                articleCode: artCodeKey,
+                addedCount: evaluation.addedCount,
+                updatedCount: evaluation.updatedCount,
+                removedCount: evaluation.removedCount,
+            });
+            updatedBomsByJobId[job.id] = evaluation.nextBom;
+        }
+
+        // 5. Commit chunked <= 400 ops per WriteBatch
+        const WRITE_BATCH_LIMIT = 400;
+        for (let i = 0; i < pendingWrites.length; i += WRITE_BATCH_LIMIT) {
+            const slice = pendingWrites.slice(i, i + WRITE_BATCH_LIMIT);
+            const batch = adminDb.batch();
+            for (const item of slice) {
+                batch.update(item.ref, {
+                    billOfMaterials: item.nextBom,
+                    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                });
+            }
+            await batch.commit();
+        }
+
+        const updatedCount = pendingWrites.length;
+        const skippedCount = skippedDetails.length;
+
+        if (updatedCount > 0) {
+            await Promise.all([
+                ...Array.from(affectedArticleCodes).map((code) =>
+                    invalidateOdlArticleMemoCache(code)
+                ),
+                bumpMrpSyncVersion('jobsBom', 'programmazione:resyncJobsBomFromCatalog'),
+            ]);
+            revalidatePath('/admin/programmazione');
+            revalidatePath('/admin/production-console');
+            revalidatePath('/admin/data-management');
+        }
+
+        // 6. Messaggio riepilogativo chiaro in italiano
+        let message: string;
+        if (uniqueJobIds.length === 1) {
+            if (updatedCount === 1) {
+                const single = pendingWrites[0];
+                const diffParts: string[] = [];
+                if (single.addedCount > 0) diffParts.push(`+${single.addedCount} aggiunti`);
+                if (single.updatedCount > 0) diffParts.push(`${single.updatedCount} aggiornati`);
+                if (single.removedCount > 0) diffParts.push(`-${single.removedCount} rimossi`);
+                const suffix = diffParts.length > 0 ? ` (${diffParts.join(', ')})` : '';
+                message = `BOM commessa ${single.job.ordinePF || single.job.id} riallineata dall'anagrafica articolo${suffix}.`;
+            } else if (unchangedCount === 1) {
+                const singleJob = eligibleEntries[0]?.job;
+                message = `La BOM della commessa ${singleJob?.ordinePF || uniqueJobIds[0]} è già allineata all'anagrafica articolo.`;
+            } else {
+                message = `Riallineamento saltato: ${skippedDetails[0]?.reason || 'nessuna modifica applicabile'}.`;
+            }
+        } else {
+            const parts: string[] = [];
+            if (updatedCount > 0) {
+                parts.push(
+                    updatedCount === 1
+                        ? '1 commessa riallineata'
+                        : `${updatedCount} commesse riallineate`
+                );
+            }
+            if (unchangedCount > 0) {
+                parts.push(
+                    unchangedCount === 1 ? '1 già allineata' : `${unchangedCount} già allineate`
+                );
+            }
+            if (skippedCount > 0) {
+                parts.push(skippedCount === 1 ? '1 saltata' : `${skippedCount} saltate`);
+            }
+            message =
+                parts.length > 0
+                    ? `Riallineamento BOM completato: ${parts.join(' · ')}.`
+                    : 'Nessuna commessa aggiornata.';
+        }
+
+        return serializeForClient({
+            success: updatedCount > 0 || unchangedCount > 0,
+            message,
+            updatedCount,
+            unchangedCount,
+            skippedCount,
+            updatedBomsByJobId,
+            skippedDetails,
+        });
+    } catch (error: any) {
+        console.error('Errore in resyncJobsBomFromCatalog:', error);
+        return emptyResult(
+            `Errore durante il riallineamento BOM: ${error?.message || 'Errore sconosciuto'}`,
+            false
+        );
+    }
+}

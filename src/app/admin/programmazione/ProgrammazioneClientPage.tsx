@@ -110,6 +110,7 @@ import {
 import { useToast } from '@/hooks/use-toast';
 import { parseRobustDate, formatToDateInputMask, commitDateInputMask, cn } from '@/lib/utils';
 import { classifyBulkSelection } from '@/lib/programmazione-bulk-utils';
+import { isJobEligibleForBomResync } from '@/lib/job-bom-resync';
 import {
   computeEarlyCompletionSchedulePatch,
   computeRollbackSchedulePatch,
@@ -118,7 +119,7 @@ import {
   type RollbackSchedulePatch,
 } from '@/lib/early-completion-utils';
 import { mergeServerAndLocalJobForOdlPrint } from '@/lib/bom-import-utils';
-import type { JobOrder, Department, RawMaterial, PurchaseOrder, Article, WorkCycle, JobPhase, WorkPhaseTemplate, MaterialWithdrawal } from '@/types';
+import type { JobOrder, Department, RawMaterial, PurchaseOrder, Article, WorkCycle, JobPhase, WorkPhaseTemplate, MaterialWithdrawal, JobBillOfMaterialsItem } from '@/types';
 import type { GlobalSettings } from '@/lib/settings-types';
 import {
   calculateMRPTimelines,
@@ -197,6 +198,7 @@ import {
   toggleExternalizedMaterial,
   updateExternalizedMaterials,
   getOdlPrintData,
+  resyncJobsBomFromCatalog,
   type DayCapacityConfigData
 } from './actions';
 import {
@@ -1180,6 +1182,7 @@ interface JobTableRowProps {
   isSelected: boolean;
   isDownloadingPdf: boolean;
   isPreviewingOdl: boolean;
+  isResyncingBom: boolean;
   weekOptions: WeekOption[];
   getJobMRPStatus: (job: JobOrder) => JobMRPSummary;
   onToggleSelect: (jobId: string, checked: boolean) => void;
@@ -1190,6 +1193,7 @@ interface JobTableRowProps {
   onTogglePrintODL: (job: JobOrder) => void;
   onDownloadODLPdf: (job: JobOrder) => void;
   onPreviewODL: (job: JobOrder) => void;
+  onResyncBom: (job: JobOrder) => void;
   onStartProduction: (job: JobOrder) => void;
   onRollbackJob: (job: JobOrder) => void;
   onOpenEditModal: (job: JobOrder) => void;
@@ -1206,6 +1210,7 @@ const JobTableRow = React.memo(function JobTableRow({
   isSelected,
   isDownloadingPdf,
   isPreviewingOdl,
+  isResyncingBom,
   weekOptions,
   getJobMRPStatus,
   onToggleSelect,
@@ -1216,6 +1221,7 @@ const JobTableRow = React.memo(function JobTableRow({
   onTogglePrintODL,
   onDownloadODLPdf,
   onPreviewODL,
+  onResyncBom,
   onStartProduction,
   onRollbackJob,
   onOpenEditModal,
@@ -1253,6 +1259,7 @@ const JobTableRow = React.memo(function JobTableRow({
   const effectiveWeekInfo = getJobEffectiveWeek(job);
   const hasExternalized = Boolean(job.externalizedMaterials && job.externalizedMaterials.length > 0);
   const isFinished = currentStatus === 'Completato Prod.' || currentStatus === 'Spedito';
+  const canResyncBom = isJobEligibleForBomResync(job);
 
   return (
     <tr
@@ -1728,6 +1735,34 @@ const JobTableRow = React.memo(function JobTableRow({
               </TooltipTrigger>
               <TooltipContent>
                 Commessa Spedita (non modificabile)
+              </TooltipContent>
+            </Tooltip>
+          )}
+
+          {/* FASE 116: Riallinea BOM da Anagrafica Articolo (icona dedicata azzurra/ciano su ogni riga aperta) */}
+          {canResyncBom && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <span className="inline-block">
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    disabled={isResyncingBom}
+                    onClick={() => onResyncBom(job)}
+                    title="Riallinea BOM dall'anagrafica articolo"
+                    aria-label={`Riallinea BOM commessa ${job.ordinePF || job.id}`}
+                    className="h-7 w-7 text-cyan-600 dark:text-cyan-400 hover:text-cyan-700 dark:hover:text-cyan-300 hover:bg-cyan-500/15 cursor-pointer transition-colors"
+                  >
+                    {isResyncingBom ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-cyan-500" />
+                    ) : (
+                      <Layers className="h-3.5 w-3.5" />
+                    )}
+                  </Button>
+                </span>
+              </TooltipTrigger>
+              <TooltipContent>
+                Riallinea BOM dall&apos;anagrafica articolo
               </TooltipContent>
             </Tooltip>
           )}
@@ -2451,6 +2486,8 @@ export default function ProgrammazioneClientPage({
   const [bulkDateValue, setBulkDateValue] = useState<Date | null>(null);
   const [bulkDateRawInput, setBulkDateRawInput] = useState('');
   const [isBulkRestoreConfirmOpen, setIsBulkRestoreConfirmOpen] = useState(false);
+  const [resyncingBomJobId, setResyncingBomJobId] = useState<string | null>(null);
+  const [isBulkResyncingBom, setIsBulkResyncingBom] = useState(false);
 
   const bulkSelectionClassification = useMemo(() => {
     if (selectedJobIds.length === 0) return classifyBulkSelection([]);
@@ -5129,6 +5166,146 @@ export default function ProgrammazioneClientPage({
     }
   };
 
+  // FASE 116: Helper stato locale post-riallineamento BOM (Optimistic Shield + MRP refresh)
+  const applyResyncedBomsToLocalState = useCallback(
+    (updatedBomsByJobId: Record<string, JobBillOfMaterialsItem[]>) => {
+      const updatedIds = Object.keys(updatedBomsByJobId || {});
+      if (updatedIds.length === 0) return;
+
+      const expiresAt = Date.now() + 20000;
+      let hasUncachedMaterial = false;
+      for (const jobId of updatedIds) {
+        const nextBom = updatedBomsByJobId[jobId];
+        const existingShield = optimisticPatchesRef.current.get(jobId)?.patch || {};
+        optimisticPatchesRef.current.set(jobId, {
+          patch: { ...existingShield, billOfMaterials: nextBom },
+          expiresAt,
+        });
+        for (const item of nextBom || []) {
+          const compCode = String(item?.component || '').trim().toUpperCase();
+          if (compCode && !materialsCacheRef.current.has(compCode)) {
+            hasUncachedMaterial = true;
+          }
+        }
+      }
+
+      mutateJobs(
+        (prev) =>
+          prev.map((j) =>
+            updatedBomsByJobId[j.id]
+              ? { ...j, billOfMaterials: updatedBomsByJobId[j.id] }
+              : j
+          ),
+        { revalidate: false }
+      );
+
+      acknowledgeLocalMutation('jobsBom', 'local:resyncJobsBomFromCatalog');
+      setMrpCacheVersion((v) => v + 1);
+
+      if (hasUncachedMaterial) {
+        void handleRecalculateMRP({ silentBackground: true });
+      }
+    },
+    [mutateJobs, acknowledgeLocalMutation, handleRecalculateMRP]
+  );
+
+  // FASE 116: Riallinea BOM Singola Riga (aperta: Pianificata o In Produzione)
+  const handleResyncSingleJobBom = useCallback(
+    async (job: JobOrder) => {
+      if (!isJobEligibleForBomResync(job)) {
+        toast({
+          variant: "destructive",
+          title: "Commessa non riallineabile",
+          description: "Solo le commesse aperte (Pianificata o In Produzione) possono riallineare la BOM.",
+        });
+        return;
+      }
+      if (resyncingBomJobId || isBulkResyncingBom) return;
+
+      setResyncingBomJobId(job.id);
+      try {
+        const res = await resyncJobsBomFromCatalog([job.id]);
+        if (res.updatedCount > 0) {
+          applyResyncedBomsToLocalState(res.updatedBomsByJobId);
+          toast({
+            title: "BOM Riallineata",
+            description: res.message,
+          });
+        } else if (res.unchangedCount > 0) {
+          toast({
+            title: "BOM Già Allineata",
+            description: res.message,
+          });
+        } else {
+          toast({
+            variant: "destructive",
+            title: "Riallineamento BOM non eseguito",
+            description: res.message,
+          });
+        }
+      } catch (e: any) {
+        toast({
+          variant: "destructive",
+          title: "Errore Riallineamento BOM",
+          description: e?.message || "Impossibile riallineare la BOM dall'anagrafica articolo.",
+        });
+      } finally {
+        setResyncingBomJobId(null);
+      }
+    },
+    [resyncingBomJobId, isBulkResyncingBom, applyResyncedBomsToLocalState, toast]
+  );
+
+  // FASE 116: Riallinea BOM Massivo (tutte le commesse aperte selezionate nella barra flottante)
+  const handleBulkResyncBom = async () => {
+    const targetJobs = bulkSelectionClassification.resyncableJobs;
+    if (targetJobs.length === 0) {
+      toast({
+        variant: "destructive",
+        title: "Nessuna commessa aperta selezionata",
+        description: "Seleziona almeno una commessa Pianificata o In Produzione per riallineare la BOM.",
+      });
+      return;
+    }
+
+    const targetIds = targetJobs.map((j) => j.id);
+    setIsBulkResyncingBom(true);
+    setIsBulkProcessing(true);
+    setIsBulkPrinting(false);
+    try {
+      const res = await resyncJobsBomFromCatalog(targetIds);
+      if (res.updatedCount > 0) {
+        applyResyncedBomsToLocalState(res.updatedBomsByJobId);
+        const resyncedSet = new Set(targetIds);
+        setSelectedJobIds((prev) => prev.filter((id) => !resyncedSet.has(id)));
+        toast({
+          title: "Riallineamento BOM Completato",
+          description: res.message,
+        });
+      } else if (res.unchangedCount > 0) {
+        toast({
+          title: "BOM Già Allineate",
+          description: res.message,
+        });
+      } else {
+        toast({
+          variant: "destructive",
+          title: "Riallineamento BOM non eseguito",
+          description: res.message,
+        });
+      }
+    } catch (e: any) {
+      toast({
+        variant: "destructive",
+        title: "Errore Riallineamento BOM Massivo",
+        description: e?.message || "Impossibile riallineare le BOM selezionate.",
+      });
+    } finally {
+      setIsBulkResyncingBom(false);
+      setIsBulkProcessing(false);
+    }
+  };
+
   // 3. Bulk Ship Jobs (FASE 113: agisce solo sulle commesse non ancora spedite/annullate)
   const handleBulkShip = async () => {
     const shippableIds = bulkSelectionClassification.shippableJobs.map((j) => j.id);
@@ -7230,7 +7407,7 @@ export default function ProgrammazioneClientPage({
                   <th className="py-2 px-2 text-center w-[115px] bg-muted/80">Avanzamento</th>
 
                   {/* 12. AZIONI */}
-                  <th className="py-2 px-2 text-center w-[160px] bg-muted/80">Azioni</th>
+                  <th className="py-2 px-2 text-center min-w-[195px] w-[195px] bg-muted/80">Azioni</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-border font-normal">
@@ -7295,6 +7472,7 @@ export default function ProgrammazioneClientPage({
                         isSelected={selectedJobIds.includes(job.id)}
                         isDownloadingPdf={isDownloadingPdf === job.id}
                         isPreviewingOdl={previewingJobId === job.id}
+                        isResyncingBom={resyncingBomJobId === job.id}
                         weekOptions={weekOptions}
                         getJobMRPStatus={getJobMRPStatus}
                         onToggleSelect={handleToggleSelect}
@@ -7305,6 +7483,7 @@ export default function ProgrammazioneClientPage({
                         onTogglePrintODL={handleTogglePrintODL}
                         onDownloadODLPdf={handleDownloadSingleODLPdf}
                         onPreviewODL={handlePreviewODL}
+                        onResyncBom={handleResyncSingleJobBom}
                         onStartProduction={handleStartProduction}
                         onRollbackJob={handleRollbackJob}
                         onOpenEditModal={handleOpenEditModal}
@@ -7522,6 +7701,29 @@ export default function ProgrammazioneClientPage({
                 </div>
               </PopoverContent>
             </Popover>
+
+            {/* 3B. Riallinea BOM (FASE 116: visibile accanto a Cambia Data Cons. quando sono selezionate commesse aperte) */}
+            {bulkSelectionClassification.showResyncBomButton && (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={isBulkProcessing || isBulkResyncingBom}
+                onClick={handleBulkResyncBom}
+                className="h-8 gap-1.5 bg-cyan-950/80 hover:bg-cyan-900 text-cyan-300 border-cyan-500/50 font-semibold text-xs shadow-md cursor-pointer shrink-0"
+                title={
+                  bulkSelectionClassification.resyncableJobs.length < bulkSelectionClassification.totalSelected
+                    ? `Riallinea la distinta base dall'anagrafica articolo per le ${bulkSelectionClassification.resyncableJobs.length} commesse aperte selezionate`
+                    : "Riallinea la distinta base dall'anagrafica articolo per le commesse aperte selezionate"
+                }
+              >
+                {isBulkResyncingBom ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-cyan-300" />
+                ) : (
+                  <Layers className="h-3.5 w-3.5 text-cyan-400" />
+                )}
+                <span>{bulkSelectionClassification.resyncBomButtonLabel}</span>
+              </Button>
+            )}
 
             {/* 4. Spedisci (FASE 113: nascosto se tutte le selezionate sono già spedite/annullate; contatore se selezione mista) */}
             {bulkSelectionClassification.showShipButton && (
