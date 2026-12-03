@@ -30,7 +30,7 @@ import {
   ListChecks, Upload, Loader2, Trash2, Briefcase, PlayCircle, Search, XCircle,
   FileDown, PlusCircle, ArrowUpDown, Calendar as CalendarIcon,
   CheckCircle2, AlertTriangle, Info, RefreshCw, Save, Combine,
-  Pencil, Edit3, BellRing, ChevronDown, Printer
+  Pencil, Edit3, BellRing, ChevronDown, Printer, Eye
 } from 'lucide-react';
 import { type JobOrder, type WorkCycle, type Article, type Department, type RawMaterial, type PurchaseOrder } from '@/types';
 import { format, parseISO, isBefore } from 'date-fns';
@@ -55,6 +55,7 @@ import { calculateMRPTimelines, MRPTimelineEntry, aggregateMRPRequirements, clas
 import { GlobalSettings } from '@/lib/settings-types';
 
 import ODLPrintTemplate from '@/components/production-console/ODLPrintTemplate';
+import ODLPreviewModal, { type OdlPreviewPayload } from '@/components/admin/ODLPreviewModal';
 import { getODLConfig } from '@/app/admin/settings/odl-actions';
 import { getOdlPrintData, bulkMarkJobsAsPrinted } from '../programmazione/actions';
 import { mergeServerAndLocalJobForOdlPrint } from '@/lib/bom-import-utils';
@@ -109,7 +110,7 @@ const SortHeader = ({ label, sortKey, sortConfig, onSort }: { label: string, sor
 
 const JobTableRows = ({
   data, departments, workCycles, articles, rawMaterials, mrpTimelines,
-  selectedRows, onToggleRow, onUpdateCycle, onUpdateDate, onUpdatePrepDate, onUpdateOdlNumber, onPrintOdl, onDownloadPdf, onAction, onEdit, isDownloadingPdf, isProcessingBatch, globalSettings, allowLink, activeSessions
+  selectedRows, onToggleRow, onUpdateCycle, onUpdateDate, onUpdatePrepDate, onUpdateOdlNumber, onPrintOdl, onDownloadPdf, onPreviewOdl, onAction, onEdit, isDownloadingPdf, previewingJobId, isProcessingBatch, globalSettings, allowLink, activeSessions
 }: {
   data: JobOrder[];
   departments: Department[];
@@ -125,9 +126,11 @@ const JobTableRows = ({
   onUpdateOdlNumber: (id: string, newOdl: string) => Promise<void>;
   onPrintOdl: (job: JobOrder) => void;
   onDownloadPdf: (job: JobOrder) => void;
+  onPreviewOdl: (job: JobOrder) => void;
   onAction: (id: string, type: 'start' | 'cancel') => void;
   onEdit: (job: JobOrder) => void;
   isDownloadingPdf: string | null;
+  previewingJobId: string | null;
   isProcessingBatch?: boolean;
   globalSettings: GlobalSettings | null;
   allowLink: boolean;
@@ -276,6 +279,17 @@ const JobTableRows = ({
                   )}
                 </Tooltip>
               </TooltipProvider>
+
+              <Button
+                variant="ghost"
+                size="icon"
+                title="Anteprima ODL (senza segnare come stampato)"
+                className="h-8 w-7 px-0 text-muted-foreground hover:text-sky-500 hover:bg-sky-500/10"
+                onClick={() => onPreviewOdl(j)}
+                disabled={previewingJobId === j.id || isDownloadingPdf !== null || isProcessingBatch}
+              >
+                {previewingJobId === j.id ? <Loader2 className="h-4 w-4 animate-spin text-sky-500" /> : <Eye className="h-4 w-4" />}
+              </Button>
 
               <div className="inline-flex items-center">
                 <Button
@@ -433,6 +447,8 @@ export default function DataManagementClientPage({
 
 
   const [isDownloadingPdf, setIsDownloadingPdf] = useState<string | null>(null);
+  const [previewingJobId, setPreviewingJobId] = useState<string | null>(null);
+  const [odlPreviewData, setOdlPreviewData] = useState<OdlPreviewPayload | null>(null);
   const [isProcessingBatch, setIsProcessingBatch] = useState(false);
   const [batchActionMode, setBatchActionMode] = useState<'print' | 'pdf' | null>(null);
   const [pdfProgress, setPdfProgress] = useState<{ current: number; total: number } | null>(null);
@@ -828,6 +844,53 @@ export default function DataManagementClientPage({
     await executeSingleOdl(job, 'pdf');
   };
 
+  // FASE 112: Preparazione dati 100% read-only per Anteprima ODL (zero scritture, zero flag stampato)
+  const buildOdlPreviewData = useCallback(async (job: JobOrder): Promise<OdlPreviewPayload> => {
+    const [prepared] = await prepareBulkJobsForPrint([job]);
+    const cleanOdl = getJobCleanOdl(prepared.enrichedJob);
+    const previewJob: JobOrder = {
+      ...prepared.enrichedJob,
+      numeroODL: cleanOdl || 'BOZZA',
+      numeroODLInterno: cleanOdl || 'BOZZA',
+    };
+
+    return {
+      originalJob: job,
+      previewJob,
+      article: prepared.article,
+      materials: prepared.materials,
+      contoLavoroMap: prepared.contoLavoroMap,
+      materialsByCode: prepared.materialsByCode,
+      articlesByCode: prepared.articlesByCode,
+      displayOdlNumber: cleanOdl || null,
+      printDate: new Date(),
+    };
+  }, [prepareBulkJobsForPrint]);
+
+  const handlePreviewOdl = useCallback(async (job: JobOrder) => {
+    if (previewingJobId) return;
+    setPreviewingJobId(job.id);
+    try {
+      const payload = await buildOdlPreviewData(job);
+      setOdlPreviewData(payload);
+    } catch (error) {
+      toast({
+        variant: "destructive",
+        title: `Errore Anteprima ODL ${job.ordinePF}`,
+        description: "Impossibile preparare l'anteprima ODL in sola lettura.",
+      });
+    } finally {
+      setPreviewingJobId(null);
+    }
+  }, [previewingJobId, buildOdlPreviewData, toast]);
+
+  const handleConfirmPrintFromPreview = useCallback((originalJob: JobOrder) => {
+    setOdlPreviewData(null);
+    setTimeout(() => {
+      void executeSingleOdl(originalJob, 'print');
+    }, 0);
+  }, [executeSingleOdl]);
+
   const executeBatchOdl = async (mode: 'print' | 'pdf') => {
     if (isDownloadingPdf || isProcessingBatch || selectedRows.length === 0) return;
 
@@ -863,9 +926,9 @@ export default function DataManagementClientPage({
       const documentTitle =
         jobsToProcess.length === 1
           ? buildSingleOdlDocumentTitle(
-              getJobCleanOdl(preparedBatch[0].enrichedJob),
-              jobsToProcess[0].ordinePF
-            )
+            getJobCleanOdl(preparedBatch[0].enrichedJob),
+            jobsToProcess[0].ordinePF
+          )
           : buildBulkOdlDocumentTitle(jobsToProcess.length, printTimestamp);
 
       if (mode === 'print') {
@@ -1537,12 +1600,14 @@ export default function DataManagementClientPage({
                       onUpdateOdlNumber={handleUpdateOdlLocal}
                       onPrintOdl={handlePrintOdl}
                       onDownloadPdf={handleDownloadPdf}
+                      onPreviewOdl={handlePreviewOdl}
                       onAction={handleActionLocal}
                       onEdit={(job) => {
                         setJobToEdit(job);
                         setIsEditStandardModalOpen(true);
                       }}
                       isDownloadingPdf={isDownloadingPdf}
+                      previewingJobId={previewingJobId}
                       isProcessingBatch={isProcessingBatch}
                       globalSettings={globalSettings}
                       allowLink={false}
@@ -1593,12 +1658,14 @@ export default function DataManagementClientPage({
                       onUpdateOdlNumber={handleUpdateOdlLocal}
                       onPrintOdl={handlePrintOdl}
                       onDownloadPdf={handleDownloadPdf}
+                      onPreviewOdl={handlePreviewOdl}
                       onAction={handleActionLocal}
                       onEdit={(job) => {
                         setJobToEdit(job);
                         setIsEditStandardModalOpen(true);
                       }}
                       isDownloadingPdf={isDownloadingPdf}
+                      previewingJobId={previewingJobId}
                       isProcessingBatch={isProcessingBatch}
                       globalSettings={globalSettings}
                       allowLink={true}
@@ -1649,12 +1716,14 @@ export default function DataManagementClientPage({
                       onUpdateOdlNumber={handleUpdateOdlLocal}
                       onPrintOdl={handlePrintOdl}
                       onDownloadPdf={handleDownloadPdf}
+                      onPreviewOdl={handlePreviewOdl}
                       onAction={handleActionLocal}
                       onEdit={(job) => {
                         setJobToEdit(job);
                         setIsEditStandardModalOpen(true);
                       }}
                       isDownloadingPdf={isDownloadingPdf}
+                      previewingJobId={previewingJobId}
                       isProcessingBatch={isProcessingBatch}
                       globalSettings={globalSettings}
                       allowLink={true}
@@ -1857,6 +1926,16 @@ export default function DataManagementClientPage({
         job={jobToEdit}
         workCycles={workCycles}
         departments={departments}
+      />
+      <ODLPreviewModal
+        open={!!odlPreviewData}
+        onClose={() => setOdlPreviewData(null)}
+        previewData={odlPreviewData}
+        odlConfig={odlConfig}
+        qrRule={qrRule}
+        globalSettings={globalSettings}
+        departments={departments}
+        onConfirmPrint={handleConfirmPrintFromPreview}
       />
     </div>
   );

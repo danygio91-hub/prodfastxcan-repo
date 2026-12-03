@@ -45,6 +45,7 @@ import {
   Calculator,
   Circle,
   PauseCircle,
+  Eye,
   EyeOff,
   Hourglass,
   Activity,
@@ -138,6 +139,7 @@ import {
   buildBulkOdlDocumentTitle,
 } from '@/lib/odl-print-engine';
 import ODLPrintTemplate from '@/components/production-console/ODLPrintTemplate';
+import ODLPreviewModal, { type OdlPreviewPayload } from '@/components/admin/ODLPreviewModal';
 import { ODLConfig, DEFAULT_ODL_CONFIG } from '@/lib/odl-config';
 import { SmartJobModal } from '@/components/mrp/SmartJobModal';
 import { SmartPasteModal } from '@/components/mrp/SmartPasteModal';
@@ -1162,6 +1164,7 @@ interface JobTableRowProps {
   job: JobOrder;
   isSelected: boolean;
   isDownloadingPdf: boolean;
+  isPreviewingOdl: boolean;
   weekOptions: WeekOption[];
   getJobMRPStatus: (job: JobOrder) => JobMRPSummary;
   onToggleSelect: (jobId: string, checked: boolean) => void;
@@ -1171,6 +1174,7 @@ interface JobTableRowProps {
   onStatusChange: (job: JobOrder, newStatus: JobStatusOption) => void;
   onTogglePrintODL: (job: JobOrder) => void;
   onDownloadODLPdf: (job: JobOrder) => void;
+  onPreviewODL: (job: JobOrder) => void;
   onStartProduction: (job: JobOrder) => void;
   onRollbackJob: (job: JobOrder) => void;
   onOpenEditModal: (job: JobOrder) => void;
@@ -1186,6 +1190,7 @@ const JobTableRow = React.memo(function JobTableRow({
   job,
   isSelected,
   isDownloadingPdf,
+  isPreviewingOdl,
   weekOptions,
   getJobMRPStatus,
   onToggleSelect,
@@ -1195,6 +1200,7 @@ const JobTableRow = React.memo(function JobTableRow({
   onStatusChange,
   onTogglePrintODL,
   onDownloadODLPdf,
+  onPreviewODL,
   onStartProduction,
   onRollbackJob,
   onOpenEditModal,
@@ -1543,6 +1549,31 @@ const JobTableRow = React.memo(function JobTableRow({
       {/* 12. AZIONI */}
       <td className="py-1 px-1.5 text-center align-middle">
         <div className="flex items-center justify-center gap-1">
+          {/* Anteprima ODL in Sola Lettura (FASE 112: zero scritture / zero flag verde) */}
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <span className="inline-block">
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  disabled={isPreviewingOdl || isDownloadingPdf}
+                  onClick={() => onPreviewODL(job)}
+                  title="Anteprima ODL (senza segnare come stampato)"
+                  className="h-7 w-7 text-muted-foreground hover:text-sky-500 hover:bg-sky-500/10 transition-colors"
+                >
+                  {isPreviewingOdl ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-500" />
+                  ) : (
+                    <Eye className="h-3.5 w-3.5" />
+                  )}
+                </Button>
+              </span>
+            </TooltipTrigger>
+            <TooltipContent>
+              Anteprima ODL (senza segnare come stampato)
+            </TooltipContent>
+          </Tooltip>
+
           {/* Stampa ODL (Vettoriale Istantanea 2A + Dropdown Scarica PDF Livello 1) */}
           <div className="inline-flex items-center">
             <Tooltip>
@@ -1816,6 +1847,8 @@ export default function ProgrammazioneClientPage({
 
   const [odlConfig] = useState<ODLConfig>(initialOdlConfig || DEFAULT_ODL_CONFIG);
   const [isDownloadingPdf, setIsDownloadingPdf] = useState<string | null>(null);
+  const [previewingJobId, setPreviewingJobId] = useState<string | null>(null);
+  const [odlPreviewData, setOdlPreviewData] = useState<OdlPreviewPayload | null>(null);
   const [pdfProgress, setPdfProgress] = useState<{ current: number; total: number } | null>(null);
   const [pdfData, setPdfData] = useState<Array<{
     job: JobOrder;
@@ -4700,6 +4733,29 @@ export default function ProgrammazioneClientPage({
     return singlePrepared;
   }, [prepareBulkJobsForPrint]);
 
+  // FASE 112: Preparazione dati 100% read-only per Anteprima ODL (zero scritture, zero incremento Prossimo ODL, zero flag verde)
+  const buildOdlPreviewData = useCallback(async (job: JobOrder): Promise<OdlPreviewPayload> => {
+    const prepared = await prepareJobForPrint(job);
+    const cleanOdl = getJobCleanOdl(prepared.enrichedJob);
+    const previewJob: JobOrder = {
+      ...prepared.enrichedJob,
+      numeroODL: cleanOdl || 'BOZZA',
+      numeroODLInterno: cleanOdl || 'BOZZA',
+    };
+
+    return {
+      originalJob: job,
+      previewJob,
+      article: prepared.article,
+      materials: prepared.materials,
+      contoLavoroMap: prepared.contoLavoroMap,
+      materialsByCode: prepared.materialsByCode,
+      articlesByCode: prepared.articlesByCode,
+      displayOdlNumber: cleanOdl || null,
+      printDate: new Date(),
+    };
+  }, [prepareJobForPrint]);
+
   // 1. FASE 107-BIS: Pipeline Ibrida Stampa Massiva ODL (Modalità 2A Vettoriale Istantanea | Modalità 1 Scarica PDF Ottimizzato)
   const executeBulkOdl = async (mode: 'print' | 'pdf') => {
     if (selectedJobIds.length === 0 || isBulkProcessing || isDownloadingPdf) return;
@@ -5239,6 +5295,31 @@ export default function ProgrammazioneClientPage({
   const handleDownloadSingleODLPdf = useCallback((job: JobOrder) => {
     return executeSingleOdl(job, 'pdf');
   }, [executeSingleOdl]);
+
+  const handlePreviewODL = useCallback(async (job: JobOrder) => {
+    if (previewingJobId) return;
+    setPreviewingJobId(job.id);
+    try {
+      const payload = await buildOdlPreviewData(job);
+      setOdlPreviewData(payload);
+    } catch (error: any) {
+      console.error("Errore caricamento anteprima ODL:", error);
+      toast({
+        variant: "destructive",
+        title: `Errore Anteprima ODL ${job.ordinePF}`,
+        description: error?.message || "Impossibile preparare l'anteprima in sola lettura.",
+      });
+    } finally {
+      setPreviewingJobId(null);
+    }
+  }, [previewingJobId, buildOdlPreviewData, toast]);
+
+  const handleConfirmPrintFromPreview = useCallback((originalJob: JobOrder) => {
+    setOdlPreviewData(null);
+    setTimeout(() => {
+      void handleTogglePrintODL(originalJob);
+    }, 0);
+  }, [handleTogglePrintODL]);
 
   // Settimane per il dropdown rapido (Standard ISO 8601 - Generate dinamicamente da tutte le commesse)
   const weekOptions = useMemo(() => {
@@ -6952,7 +7033,7 @@ export default function ProgrammazioneClientPage({
                   <th className="py-2 px-2 text-center w-[115px] bg-muted/80">Avanzamento</th>
 
                   {/* 12. AZIONI */}
-                  <th className="py-2 px-2 text-center w-[135px] bg-muted/80">Azioni</th>
+                  <th className="py-2 px-2 text-center w-[160px] bg-muted/80">Azioni</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-border font-normal">
@@ -7016,6 +7097,7 @@ export default function ProgrammazioneClientPage({
                         article={articleMap.get(artKey)}
                         isSelected={selectedJobIds.includes(job.id)}
                         isDownloadingPdf={isDownloadingPdf === job.id}
+                        isPreviewingOdl={previewingJobId === job.id}
                         weekOptions={weekOptions}
                         getJobMRPStatus={getJobMRPStatus}
                         onToggleSelect={handleToggleSelect}
@@ -7025,6 +7107,7 @@ export default function ProgrammazioneClientPage({
                         onStatusChange={handleStatusChange}
                         onTogglePrintODL={handleTogglePrintODL}
                         onDownloadODLPdf={handleDownloadSingleODLPdf}
+                        onPreviewODL={handlePreviewODL}
                         onStartProduction={handleStartProduction}
                         onRollbackJob={handleRollbackJob}
                         onOpenEditModal={handleOpenEditModal}
@@ -7429,6 +7512,20 @@ export default function ProgrammazioneClientPage({
           }}
           job={jobForNote}
           onSave={handleSaveJobNote}
+        />
+
+        {/* =========================================================================
+            11. MODALE ANTEPRIMA ODL IN SOLA LETTURA (FASE 112)
+        ========================================================================== */}
+        <ODLPreviewModal
+          open={!!odlPreviewData}
+          onClose={() => setOdlPreviewData(null)}
+          previewData={odlPreviewData}
+          odlConfig={odlConfig}
+          qrRule={qrRule}
+          globalSettings={globalSettingsRef.current || globalSettings}
+          departments={departments}
+          onConfirmPrint={handleConfirmPrintFromPreview}
         />
       </div>
     </TooltipProvider>

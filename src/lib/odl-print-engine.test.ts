@@ -155,5 +155,29 @@ describe('odl-print-engine utilities (FASE 107-BIS)', () => {
     expect(shouldIgnoreElementForOdlCanvas(probeRow, targetPage, container)).toBe(true);
     expect(shouldIgnoreElementForOdlCanvas(targetPage, targetPage, container)).toBe(false);
   });
+
+  it('shouldIgnoreElementForOdlCanvas isola completamente #odl-pdf-pages dalle pagine renderizzate in ODLPreviewModal', () => {
+    const html = createMockNode('HTML');
+    const body = appendChild(html, createMockNode('BODY'));
+
+    const printContainer = appendChild(body, createMockNode('DIV', { id: 'odl-pdf-pages' }));
+    const printTemplateRoot = appendChild(printContainer, createMockNode('DIV'));
+    const printPage = appendChild(printTemplateRoot, createMockNode('DIV', { classNames: ['odl-page'] }));
+    const printCell = appendChild(printPage, createMockNode('TD'));
+
+    const previewPortal = appendChild(body, createMockNode('DIV'));
+    const previewTemplateRoot = appendChild(previewPortal, createMockNode('DIV'));
+    const previewPage = appendChild(previewTemplateRoot, createMockNode('DIV', { classNames: ['odl-page'] }));
+    const previewCell = appendChild(previewPage, createMockNode('TD'));
+
+    expect(shouldIgnoreElementForOdlCanvas(printContainer, printPage, printContainer)).toBe(false);
+    expect(shouldIgnoreElementForOdlCanvas(printPage, printPage, printContainer)).toBe(false);
+    expect(shouldIgnoreElementForOdlCanvas(printCell, printPage, printContainer)).toBe(false);
+
+    expect(shouldIgnoreElementForOdlCanvas(previewPortal, printPage, printContainer)).toBe(true);
+    expect(shouldIgnoreElementForOdlCanvas(previewTemplateRoot, printPage, printContainer)).toBe(true);
+    expect(shouldIgnoreElementForOdlCanvas(previewPage, printPage, printContainer)).toBe(true);
+    expect(shouldIgnoreElementForOdlCanvas(previewCell, printPage, printContainer)).toBe(true);
+  });
 });
 
