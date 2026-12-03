@@ -767,6 +767,7 @@ function ODLPrintTemplate({
               style={{
                 flex: '1 1 auto',
                 width: '100%',
+                minWidth: 0,
                 minHeight: 0,
                 display: 'flex',
                 alignItems: 'center',
@@ -780,7 +781,7 @@ function ODLPrintTemplate({
                 <img
                   src={technicalDrawingUrl}
                   alt="Disegno Tecnico"
-                  crossOrigin="anonymous"
+                  crossOrigin={technicalDrawingUrl.startsWith('data:') ? undefined : 'anonymous'}
                   decoding="async"
                   loading="eager"
                   onError={(e) => {
@@ -795,9 +796,10 @@ function ODLPrintTemplate({
                   style={{
                     maxWidth: '100%',
                     maxHeight: '100%',
-                    width: 'auto',
-                    height: 'auto',
+                    width: '100%',
+                    height: '100%',
                     objectFit: 'contain',
+                    objectPosition: 'center',
                     display: 'block',
                   }}
                 />
@@ -839,6 +841,8 @@ function ODLPrintTemplate({
               alignItems: 'center',
               justifyContent: 'center',
               width: '100%',
+              minWidth: 0,
+              minHeight: 0,
               height: config.layout.drawingAreaHeight || '40mm',
               padding: '1.5mm',
               boxSizing: 'border-box',
@@ -851,7 +855,7 @@ function ODLPrintTemplate({
               <img
                 src={technicalDrawingUrl}
                 alt="Disegno Tecnico"
-                crossOrigin="anonymous"
+                crossOrigin={technicalDrawingUrl.startsWith('data:') ? undefined : 'anonymous'}
                 decoding="async"
                 loading="eager"
                 onError={(e) => {
@@ -866,9 +870,10 @@ function ODLPrintTemplate({
                 style={{
                   maxWidth: '100%',
                   maxHeight: '100%',
-                  width: 'auto',
-                  height: 'auto',
+                  width: '100%',
+                  height: '100%',
                   objectFit: 'contain',
+                  objectPosition: 'center',
                   display: 'block',
                 }}
               />

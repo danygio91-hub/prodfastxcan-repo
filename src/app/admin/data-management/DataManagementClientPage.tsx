@@ -56,6 +56,8 @@ import { GlobalSettings } from '@/lib/settings-types';
 
 import ODLPrintTemplate from '@/components/production-console/ODLPrintTemplate';
 import ODLPreviewModal, { type OdlPreviewPayload } from '@/components/admin/ODLPreviewModal';
+import { LocalDrawingToolbarIndicator } from '@/components/admin/LocalDrawingFolderCard';
+import { resolveLocalDrawingsBatch } from '@/lib/local-drawing-store';
 import { getODLConfig } from '@/app/admin/settings/odl-actions';
 import { getOdlPrintData, bulkMarkJobsAsPrinted } from '../programmazione/actions';
 import { mergeServerAndLocalJobForOdlPrint } from '@/lib/bom-import-utils';
@@ -713,15 +715,42 @@ export default function DataManagementClientPage({
       }
     });
 
+    // FASE 115-TER: Risoluzione parallela disegni locali PC con precedenza su URL cloud
+    const drawingCandidateCodesSet = new Set<string>();
+    targetJobs.forEach((j) => {
+      [(j as any).articolo, j.details, (j as any).articleCode].forEach((c) => {
+        const clean = typeof c === 'string' ? c.trim() : '';
+        if (clean) drawingCandidateCodesSet.add(clean);
+      });
+    });
+    Object.values(mergedArticlesByCode).forEach((art) => {
+      const clean = art?.code ? art.code.trim() : '';
+      if (clean) drawingCandidateCodesSet.add(clean);
+    });
+    const localDrawingsByCode = await resolveLocalDrawingsBatch(Array.from(drawingCandidateCodesSet));
+
     return targetJobs.map((localJob) => {
       const freshServerJob = serverBundle.jobsById?.[localJob.id];
       const resolvedExt = contoLavoroMap[localJob.id] || [];
       const mergedJob = mergeServerAndLocalJobForOdlPrint(localJob, freshServerJob, resolvedExt);
 
-      const artKey = ((mergedJob as any).articolo || mergedJob.details || (mergedJob as any).articleCode || '')
-        .toUpperCase()
-        .trim();
+      const rawArtKey = ((mergedJob as any).articolo || mergedJob.details || (mergedJob as any).articleCode || '').trim();
+      const artKey = rawArtKey.toUpperCase();
       const article = (artKey ? mergedArticlesByCode[artKey] : null) || null;
+      const localDrawingUrl =
+        (rawArtKey ? localDrawingsByCode[rawArtKey] : undefined) ||
+        (artKey ? localDrawingsByCode[artKey] : undefined) ||
+        (article?.code ? localDrawingsByCode[article.code.trim()] || localDrawingsByCode[article.code.trim().toUpperCase()] : undefined);
+
+      const effectiveArticle = article && localDrawingUrl ? { ...article, technicalDrawingUrl: localDrawingUrl } : article;
+      const effectiveArticlesByCode =
+        effectiveArticle && localDrawingUrl
+          ? {
+              ...mergedArticlesByCode,
+              ...(artKey ? { [artKey]: effectiveArticle } : {}),
+              ...(effectiveArticle.code ? { [effectiveArticle.code.trim().toUpperCase()]: effectiveArticle } : {}),
+            }
+          : mergedArticlesByCode;
 
       let bomItems = mergedJob.billOfMaterials || [];
       if ((!bomItems || bomItems.length === 0) && article?.billOfMaterials) {
@@ -759,15 +788,16 @@ export default function DataManagementClientPage({
         billOfMaterials: bomItems,
         phases: jobPhases,
         externalizedMaterials: resolvedExt,
+        ...(localDrawingUrl ? { technicalDrawingUrl: localDrawingUrl } : {}),
       };
 
       return {
         enrichedJob,
-        article,
+        article: effectiveArticle,
         materials: jobMaterials,
         contoLavoroMap,
         materialsByCode: mergedMaterialsByCode,
-        articlesByCode: mergedArticlesByCode,
+        articlesByCode: effectiveArticlesByCode,
       };
     });
   }, [articlesByCodeMap, materialsByCodeMap, workCycles]);
@@ -1481,7 +1511,8 @@ export default function DataManagementClientPage({
               </Button>
             </>
           )}
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
+            <LocalDrawingToolbarIndicator />
             <Button
               onClick={handleBatchPrintOdl}
               disabled={selectedRows.length === 0 || isProcessingBatch || isDownloadingPdf !== null}

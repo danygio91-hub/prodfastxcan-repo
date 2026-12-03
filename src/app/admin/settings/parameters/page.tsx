@@ -11,7 +11,8 @@ import { Label } from '@/components/ui/label';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
-import { Loader2, Save, Plus, Trash2, Settings2, Boxes, Ruler, AlertCircle, Layers, Workflow } from 'lucide-react';
+import { Loader2, Save, Plus, Trash2, Settings2, Boxes, Ruler, AlertCircle, Layers, Workflow, Image as ImageIcon } from 'lucide-react';
+import { LocalDrawingFolderCard } from '@/components/admin/LocalDrawingFolderCard';
 import { useToast } from '@/hooks/use-toast';
 import { useAuth } from '@/components/auth/AuthProvider';
 import { useMasterData } from '@/contexts/MasterDataProvider';
@@ -31,8 +32,18 @@ export default function GlobalParametersPage() {
   const [settings, setSettings] = useState<GlobalSettings | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
+  const [activeTab, setActiveTab] = useState<string>('materials');
 
   useEffect(() => {
+    if (typeof window !== 'undefined') {
+      const requestedTab = new URLSearchParams(window.location.search).get('tab');
+      if (
+        requestedTab &&
+        ['materials', 'units', 'problems', 'sessions', 'phasetypes', 'drawings'].includes(requestedTab)
+      ) {
+        setActiveTab(requestedTab);
+      }
+    }
     getGlobalSettings().then(setSettings).finally(() => setIsLoading(false));
   }, []);
 
@@ -161,13 +172,14 @@ export default function GlobalParametersPage() {
             </Button>
           </header>
 
-          <Tabs defaultValue="materials" className="w-full">
-            <TabsList className="grid w-full grid-cols-5 max-w-3xl">
+          <Tabs value={activeTab} onValueChange={setActiveTab} className="w-full">
+            <TabsList className="grid w-full grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 max-w-4xl h-auto">
               <TabsTrigger value="materials" className="gap-2"><Boxes className="h-4 w-4" /> Materiali</TabsTrigger>
               <TabsTrigger value="units" className="gap-2"><Ruler className="h-4 w-4" /> Unità</TabsTrigger>
               <TabsTrigger value="problems" className="gap-2"><AlertCircle className="h-4 w-4" /> Problemi</TabsTrigger>
               <TabsTrigger value="sessions" className="gap-2"><Layers className="h-4 w-4" /> Sessioni</TabsTrigger>
               <TabsTrigger value="phasetypes" className="gap-2"><Workflow className="h-4 w-4" /> Tipi di Fase</TabsTrigger>
+              <TabsTrigger value="drawings" className="gap-2"><ImageIcon className="h-4 w-4" /> Disegni ODL</TabsTrigger>
             </TabsList>
 
             {/* RAW MATERIAL TYPES */}
@@ -416,6 +428,11 @@ export default function GlobalParametersPage() {
                     </div>
                 </CardContent>
               </Card>
+            </TabsContent>
+
+            {/* DISEGNI ODL (CARTELLA LOCALE PC) */}
+            <TabsContent value="drawings" className="space-y-4 pt-4">
+              <LocalDrawingFolderCard />
             </TabsContent>
 
             {/* GENERAL SETTINGS */}

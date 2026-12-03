@@ -149,6 +149,8 @@ import {
 } from '@/lib/odl-print-engine';
 import ODLPrintTemplate from '@/components/production-console/ODLPrintTemplate';
 import ODLPreviewModal, { type OdlPreviewPayload } from '@/components/admin/ODLPreviewModal';
+import { LocalDrawingToolbarIndicator } from '@/components/admin/LocalDrawingFolderCard';
+import { resolveLocalDrawingsBatch } from '@/lib/local-drawing-store';
 import { ODLConfig, DEFAULT_ODL_CONFIG } from '@/lib/odl-config';
 import { SmartJobModal } from '@/components/mrp/SmartJobModal';
 import { SmartPasteModal } from '@/components/mrp/SmartPasteModal';
@@ -4691,6 +4693,21 @@ export default function ProgrammazioneClientPage({
       }
     });
 
+    // FASE 115-TER: Risoluzione parallela disegni locali PC senza bloccare il fetch server
+    const drawingCandidateCodesSet = new Set<string>();
+    targetJobs.forEach((j) => {
+      const candidates = [(j as any).articolo, j.details, (j as any).articleCode];
+      candidates.forEach((c) => {
+        const clean = typeof c === 'string' ? c.trim() : '';
+        if (clean) drawingCandidateCodesSet.add(clean);
+      });
+    });
+    Object.values(articlesByCode).forEach((art) => {
+      const clean = art?.code ? art.code.trim() : '';
+      if (clean) drawingCandidateCodesSet.add(clean);
+    });
+    const localDrawingsByCode = await resolveLocalDrawingsBatch(Array.from(drawingCandidateCodesSet));
+
     // 4. Risoluzione sincrona in memoria O(1) per ogni commessa selezionata
     return targetJobs.map((localJob) => {
       const serverJob = serverBulkData.jobsById[localJob.id];
@@ -4700,10 +4717,23 @@ export default function ProgrammazioneClientPage({
         contoLavoroMap[localJob.id] || localJob.externalizedMaterials || []
       );
 
-      const articleCode = ((mergedJob as any).articolo || mergedJob.details || (mergedJob as any).articleCode || '')
-        .trim()
-        .toUpperCase();
+      const rawArticleCode = ((mergedJob as any).articolo || mergedJob.details || (mergedJob as any).articleCode || '').trim();
+      const articleCode = rawArticleCode.toUpperCase();
       const article = (articleCode ? articlesByCode[articleCode] : null) || null;
+      const localDrawingUrl =
+        (rawArticleCode ? localDrawingsByCode[rawArticleCode] : undefined) ||
+        (articleCode ? localDrawingsByCode[articleCode] : undefined) ||
+        (article?.code ? localDrawingsByCode[article.code.trim()] || localDrawingsByCode[article.code.trim().toUpperCase()] : undefined);
+
+      const effectiveArticle = article && localDrawingUrl ? { ...article, technicalDrawingUrl: localDrawingUrl } : article;
+      const effectiveArticlesByCode =
+        effectiveArticle && localDrawingUrl
+          ? {
+              ...articlesByCode,
+              ...(articleCode ? { [articleCode]: effectiveArticle } : {}),
+              ...(effectiveArticle.code ? { [effectiveArticle.code.trim().toUpperCase()]: effectiveArticle } : {}),
+            }
+          : articlesByCode;
 
       let bomItems = mergedJob.billOfMaterials || [];
       if ((!bomItems || bomItems.length === 0) && article?.billOfMaterials) {
@@ -4743,15 +4773,16 @@ export default function ProgrammazioneClientPage({
         billOfMaterials: bomItems,
         phases: jobPhases,
         externalizedMaterials: contoLavoroMap[mergedJob.id] || [],
+        ...(localDrawingUrl ? { technicalDrawingUrl: localDrawingUrl } : {}),
       };
 
       return {
         enrichedJob,
-        article,
+        article: effectiveArticle,
         materials: jobMaterials,
         contoLavoroMap,
         materialsByCode,
-        articlesByCode,
+        articlesByCode: effectiveArticlesByCode,
         currentOdl,
       };
     });
@@ -6188,6 +6219,9 @@ export default function ProgrammazioneClientPage({
                 </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
+
+            {/* Spia Cartella Predefinita Disegni PC (FASE 115-TER) */}
+            <LocalDrawingToolbarIndicator />
 
             {/* Ricalcola MRP (FASE 37) */}
             <Button

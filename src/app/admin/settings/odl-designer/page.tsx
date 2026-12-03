@@ -21,6 +21,7 @@ import { getODLConfig, saveODLConfig } from '../odl-actions';
 import { getGlobalSettings } from '@/lib/settings-actions';
 import { useToast } from '@/hooks/use-toast';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { LocalDrawingFolderCard } from '@/components/admin/LocalDrawingFolderCard';
 
 // ... MOCK DATA ...
 const MOCK_JOB = {
@@ -533,6 +534,8 @@ export default function ODLDesignerPage() {
                       </div>
                     </div>
                 </div>
+
+                <LocalDrawingFolderCard compact />
 
                 <div className="p-4 border rounded-2xl bg-gray-50/70 shadow-sm space-y-4">
                     <div className="flex justify-between items-center text-xs font-bold text-gray-700 uppercase tracking-wider">
