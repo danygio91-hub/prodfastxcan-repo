@@ -16,7 +16,7 @@ import {
 } from 'lucide-react';
 import { useRouter } from 'next/navigation';
 import ODLPrintTemplate from '@/components/production-console/ODLPrintTemplate';
-import { ODLConfig, DEFAULT_ODL_CONFIG, ColumnConfig, HeaderColumnConfig } from '@/lib/odl-config';
+import { ODLConfig, DEFAULT_ODL_CONFIG, ColumnConfig, HeaderColumnConfig, resolveOdlSectionPageBreakMode, resolveOdlRepeatFooterOnDedicatedPages, type OdlSectionPageBreakMode } from '@/lib/odl-config';
 import { getODLConfig, saveODLConfig } from '../odl-actions';
 import { getGlobalSettings } from '@/lib/settings-actions';
 import { useToast } from '@/hooks/use-toast';
@@ -571,9 +571,23 @@ export default function ODLDesignerPage() {
                         <Label className="font-medium text-xs">Includi Tempi Previsti (hh:mm)</Label>
                         <Switch checked={config.layout.showEstimatedTimes} onCheckedChange={(val) => updateConfig('layout.showEstimatedTimes', val)} />
                       </div>
-                      <div className="space-y-3 pt-2">
+                      <div className="flex items-center justify-between text-sm bg-white p-3 rounded-xl border group-hover:border-blue-200 transition-colors">
+                        <div className="flex flex-col pr-3">
+                          <Label className="font-medium text-xs">Ripeti riquadro Note/Firma sulle pagine dedicate</Label>
+                          <span className="text-[10px] text-gray-400 leading-tight mt-0.5">Ogni stazione (blocco aggregabile e pagina dedicata) riceve il proprio riquadro NOTE / NC + DATA E FIRMA.</span>
+                        </div>
+                        <Switch checked={resolveOdlRepeatFooterOnDedicatedPages(config)} onCheckedChange={(val) => updateConfig('layout.repeatFooterOnDedicatedPages', val)} />
+                      </div>
+                      <div className="flex items-center justify-between text-sm bg-white p-3 rounded-xl border group-hover:border-blue-200 transition-colors">
+                        <div className="flex flex-col pr-3">
+                          <Label className="font-medium text-xs">Usa soglia legacy di split per categoria</Label>
+                          <span className="text-[10px] text-gray-400 leading-tight mt-0.5">Disattivata: le sezioni aggregabili condividono la pagina finché c'è spazio reale in mm.</span>
+                        </div>
+                        <Switch checked={config.layout.useLegacyCategorySplitThreshold === true} onCheckedChange={(val) => updateConfig('layout.useLegacyCategorySplitThreshold', val)} />
+                      </div>
+                      <div className={`space-y-3 pt-2 ${config.layout.useLegacyCategorySplitThreshold === true ? '' : 'opacity-40 pointer-events-none'}`}>
                         <div className="flex justify-between items-center text-[10px] font-bold text-gray-400 uppercase">
-                          <span>Soglia Split Pagina</span>
+                          <span>Soglia Split Pagina (Legacy)</span>
                           <span className="bg-blue-600 text-white px-2 py-0.5 rounded-md shadow-sm">{config.layout.splitByCategoryThreshold} righe</span>
                         </div>
                         <Slider value={[config.layout.splitByCategoryThreshold]} min={1} max={35} step={1} onValueChange={([val]) => updateConfig('layout.splitByCategoryThreshold', val)} />
@@ -588,6 +602,21 @@ export default function ODLDesignerPage() {
                     </TabsList>
                     {(['treccia', 'tubi', 'guaina'] as const).map(cat => (
                         <TabsContent key={cat} value={`${cat}-cols`} className="space-y-3">
+                            <div className="p-3 border rounded-2xl bg-white shadow-sm border-gray-100 flex flex-col gap-2">
+                                <Label className="text-[10px] text-gray-500 uppercase font-bold tracking-tight">Modalità Impaginazione</Label>
+                                <Select
+                                    value={resolveOdlSectionPageBreakMode(config, cat)}
+                                    onValueChange={(val) => updateConfig(`layout.sectionPageBreakModes.${cat}`, val as OdlSectionPageBreakMode)}
+                                >
+                                    <SelectTrigger className="h-9 text-xs font-bold bg-gray-50 border-gray-200">
+                                        <SelectValue />
+                                    </SelectTrigger>
+                                    <SelectContent>
+                                        <SelectItem value="packable" className="text-xs font-bold">Aggregabile (stessa pagina se c'è spazio)</SelectItem>
+                                        <SelectItem value="dedicated_page" className="text-xs font-bold">Stazione Separata (Pagina Dedicata)</SelectItem>
+                                    </SelectContent>
+                                </Select>
+                            </div>
                             <div className="text-[9px] font-black text-gray-400 uppercase flex gap-2 px-2 items-center tracking-widest leading-none">
                                 <span className="w-[120px] shrink-0">VISIBILITÀ</span>
                                 <span className="flex-1">ETICHETTA HEADER</span>

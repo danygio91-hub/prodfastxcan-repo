@@ -14,6 +14,14 @@ export async function getODLConfig(): Promise<ODLConfig> {
     const config = { 
       ...DEFAULT_ODL_CONFIG, 
       ...data,
+      layout: {
+        ...DEFAULT_ODL_CONFIG.layout,
+        ...(data?.layout || {}),
+        sectionPageBreakModes: {
+          ...DEFAULT_ODL_CONFIG.layout.sectionPageBreakModes,
+          ...(data?.layout?.sectionPageBreakModes || {}),
+        },
+      },
       colors: { ...DEFAULT_ODL_CONFIG.colors, ...(data?.colors || {}) } 
     } as ODLConfig;
     

@@ -1,4 +1,22 @@
 
+/** FASE 115-BIS: Sezioni ODL (stazioni di produzione) gestite dal motore di impaginazione. */
+export type OdlSectionType = 'treccia' | 'tubi' | 'guaina';
+
+/**
+ * FASE 115-BIS: Modalità di impaginazione per stazione.
+ * - 'packable': Aggregabile (condivide la pagina con altre sezioni aggregabili finché c'è spazio reale in mm)
+ * - 'dedicated_page': Stazione Separata (sempre su foglio dedicato e staccabile)
+ */
+export type OdlSectionPageBreakMode = 'packable' | 'dedicated_page';
+
+export const ODL_SECTION_TYPES: readonly OdlSectionType[] = ['treccia', 'tubi', 'guaina'];
+
+export const DEFAULT_SECTION_PAGE_BREAK_MODES: Record<OdlSectionType, OdlSectionPageBreakMode> = {
+  treccia: 'packable',
+  tubi: 'packable',
+  guaina: 'dedicated_page',
+};
+
 export interface ColumnConfig {
   id: string;
   label: string;
@@ -51,6 +69,12 @@ export interface ODLConfig {
     textAlign: 'left' | 'center' | 'right';
     verticalAlign: 'top' | 'middle' | 'bottom';
     drawingAreaHeight?: string;
+    /** FASE 115-BIS: Modalità impaginazione per singola stazione/sezione (default: treccia/tubi aggregabili, guaina dedicata). */
+    sectionPageBreakModes?: Partial<Record<OdlSectionType, OdlSectionPageBreakMode>>;
+    /** FASE 115-BIS: Ripete il riquadro NOTE / NC + DATA E FIRMA OPERATORE su ogni stazione (default true). */
+    repeatFooterOnDedicatedPages?: boolean;
+    /** FASE 115-BIS: Riattiva esplicitamente la vecchia soglia splitByCategoryThreshold (default false). */
+    useLegacyCategorySplitThreshold?: boolean;
   };
   typography: {
     baseFontSize: number;
@@ -133,6 +157,9 @@ export const DEFAULT_ODL_CONFIG: ODLConfig = {
     textAlign: 'center',
     verticalAlign: 'middle',
     drawingAreaHeight: "40mm",
+    sectionPageBreakModes: { ...DEFAULT_SECTION_PAGE_BREAK_MODES },
+    repeatFooterOnDedicatedPages: true,
+    useLegacyCategorySplitThreshold: false,
   },
   typography: {
     baseFontSize: 8,
@@ -188,3 +215,37 @@ export const DEFAULT_ODL_CONFIG: ODLConfig = {
     ]
   }
 };
+
+/**
+ * FASE 115-BIS: Risolve la modalità di impaginazione di una sezione con fallback retrocompatibile
+ * (le config già salvate su Firestore senza `sectionPageBreakModes` ricevono i default di stazione).
+ */
+export function resolveOdlSectionPageBreakMode(
+  config: Pick<ODLConfig, 'layout'> | null | undefined,
+  sectionType: OdlSectionType
+): OdlSectionPageBreakMode {
+  const configured = config?.layout?.sectionPageBreakModes?.[sectionType];
+  if (configured === 'packable' || configured === 'dedicated_page') {
+    return configured;
+  }
+  return DEFAULT_SECTION_PAGE_BREAK_MODES[sectionType] ?? 'packable';
+}
+
+/** FASE 115-BIS: Default `true` se il campo non è mai stato salvato. */
+export function resolveOdlRepeatFooterOnDedicatedPages(
+  config: Pick<ODLConfig, 'layout'> | null | undefined
+): boolean {
+  return config?.layout?.repeatFooterOnDedicatedPages !== false;
+}
+
+/**
+ * FASE 115-BIS: Restituisce la vecchia soglia `splitByCategoryThreshold` SOLO se riattivata esplicitamente
+ * con `useLegacyCategorySplitThreshold === true`; altrimenti `undefined` (nessun salto pagina forzato).
+ */
+export function resolveOdlLegacyCategorySplitThreshold(
+  config: Pick<ODLConfig, 'layout'> | null | undefined
+): number | undefined {
+  if (config?.layout?.useLegacyCategorySplitThreshold !== true) return undefined;
+  const threshold = config.layout.splitByCategoryThreshold;
+  return typeof threshold === 'number' && Number.isFinite(threshold) && threshold > 0 ? threshold : undefined;
+}

@@ -2,7 +2,7 @@ import React from 'react';
 import QRCode from 'react-qr-code';
 import { format, isValid, parseISO } from 'date-fns';
 import type { JobOrder, RawMaterial, Article, Department } from '@/types';
-import { ODLConfig, DEFAULT_ODL_CONFIG } from '@/lib/odl-config';
+import { ODLConfig, DEFAULT_ODL_CONFIG, resolveOdlSectionPageBreakMode, resolveOdlRepeatFooterOnDedicatedPages, resolveOdlLegacyCategorySplitThreshold } from '@/lib/odl-config';
 import { calculateBOMRequirement } from '@/lib/inventory-utils';
 import {
   findMaterialTypeConfig,
@@ -73,16 +73,33 @@ const VALUE_LARGE_STYLE: React.CSSProperties = {
   fontWeight: 'bold',
 };
 
+// FASE 115-BIS: badge PAGINA X DI Y in flusso flex (nessun position:absolute -> zero sovrapposizioni con la riga FIRMA)
 const PAGE_NUMBER_STYLE: React.CSSProperties = {
-  position: 'absolute',
-  bottom: '6.5mm',
-  right: '6.5mm',
   fontSize: '9pt',
   fontWeight: 'bold',
   backgroundColor: '#000',
   color: '#fff',
-  padding: '1mm 3mm',
+  padding: '0.6mm 3mm',
   borderRadius: '1mm',
+  lineHeight: '1.2',
+  whiteSpace: 'nowrap',
+};
+
+const PAGE_META_BAR_STYLE: React.CSSProperties = {
+  display: 'flex',
+  justifyContent: 'flex-end',
+  alignItems: 'center',
+  flexShrink: 0,
+  marginTop: '1.2mm',
+  width: '100%',
+};
+
+const CONTINUATION_QR_SIZE = 56;
+
+const STATION_LABELS: Record<OdlSectionType, string> = {
+  treccia: 'TRECCIA/CORDA',
+  tubi: 'TUBI',
+  guaina: 'GUAINA',
 };
 
 const ODL_ROOT_WRAPPER_STYLE: React.CSSProperties = { width: '297mm', position: 'relative' };
@@ -434,32 +451,93 @@ function ODLPrintTemplate({
 
   const activeHeaderCols = config.header.columns?.filter(c => c.visible) || [];
 
-  const renderHeader = (isContinuation: boolean = false, isMeasureProbe: boolean = false) => {
+  const renderHeader = (isContinuation: boolean = false, isMeasureProbe: boolean = false, stationLabel?: string) => {
     const logoSrc = config.header.logoBase64 || config.header.logoUrl;
     
-    // Minimalist header for continuation pages
+    // FASE 115-BIS: Specchietto compatto di continuazione a 4 colonne con QR Code commessa
     if (isContinuation) {
+        const contLabelStyle: React.CSSProperties = {
+          fontSize: '6pt',
+          fontWeight: 'bold',
+          color: config.colors.headerText || '#555',
+          lineHeight: '1.1',
+          textTransform: 'uppercase',
+        };
+        const contValueStyle: React.CSSProperties = {
+          fontSize: '9.5pt',
+          fontWeight: 'bold',
+          lineHeight: '1.15',
+          wordBreak: 'break-word',
+        };
+        const contCellStyle: React.CSSProperties = {
+          border: `1px solid ${config.colors.border}`,
+          padding: '0.8mm 1.5mm',
+          verticalAlign: 'middle',
+          textAlign: 'left',
+        };
+        const contFields: Array<{ label: string; value: string; bg?: string }> = [
+          { label: 'N° ODL', value: job.numeroODLInterno || '---', bg: config.colors.bgValueGreen },
+          { label: 'Ordine PF', value: job.ordinePF || '---', bg: config.colors.bgValueGreen },
+          { label: 'Codice Articolo', value: job.details || '---' },
+          { label: 'QT', value: `${job.qta || 0}` },
+        ];
+
         return (
             <div style={{ marginBottom: '2mm', flexShrink: 0 }}>
                 <table style={{ ...styles.masterTable }}>
                     <colgroup>
-                        <col width="15%" />
-                        <col width="50%" />
-                        <col width="35%" />
+                        <col width="12%" />
+                        <col width="32%" />
+                        <col width="45%" />
+                        <col width="11%" />
                     </colgroup>
                     <tbody>
                         <tr>
-                            <td style={{ ...styles.cell, borderBottom: 0, padding: '1mm' }}>
-                                {logoSrc && (isMeasureProbe
-                                  ? <div style={{ height: '8mm', width: '10mm' }} />
-                                  : <img src={logoSrc} alt="Logo" decoding="async" loading="eager" onError={(e) => { e.currentTarget.style.display = 'none'; }} style={{ height: '8mm', objectFit: 'contain' }} />
-                                )}
+                            <td style={{ ...styles.cell, padding: '1mm' }}>
+                                <div style={styles.qrWrapper}>
+                                    {logoSrc && (isMeasureProbe
+                                      ? <div style={{ height: '9mm', width: '14mm' }} />
+                                      : <img src={logoSrc} alt="Logo" decoding="async" loading="eager" onError={(e) => { e.currentTarget.style.display = 'none'; }} style={{ height: '9mm', maxWidth: '95%', objectFit: 'contain' }} />
+                                    )}
+                                </div>
                             </td>
-                            <td style={{ ...styles.cell, borderBottom: 0, backgroundColor: config.colors.primary, color: 'white', fontWeight: 'bold', fontSize: '10pt' }}>
-                                SCHEDA DI LAVORAZIONE - CONTINUAZIONE
+                            <td style={{ ...styles.cell, backgroundColor: config.colors.primary, color: 'white', fontWeight: 'bold', fontSize: '10pt' }}>
+                                <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '1mm', padding: '1mm', textAlign: 'center' }}>
+                                    <span>SCHEDA DI LAVORAZIONE - CONTINUAZIONE</span>
+                                    {stationLabel && (
+                                        <span style={{ backgroundColor: 'white', color: config.colors.primary, fontSize: '6.5pt', fontWeight: 900, padding: '0.4mm 2mm', borderRadius: '1mm', letterSpacing: '0.3px', lineHeight: '1.2' }}>
+                                            STAZIONE DEDICATA: {stationLabel}
+                                        </span>
+                                    )}
+                                </div>
                             </td>
-                            <td style={{ ...styles.cell, borderBottom: 0, fontWeight: 'bold', fontSize: '10pt' }}>
-                                ODL: {job.numeroODLInterno || '---'} | PF: {job.ordinePF}
+                            <td style={{ ...styles.cell, padding: 0 }}>
+                                <table style={{ width: '100%', borderCollapse: 'collapse', tableLayout: 'fixed', borderStyle: 'hidden' }}>
+                                    <colgroup>
+                                        <col width="50%" />
+                                        <col width="50%" />
+                                    </colgroup>
+                                    <tbody>
+                                        {[0, 2].map((startIdx) => (
+                                            <tr key={startIdx}>
+                                                {contFields.slice(startIdx, startIdx + 2).map((f) => (
+                                                    <td key={f.label} style={{ ...contCellStyle, backgroundColor: f.bg || 'white' }}>
+                                                        <div style={contLabelStyle}>{f.label}</div>
+                                                        <div style={contValueStyle}>{f.value}</div>
+                                                    </td>
+                                                ))}
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            </td>
+                            <td style={{ ...styles.cell, padding: '1mm', backgroundColor: 'white' }}>
+                                <div style={styles.qrWrapper}>
+                                    {isMeasureProbe
+                                      ? <div style={{ width: `${CONTINUATION_QR_SIZE}px`, height: `${CONTINUATION_QR_SIZE}px` }} />
+                                      : <MemoizedQRCode value={qrValue} size={CONTINUATION_QR_SIZE} />
+                                    }
+                                </div>
                             </td>
                         </tr>
                     </tbody>
@@ -1046,6 +1124,14 @@ function ODLPrintTemplate({
     </table>
   );
 
+  const renderPageMetaBar = (pageNumber: number, totalPages: number) => (
+    <div style={PAGE_META_BAR_STYLE}>
+      <div style={styles.pageNumber}>
+        PAGINA {pageNumber} DI {totalPages}
+      </div>
+    </div>
+  );
+
   // --- PAGINATION LOGIC V3: Misurazione Reale DOM a 2 Passaggi (Designer-Proof) ---
   const activeSectionsData = React.useMemo(() => {
     const defs: Array<{
@@ -1117,6 +1203,7 @@ function ODLPrintTemplate({
   const headerContMeasureRef = React.useRef<HTMLDivElement | null>(null);
   const jobDetailsMeasureRef = React.useRef<HTMLDivElement | null>(null);
   const footerMeasureRef = React.useRef<HTMLDivElement | null>(null);
+  const pageMetaMeasureRef = React.useRef<HTMLDivElement | null>(null);
 
   React.useLayoutEffect(() => {
     const rootEl = measureRootRef.current;
@@ -1134,9 +1221,10 @@ function ODLPrintTemplate({
     };
 
     const hHeader1 = toMm(headerFirstMeasureRef.current, 32);
-    const hHeaderCont = toMm(headerContMeasureRef.current, 13.5);
+    const hHeaderCont = toMm(headerContMeasureRef.current, 20.5);
     const hDetails = toMm(jobDetailsMeasureRef.current, 45);
     const hFooter = toMm(footerMeasureRef.current, 23);
+    const hPageMeta = toMm(pageMetaMeasureRef.current, 6);
 
     const measuredSections = activeSectionsData.map((sec) => {
       const secWrap = rootEl.querySelector(`[data-measure-sec="${sec.sectionType}"]`);
@@ -1155,6 +1243,7 @@ function ODLPrintTemplate({
         sectionHeaderMm,
         tableHeaderMm,
         rowHeightsMm,
+        pageBreakMode: resolveOdlSectionPageBreakMode(config, sec.sectionType),
       };
     });
 
@@ -1164,8 +1253,10 @@ function ODLPrintTemplate({
       page1HeaderPlusDetailsMm: hHeader1 + hDetails,
       subsequentHeaderMm: hHeaderCont,
       footerMm: hFooter,
+      pageMetaFooterMm: hPageMeta,
       sections: measuredSections,
-      splitByCategoryThreshold: config.layout.splitByCategoryThreshold,
+      splitByCategoryThreshold: resolveOdlLegacyCategorySplitThreshold(config),
+      repeatFooterOnDedicatedPages: resolveOdlRepeatFooterOnDedicatedPages(config),
     });
 
     const nextKey = JSON.stringify(nextPages);
@@ -1214,13 +1305,16 @@ function ODLPrintTemplate({
           {renderHeader(false, true)}
         </div>
         <div ref={headerContMeasureRef} style={MEASURE_FLOW_ROOT_STYLE}>
-          {renderHeader(true, true)}
+          {renderHeader(true, true, 'STAZIONE')}
         </div>
         <div ref={jobDetailsMeasureRef} style={MEASURE_FLOW_ROOT_STYLE}>
           {renderJobDetails(true, true)}
         </div>
         <div ref={footerMeasureRef} style={MEASURE_FLOW_ROOT_STYLE}>
           {renderFooter()}
+        </div>
+        <div ref={pageMetaMeasureRef} style={MEASURE_FLOW_ROOT_STYLE}>
+          {renderPageMetaBar(99, 99)}
         </div>
         {activeSectionsData.map((sec) => (
           <div key={`m-${sec.sectionType}`} data-measure-sec={sec.sectionType}>
@@ -1234,11 +1328,13 @@ function ODLPrintTemplate({
 
       {pages.map((page, idx) => {
         const isFirstPageOfDoc = idx === 0;
-        const isLastPageOfDoc = idx === pages.length - 1;
+        const firstChunkType = page.chunks[0]?.sectionType;
+        const stationLabel =
+          page.stationMode === 'dedicated_page' && firstChunkType ? STATION_LABELS[firstChunkType] : undefined;
 
         return (
-          <div key={idx} className="odl-page" style={styles.page}>
-             {renderHeader(!isFirstPageOfDoc)}
+          <div key={idx} className="odl-page" style={styles.page} data-odl-station-mode={page.stationMode}>
+             {renderHeader(!isFirstPageOfDoc, false, stationLabel)}
              {isFirstPageOfDoc && renderJobDetails(true)}
              
              <div style={{ flex: 1 }}>
@@ -1258,12 +1354,10 @@ function ODLPrintTemplate({
                 })}
              </div>
 
-             {isLastPageOfDoc && renderFooter()}
+             {page.hasFooter && renderFooter()}
              
-             {/* Bottom Right Page Numbering (X/Y of Total) */}
-             <div style={styles.pageNumber}>
-                 PAGINA {idx + 1} DI {pages.length}
-             </div>
+             {/* FASE 115-BIS: Micro-barra meta-footer in flusso flex (PAGINA X DI Y) senza sovrapposizioni */}
+             {renderPageMetaBar(idx + 1, pages.length)}
           </div>
         );
       })}
