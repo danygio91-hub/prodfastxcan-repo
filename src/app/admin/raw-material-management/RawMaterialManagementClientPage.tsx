@@ -41,6 +41,8 @@ import {
   buildRawMaterialsTemplateWorkbook,
   type RawMaterialsValidationReport,
 } from '@/lib/raw-material-import-utils';
+import { parseItalianDecimal } from '@/lib/article-import-utils';
+import { findMaterialTypeConfig, type GlobalSettings } from '@/lib/settings-types';
 
 import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
@@ -110,10 +112,6 @@ import BatchFormDialog from '../batch-management/BatchFormDialog';
 import { type GroupedBatches } from '../batch-management/actions';
 import { useDebounce } from '../../../hooks/use-debounce';
 
-
-
-import { type GlobalSettings } from '@/lib/settings-types';
-
 type Movement = {
   type: 'Carico' | 'Scarico';
   date: string;
@@ -123,17 +121,25 @@ type Movement = {
   id: string;
 };
 
+const optionalDecimalTextSchema = z
+  .string()
+  .optional()
+  .nullable()
+  .refine((val) => {
+    const p = parseItalianDecimal(val);
+    return p.isEmpty || (p.valid && p.value !== null && p.value >= 0);
+  }, 'Inserisci un numero valido >= 0 (es. 0,54 o 0.54).');
+
 const rawMaterialFormSchema = z.object({
   id: z.string().optional(),
-  code: z.string().min(3, 'Il codice deve avere almeno 3 caratteri.'),
+  code: z.string().trim().min(2, 'Il codice deve avere almeno 2 caratteri.'),
   type: z.string().min(1, 'Seleziona una tipologia.'),
-  description: z.string().min(5, 'La descrizione è obbligatoria.'),
+  description: z.string().trim().min(3, 'La descrizione è obbligatoria (minimo 3 caratteri).'),
   unitOfMeasure: z.string().min(1, 'Seleziona un\'unità di misura.'),
-  conversionFactor: z.coerce.number().optional().nullable(),
-  rapportoKgMt: z.coerce.number().optional().nullable(),
-  minStockLevel: z.coerce.number().optional().nullable(),
-  reorderLot: z.coerce.number().optional().nullable(),
-  leadTimeDays: z.coerce.number().optional().nullable(),
+  conversionValue: optionalDecimalTextSchema,
+  minStockLevel: optionalDecimalTextSchema,
+  reorderLot: optionalDecimalTextSchema,
+  leadTimeDays: optionalDecimalTextSchema,
 });
 
 function ScrapsDialog({ isOpen, onOpenChange, material }: { isOpen: boolean, onOpenChange: (open: boolean) => void, material: RawMaterial | null }) {
@@ -249,7 +255,7 @@ function ReturnMaterialDialog({ isOpen, onOpenChange, material, onConfirm }: { i
           <div className="grid grid-cols-2 gap-4">
             <div className="space-y-2">
               <Label>Quantità da Rendere</Label>
-              <Input type="number" step="any" name="returnedQuantity" required />
+              <Input type="number" step="any" name="returnedQuantity" required onWheel={(e) => e.currentTarget.blur()} />
             </div>
             <div className="space-y-2">
               <Label>Unità</Label>
@@ -295,6 +301,7 @@ export default function RawMaterialManagementClientPage({
 
   const [searchTerm, setSearchTerm] = useState(codeFromUrl || '');
   const debouncedSearchTerm = useDebounce(searchTerm, 600);
+  const [selectedTypeFilter, setSelectedTypeFilter] = useState<string>('ALL');
 
   const [isPending, setIsPending] = useState(false);
   const [isCommitmentDialogOpen, setIsCommitmentDialogOpen] = useState(false);
@@ -330,82 +337,167 @@ export default function RawMaterialManagementClientPage({
 
   const { toast } = useToast();
 
+  const firstConfiguredType = effectiveGlobalSettings.rawMaterialTypes[0];
+
   const form = useForm<z.infer<typeof rawMaterialFormSchema>>({
     resolver: zodResolver(rawMaterialFormSchema),
-    defaultValues: { type: globalSettings.rawMaterialTypes[0]?.id || '', unitOfMeasure: globalSettings.unitsOfMeasure[0] || 'n', minStockLevel: null, reorderLot: null, leadTimeDays: null }
+    defaultValues: {
+      id: undefined,
+      code: '',
+      description: '',
+      type: firstConfiguredType?.id || '',
+      unitOfMeasure: firstConfiguredType?.defaultUnit || effectiveGlobalSettings.unitsOfMeasure[0] || 'n',
+      conversionValue: '',
+      minStockLevel: '',
+      reorderLot: '',
+      leadTimeDays: '',
+    },
   });
 
   const watchedType = form.watch('type');
   const watchedUOM = form.watch('unitOfMeasure');
 
-  const typeConfig = useMemo(() => globalSettings.rawMaterialTypes.find(t => t.id === watchedType), [watchedType, globalSettings.rawMaterialTypes]);
+  const typeConfig = useMemo(
+    () => findMaterialTypeConfig(watchedType, effectiveGlobalSettings),
+    [watchedType, effectiveGlobalSettings]
+  );
 
   // Change default unit when type changes (only for new items)
   useEffect(() => {
     if (!form.getValues('id') && typeConfig) {
-        form.setValue('unitOfMeasure', typeConfig.defaultUnit);
+      form.setValue('unitOfMeasure', typeConfig.defaultUnit);
+      if (!typeConfig.hasConversion) {
+        form.setValue('conversionValue', '');
+      }
     }
   }, [typeConfig, form]);
 
-  const lastSearchTermRef = useRef(debouncedSearchTerm);
+  const openCreateMaterialDialog = useCallback(() => {
+    const firstType = effectiveGlobalSettings.rawMaterialTypes[0];
+    setSelectedMaterial(null);
+    form.reset({
+      id: undefined,
+      code: '',
+      description: '',
+      type: firstType?.id || '',
+      unitOfMeasure: firstType?.defaultUnit || effectiveGlobalSettings.unitsOfMeasure[0] || 'n',
+      conversionValue: '',
+      minStockLevel: '',
+      reorderLot: '',
+      leadTimeDays: '',
+    });
+    setIsEditDialogOpen(true);
+  }, [effectiveGlobalSettings, form]);
+
+  const openEditMaterialDialog = useCallback((m: RawMaterial) => {
+    const cfg = findMaterialTypeConfig(m.type, effectiveGlobalSettings);
+    const conv =
+      m.unitOfMeasure === 'mt'
+        ? (m.rapportoKgMt ?? m.conversionFactor)
+        : (m.conversionFactor ?? m.rapportoKgMt);
+    setSelectedMaterial(m);
+    form.reset({
+      id: m.id,
+      code: m.code || '',
+      description: m.description || '',
+      type: cfg?.id || m.type || '',
+      unitOfMeasure: m.unitOfMeasure || cfg?.defaultUnit || 'n',
+      conversionValue: conv !== null && conv !== undefined ? String(conv) : '',
+      minStockLevel: m.minStockLevel !== null && m.minStockLevel !== undefined ? String(m.minStockLevel) : '',
+      reorderLot: m.reorderLot !== null && m.reorderLot !== undefined ? String(m.reorderLot) : '',
+      leadTimeDays: m.leadTimeDays !== null && m.leadTimeDays !== undefined ? String(m.leadTimeDays) : '',
+    });
+    setIsEditDialogOpen(true);
+  }, [effectiveGlobalSettings, form]);
+
+  const lastQueryKeyRef = useRef(`${debouncedSearchTerm}::${selectedTypeFilter}`);
 
   const refreshData = useCallback(async () => {
     const currentSearch = debouncedSearchTerm;
-    lastSearchTermRef.current = currentSearch;
+    const currentType = selectedTypeFilter;
+    const queryKey = `${currentSearch}::${currentType}`;
+    lastQueryKeyRef.current = queryKey;
     setIsSearching(true);
-    
+
     try {
-      const result = await searchMaterialsAndGetStatus(currentSearch);
-      
+      const result = await searchMaterialsAndGetStatus(currentSearch, undefined, currentType);
+
       // Staleness guard
-      if (currentSearch === lastSearchTermRef.current) {
+      if (queryKey === lastQueryKeyRef.current) {
         setRawMaterials(result.materials);
         setMaterialStatus(result.status);
-        setHasMore(result.materials.length >= 50);
+        setHasMore(result.hasMore ?? (result.materials.length >= 50));
         setIsSearching(false);
       }
     } catch (error) {
-      if (currentSearch === lastSearchTermRef.current) {
+      if (queryKey === lastQueryKeyRef.current) {
         setIsSearching(false);
         toast({ variant: 'destructive', title: 'Errore', description: 'Magazzino non caricato.' });
       }
     }
-  }, [debouncedSearchTerm, toast]);
-
+  }, [debouncedSearchTerm, selectedTypeFilter, toast]);
 
   const handleLoadMore = async () => {
-      if (rawMaterials.length === 0) return;
-      setIsLoadingMore(true);
-      try {
-        const lastCode = rawMaterials[rawMaterials.length - 1].code;
-        const result = await searchMaterialsAndGetStatus(searchTerm, lastCode);
-        setRawMaterials(prev => {
-            const newIds = new Set(result.materials.map(m => m.id));
-            const filteredPrev = prev.filter(m => !newIds.has(m.id));
-            return [...filteredPrev, ...result.materials];
-        });
-        setMaterialStatus(prev => {
-            const newIds = new Set(result.status.map(s => s.id));
-            return [...prev.filter(s => !newIds.has(s.id)), ...result.status];
-        });
-        setHasMore(result.materials.length >= 50);
-      } catch(e){}
-      setIsLoadingMore(false);
+    if (rawMaterials.length === 0) return;
+    setIsLoadingMore(true);
+    try {
+      const lastCode = rawMaterials[rawMaterials.length - 1].code;
+      const result = await searchMaterialsAndGetStatus(debouncedSearchTerm, lastCode, selectedTypeFilter);
+      setRawMaterials(prev => {
+        const newIds = new Set(result.materials.map((m: RawMaterial) => m.id));
+        const filteredPrev = prev.filter(m => !newIds.has(m.id));
+        return [...filteredPrev, ...result.materials];
+      });
+      setMaterialStatus(prev => {
+        const newIds = new Set(result.status.map((s: MaterialStatus) => s.id));
+        return [...prev.filter(s => !newIds.has(s.id)), ...result.status];
+      });
+      setHasMore(result.hasMore ?? (result.materials.length >= 50));
+    } catch (e) {}
+    setIsLoadingMore(false);
   };
 
   useEffect(() => {
     refreshData();
-  }, [debouncedSearchTerm, refreshData]);
-
+  }, [debouncedSearchTerm, selectedTypeFilter, refreshData]);
 
   const onEditSubmit = async (values: z.infer<typeof rawMaterialFormSchema>) => {
     const formData = new FormData();
-    Object.entries(values).forEach(([key, value]) => { if (value) formData.append(key, String(value)); });
+    if (values.id) formData.append('id', values.id);
+    formData.append('code', values.code.trim().toUpperCase());
+    formData.append('description', values.description.trim());
+    formData.append('type', values.type);
+    formData.append('unitOfMeasure', values.unitOfMeasure);
+
+    const appendParsedNumber = (field: string, raw: string | null | undefined) => {
+      const parsed = parseItalianDecimal(raw);
+      if (!parsed.isEmpty && parsed.valid && parsed.value !== null) {
+        formData.append(field, String(parsed.value));
+      }
+    };
+
+    appendParsedNumber('conversionValue', values.conversionValue);
+    appendParsedNumber('minStockLevel', values.minStockLevel);
+    appendParsedNumber('reorderLot', values.reorderLot);
+    appendParsedNumber('leadTimeDays', values.leadTimeDays);
+
     setIsPending(true);
-    const res = await saveRawMaterial(formData);
-    toast({ title: res.message, variant: res.success ? "default" : "destructive" });
-    if (res.success) { refreshData(); setIsEditDialogOpen(false); }
-    setIsPending(false);
+    try {
+      const res = await saveRawMaterial(formData);
+      toast({ title: res.message, variant: res.success ? "default" : "destructive" });
+      if (res.success) {
+        setIsEditDialogOpen(false);
+        await Promise.all([refreshData(), refreshMasterData()]);
+      }
+    } catch (err: any) {
+      toast({
+        variant: 'destructive',
+        title: 'Errore',
+        description: err?.message || 'Impossibile salvare la materia prima.',
+      });
+    } finally {
+      setIsPending(false);
+    }
   };
 
   const handleOpenHistoryDialog = async (material: RawMaterial) => {
@@ -472,7 +564,18 @@ export default function RawMaterialManagementClientPage({
                 <div className="flex justify-between items-start flex-wrap gap-4">
                   <div className="space-y-1"><CardTitle>Magazzino Live</CardTitle><CardDescription>Giacenze ricalcolate.</CardDescription></div>
                   <div className="flex items-center gap-2 flex-wrap">
-                    <div className="relative w-full sm:w-auto"><Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" /><Input placeholder="Cerca..." className="pl-9 w-full sm:w-64" value={searchTerm} onChange={(e) => setSearchTerm(e.target.value)} /></div>
+                    <div className="relative w-full sm:w-auto"><Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" /><Input placeholder="Cerca..." className="pl-9 w-full sm:w-56" value={searchTerm} onChange={(e) => setSearchTerm(e.target.value)} /></div>
+                    <Select value={selectedTypeFilter} onValueChange={setSelectedTypeFilter}>
+                      <SelectTrigger className="w-full sm:w-[190px] h-9">
+                        <SelectValue placeholder="Tutte le tipologie" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="ALL">Tutte le tipologie</SelectItem>
+                        {effectiveGlobalSettings.rawMaterialTypes.map((t) => (
+                          <SelectItem key={t.id} value={t.id}>{t.label}</SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
                     <input 
                       type="file" 
                       ref={fileInputRef} 
@@ -512,23 +615,27 @@ export default function RawMaterialManagementClientPage({
                       Importa Excel
                     </Button>
                     <Button asChild variant="outline" size="sm"><Link href="/admin/purchase-orders"><Truck className="mr-2 h-4 w-4" /> Ordini</Link></Button>
-                    <Button onClick={() => { setSelectedMaterial(null); form.reset({ type: globalSettings.rawMaterialTypes[0]?.id || '', unitOfMeasure: globalSettings.unitsOfMeasure[0] || 'n', minStockLevel: null, reorderLot: null, leadTimeDays: null }); setIsEditDialogOpen(true); }} size="sm"><PlusCircle className="mr-2 h-4 w-4" /> Aggiungi</Button>
+                    <Button onClick={openCreateMaterialDialog} size="sm"><PlusCircle className="mr-2 h-4 w-4" /> Aggiungi</Button>
                   </div>
                 </div>
               </CardHeader>
               <CardContent>
                 <div className="overflow-x-auto">
                   <Table>
-                    <TableHeader><TableRow><TableHead>Codice</TableHead><TableHead>Descrizione</TableHead><TableHead>UOM</TableHead><TableHead>Stock</TableHead><TableHead>Sottoscorta</TableHead><TableHead>Impegnato</TableHead><TableHead>Disponibile</TableHead><TableHead>Ordinato</TableHead><TableHead className="text-right">Azioni</TableHead></TableRow></TableHeader>
+                    <TableHeader><TableRow><TableHead>Codice</TableHead><TableHead>Descrizione</TableHead><TableHead>Tipologia</TableHead><TableHead>UOM</TableHead><TableHead>Stock</TableHead><TableHead>Sottoscorta</TableHead><TableHead>Impegnato</TableHead><TableHead>Disponibile</TableHead><TableHead>Ordinato</TableHead><TableHead className="text-right">Azioni</TableHead></TableRow></TableHeader>
                     <TableBody>
                       {isSearching ? (
-                        <TableRow><TableCell colSpan={9} className="text-center h-32"><Loader2 className="h-8 w-8 animate-spin mx-auto" /></TableCell></TableRow>
+                        <TableRow><TableCell colSpan={10} className="text-center h-32"><Loader2 className="h-8 w-8 animate-spin mx-auto" /></TableCell></TableRow>
+                      ) : rawMaterials.length === 0 ? (
+                        <TableRow><TableCell colSpan={10} className="text-center h-24 text-muted-foreground text-sm">Nessun materiale trovato.</TableCell></TableRow>
                       ) : (rawMaterials.map((m) => {
                         const s = materialStatus.find(st => st.id === m.id);
+                        const matTypeCfg = findMaterialTypeConfig(m.type, effectiveGlobalSettings);
                         return (
                           <TableRow key={m.id}>
                             <TableCell className="font-bold">{m.code}</TableCell>
                             <TableCell className="truncate max-w-[200px] text-xs text-muted-foreground">{m.description}</TableCell>
+                            <TableCell><Badge variant="secondary" className="text-[10px] font-medium whitespace-nowrap">{matTypeCfg?.label || m.type || 'N/D'}</Badge></TableCell>
                             <TableCell className="text-xs font-medium text-muted-foreground uppercase">{m.unitOfMeasure}</TableCell>
                             <TableCell className="font-semibold">{formatDisplayStock(s ? s.stock : m.currentStockUnits, m.unitOfMeasure)}</TableCell>
                             <TableCell className="text-xs text-muted-foreground">{m.minStockLevel ? formatDisplayStock(m.minStockLevel, m.unitOfMeasure) : '-'}</TableCell>
@@ -536,7 +643,7 @@ export default function RawMaterialManagementClientPage({
                             <TableCell className={cn("font-bold", s && s.disponibile < 0 ? 'text-destructive' : 'text-green-600')}>{s ? formatDisplayStock(s.disponibile, s.unitOfMeasure) : '-'}</TableCell>
                             <TableCell><button onClick={() => handleOpenOrderedDetails(m.code)} className="text-blue-600 hover:underline">{s && s.ordinato > 0 ? formatDisplayStock(s.ordinato, s.unitOfMeasure) : '-'}</button></TableCell>
                           <TableCell className="text-right"><DropdownMenu><DropdownMenuTrigger asChild><Button variant="ghost" size="icon"><MoreVertical className="h-4 w-4" /></Button></DropdownMenuTrigger><DropdownMenuContent align="end">
-                            <DropdownMenuItem onSelect={() => { setSelectedMaterial(m); form.reset({ ...m }); setIsEditDialogOpen(true); }}><Edit className="mr-2 h-4 w-4" /> Modifica</DropdownMenuItem>
+                            <DropdownMenuItem onSelect={() => openEditMaterialDialog(m)}><Edit className="mr-2 h-4 w-4" /> Modifica</DropdownMenuItem>
                             <DropdownMenuItem onSelect={() => { setSelectedMaterial(m); setIsBatchDialogOpen(true); }}><PackagePlus className="mr-2 h-4 w-4" /> Carica</DropdownMenuItem>
                             <DropdownMenuItem onSelect={() => { setSelectedMaterial(m); setIsReturnDialogOpen(true); }} className="text-teal-600 focus:text-teal-700 focus:bg-teal-50"><ArrowUpCircle className="mr-2 h-4 w-4" /> Reso Merce</DropdownMenuItem>
                             <DropdownMenuItem onSelect={() => { setSelectedMaterial(m); setIsAdjustStockDialogOpen(true); }}><History className="mr-2 h-4 w-4 text-amber-600" /> <span className="text-amber-600">Aggiusta Stock</span></DropdownMenuItem>
@@ -571,14 +678,62 @@ export default function RawMaterialManagementClientPage({
             <FormField control={form.control} name="code" render={({ field }) => (<FormItem><FormLabel>Codice</FormLabel><FormControl><Input {...field} /></FormControl><FormMessage /></FormItem>)} />
             <FormField control={form.control} name="description" render={({ field }) => (<FormItem><FormLabel>Descrizione</FormLabel><FormControl><Textarea {...field} /></FormControl><FormMessage /></FormItem>)} />
             <div className="grid grid-cols-2 gap-4">
-              <FormField control={form.control} name="type" render={({ field }) => (<FormItem><FormLabel>Tipo</FormLabel><Select onValueChange={field.onChange} value={field.value}><FormControl><SelectTrigger><SelectValue /></SelectTrigger></FormControl><SelectContent>{globalSettings.rawMaterialTypes.map(t => <SelectItem key={t.id} value={t.id}>{t.label}</SelectItem>)}</SelectContent></Select></FormItem>)} />
-              <FormField control={form.control} name="unitOfMeasure" render={({ field }) => (<FormItem><FormLabel>UOM</FormLabel><Select onValueChange={field.onChange} value={field.value}><FormControl><SelectTrigger><SelectValue /></SelectTrigger></FormControl><SelectContent>{globalSettings.unitsOfMeasure.map(u => <SelectItem key={u} value={u}>{u.toUpperCase()}</SelectItem>)}</SelectContent></Select></FormItem>)} />
+              <FormField
+                control={form.control}
+                name="type"
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>Tipo</FormLabel>
+                    <Select
+                      onValueChange={(val) => {
+                        field.onChange(val);
+                        const nextCfg = findMaterialTypeConfig(val, effectiveGlobalSettings);
+                        if (nextCfg) {
+                          if (!form.getValues('id')) {
+                            form.setValue('unitOfMeasure', nextCfg.defaultUnit, { shouldValidate: true });
+                          }
+                          if (!nextCfg.hasConversion) {
+                            form.setValue('conversionValue', '');
+                          }
+                        }
+                      }}
+                      value={field.value}
+                    >
+                      <FormControl><SelectTrigger><SelectValue /></SelectTrigger></FormControl>
+                      <SelectContent>
+                        {effectiveGlobalSettings.rawMaterialTypes.map(t => (
+                          <SelectItem key={t.id} value={t.id}>{t.label}</SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+              <FormField
+                control={form.control}
+                name="unitOfMeasure"
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>UOM</FormLabel>
+                    <Select onValueChange={field.onChange} value={field.value}>
+                      <FormControl><SelectTrigger><SelectValue /></SelectTrigger></FormControl>
+                      <SelectContent>
+                        {effectiveGlobalSettings.unitsOfMeasure.map(u => (
+                          <SelectItem key={u} value={u}>{u.toUpperCase()}</SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
             </div>
             <div className="grid grid-cols-2 gap-4">
               {typeConfig?.hasConversion && (
                 <FormField
                   control={form.control}
-                  name={watchedUOM === 'mt' ? "rapportoKgMt" : "conversionFactor"}
+                  name="conversionValue"
                   render={({ field }) => (
                     <FormItem>
                       <FormLabel>
@@ -586,18 +741,85 @@ export default function RawMaterialManagementClientPage({
                          typeConfig.conversionType === 'kg/unit' ? 'Peso Unitario (KG/Pz)' :
                          'Fattore Conversione'}
                       </FormLabel>
-                      <FormControl><Input type="number" step="any" {...field} value={field.value ?? ''} /></FormControl>
+                      <FormControl>
+                        <Input
+                          type="text"
+                          inputMode="decimal"
+                          placeholder="Es. 0,54"
+                          onWheel={(e) => e.currentTarget.blur()}
+                          {...field}
+                          value={field.value ?? ''}
+                        />
+                      </FormControl>
+                      <FormMessage />
                     </FormItem>
                   )}
                 />
               )}
             </div>
             <div className="grid grid-cols-2 gap-4">
-               <FormField control={form.control} name="minStockLevel" render={({ field }) => (<FormItem><FormLabel>Sottoscorta</FormLabel><FormControl><Input type="number" step="any" placeholder="Soglia allarme" {...field} value={field.value ?? ''} /></FormControl><FormMessage /></FormItem>)} />
-               <FormField control={form.control} name="reorderLot" render={({ field }) => (<FormItem><FormLabel>Lotto Riordino</FormLabel><FormControl><Input type="number" step="any" placeholder={`${watchedUOM.toUpperCase()} per ordine`} {...field} value={field.value ?? ''} /></FormControl><FormMessage /></FormItem>)} />
+               <FormField
+                 control={form.control}
+                 name="minStockLevel"
+                 render={({ field }) => (
+                   <FormItem>
+                     <FormLabel>Sottoscorta</FormLabel>
+                     <FormControl>
+                       <Input
+                         type="text"
+                         inputMode="decimal"
+                         placeholder="Soglia allarme"
+                         onWheel={(e) => e.currentTarget.blur()}
+                         {...field}
+                         value={field.value ?? ''}
+                       />
+                     </FormControl>
+                     <FormMessage />
+                   </FormItem>
+                 )}
+               />
+               <FormField
+                 control={form.control}
+                 name="reorderLot"
+                 render={({ field }) => (
+                   <FormItem>
+                     <FormLabel>Lotto Riordino</FormLabel>
+                     <FormControl>
+                       <Input
+                         type="text"
+                         inputMode="decimal"
+                         placeholder={`${watchedUOM.toUpperCase()} per ordine`}
+                         onWheel={(e) => e.currentTarget.blur()}
+                         {...field}
+                         value={field.value ?? ''}
+                       />
+                     </FormControl>
+                     <FormMessage />
+                   </FormItem>
+                 )}
+               />
             </div>
             <div className="grid grid-cols-2 gap-4">
-              <FormField control={form.control} name="leadTimeDays" render={({ field }) => (<FormItem><FormLabel>Tempo Approvvigionamento (gg)</FormLabel><FormControl><Input type="number" step="any" placeholder="Giorni necessari" {...field} value={field.value ?? ''} /></FormControl><FormMessage /></FormItem>)} />
+              <FormField
+                control={form.control}
+                name="leadTimeDays"
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>Tempo Approvvigionamento (gg)</FormLabel>
+                    <FormControl>
+                      <Input
+                        type="text"
+                        inputMode="numeric"
+                        placeholder="Giorni necessari"
+                        onWheel={(e) => e.currentTarget.blur()}
+                        {...field}
+                        value={field.value ?? ''}
+                      />
+                    </FormControl>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
             </div>
             <DialogFooter><Button type="button" variant="outline" onClick={() => setIsEditDialogOpen(false)}>Annulla</Button><Button type="submit" disabled={isPending}>{isPending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Save className="mr-2 h-4 w-4" />} Salva</Button></DialogFooter>
           </form></Form>
@@ -613,7 +835,28 @@ export default function RawMaterialManagementClientPage({
           <AlertDialogHeader><AlertDialogTitle>Elimina Materiale?</AlertDialogTitle><AlertDialogDescription>Azione definitiva.</AlertDialogDescription></AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel disabled={isPending}>Annulla</AlertDialogCancel>
-            <AlertDialogAction onClick={async () => { if (!materialToDelete) return; setIsPending(true); const r = await deleteRawMaterial(materialToDelete.id); if (r.success) refreshData(); setMaterialToDelete(null); setIsPending(false); }} className="bg-destructive hover:bg-destructive/90" disabled={isPending}>Sì, elimina</AlertDialogAction>
+            <AlertDialogAction
+              onClick={async () => {
+                if (!materialToDelete) return;
+                setIsPending(true);
+                try {
+                  const r = await deleteRawMaterial(materialToDelete.id);
+                  toast({ title: r.message, variant: r.success ? 'default' : 'destructive' });
+                  if (r.success) {
+                    await Promise.all([refreshData(), refreshMasterData()]);
+                  }
+                } catch (err: any) {
+                  toast({ variant: 'destructive', title: 'Errore', description: err?.message || 'Errore eliminazione.' });
+                } finally {
+                  setMaterialToDelete(null);
+                  setIsPending(false);
+                }
+              }}
+              className="bg-destructive hover:bg-destructive/90"
+              disabled={isPending}
+            >
+              Sì, elimina
+            </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
@@ -727,13 +970,19 @@ export default function RawMaterialManagementClientPage({
               <div className="space-y-2">
                 <Label>Nuova Giacenza ({selectedMaterial?.unitOfMeasure.toUpperCase()})</Label>
                 <Input 
-                  type="number" 
-                  step="any" 
+                  type="text"
+                  inputMode="decimal"
                   autoFocus
+                  onWheel={(e) => e.currentTarget.blur()}
                   defaultValue={selectedMaterial?.currentStockUnits || 0}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') {
-                      onAdjustStock(Number((e.target as HTMLInputElement).value));
+                      const parsed = parseItalianDecimal((e.target as HTMLInputElement).value);
+                      if (parsed.valid && parsed.value !== null && parsed.value >= 0) {
+                        onAdjustStock(parsed.value);
+                      } else {
+                        toast({ variant: 'destructive', title: 'Valore non valido', description: 'Inserisci una giacenza numerica >= 0.' });
+                      }
                     }
                   }}
                   id="new-stock-input"
@@ -746,7 +995,12 @@ export default function RawMaterialManagementClientPage({
             <Button 
               onClick={() => {
                 const val = (document.getElementById('new-stock-input') as HTMLInputElement).value;
-                onAdjustStock(Number(val));
+                const parsed = parseItalianDecimal(val);
+                if (parsed.valid && parsed.value !== null && parsed.value >= 0) {
+                  onAdjustStock(parsed.value);
+                } else {
+                  toast({ variant: 'destructive', title: 'Valore non valido', description: 'Inserisci una giacenza numerica >= 0.' });
+                }
               }}
               disabled={isPending}
             >
@@ -777,7 +1031,7 @@ export default function RawMaterialManagementClientPage({
                 <RefreshCcw className="h-4 w-4 text-blue-500 mr-2" /> Aggiornati ({importReport?.updatedMaterials.length || 0})
               </TabsTrigger>
               <TabsTrigger value="errors">
-                <XCircle className="h-4 w-4 text-destructive mr-2" /> Errori ({importReport?.invalidMaterials.length || 0})
+                <XCircle className="h-4 w-4 text-destructive mr-2" /> Errori / Avvisi ({(importReport?.invalidMaterials.length || 0) + (importReport ? [...importReport.newMaterials, ...importReport.updatedMaterials].filter(i => i.warnings.length > 0).length : 0)})
               </TabsTrigger>
             </TabsList>
 
@@ -797,7 +1051,15 @@ export default function RawMaterialManagementClientPage({
                   <TableBody>
                     {importReport?.newMaterials.map((item, idx) => (
                       <TableRow key={idx}>
-                        <TableCell className="font-mono font-bold">{item.code}</TableCell>
+                        <TableCell className="font-mono font-bold">
+                          <div>{item.code}</div>
+                          {item.warnings.length > 0 && (
+                            <div className="text-[10px] font-sans font-normal text-amber-600 flex items-center gap-1 mt-0.5">
+                              <AlertTriangle className="h-3 w-3 shrink-0" />
+                              <span>{item.warnings.join(' | ')}</span>
+                            </div>
+                          )}
+                        </TableCell>
                         <TableCell className="text-xs max-w-[180px] truncate">{item.data.description}</TableCell>
                         <TableCell><Badge variant="secondary" className="text-[10px]">{item.data.type}</Badge></TableCell>
                         <TableCell className="uppercase text-xs">{item.data.unitOfMeasure}</TableCell>
@@ -827,7 +1089,15 @@ export default function RawMaterialManagementClientPage({
                   <TableBody>
                     {importReport?.updatedMaterials.map((item, idx) => (
                       <TableRow key={idx} className="bg-blue-500/5">
-                        <TableCell className="font-mono font-bold text-blue-700">{item.code}</TableCell>
+                        <TableCell className="font-mono font-bold text-blue-700">
+                          <div>{item.code}</div>
+                          {item.warnings.length > 0 && (
+                            <div className="text-[10px] font-sans font-normal text-amber-600 flex items-center gap-1 mt-0.5">
+                              <AlertTriangle className="h-3 w-3 shrink-0" />
+                              <span>{item.warnings.join(' | ')}</span>
+                            </div>
+                          )}
+                        </TableCell>
                         <TableCell className="text-xs">
                           <Badge variant="outline" className="mr-1 text-[10px]">{item.data.type}</Badge>
                           <span className="uppercase">{item.data.unitOfMeasure}</span>
@@ -861,8 +1131,20 @@ export default function RawMaterialManagementClientPage({
                       </ul>
                     </div>
                   ))}
-                  {!importReport?.invalidMaterials.length && (
-                    <p className="text-sm text-muted-foreground text-center py-8">Nessun errore rilevato.</p>
+                  {importReport &&
+                    [...importReport.newMaterials, ...importReport.updatedMaterials]
+                      .filter((item) => item.warnings.length > 0)
+                      .map((item, idx) => (
+                        <div key={`warn-${idx}`} className="p-3 border-l-4 border-amber-500 bg-amber-500/5">
+                          <p className="font-bold text-amber-700 font-mono text-xs">{item.code} (Avviso non bloccante)</p>
+                          <ul className="text-xs mt-1 space-y-0.5 text-amber-700 dark:text-amber-400">
+                            {item.warnings.map((w, wIdx) => <li key={wIdx}>• {w}</li>)}
+                          </ul>
+                        </div>
+                      ))}
+                  {!importReport?.invalidMaterials.length &&
+                    !(importReport && [...importReport.newMaterials, ...importReport.updatedMaterials].some((i) => i.warnings.length > 0)) && (
+                    <p className="text-sm text-muted-foreground text-center py-8">Nessun errore o avviso rilevato.</p>
                   )}
                 </div>
               </ScrollArea>

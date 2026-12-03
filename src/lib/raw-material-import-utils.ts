@@ -178,20 +178,15 @@ export function validateRawMaterialsImportData(
       matchedType ||
       (existing ? typeLookup.get(String(existing.type || '').trim().toUpperCase()) : undefined);
 
+    const isUomEmpty = rawUom === undefined || rawUom === null || String(rawUom).trim() === '';
     let resolvedUom: UnitOfMeasure = existing?.unitOfMeasure || toUnitOfMeasure(effectiveTypeConfig?.defaultUnit, 'n');
-    if (effectiveTypeConfig) {
-      const uomRes = normalizeRawMaterialUom(rawUom, effectiveTypeConfig);
-      if (!uomRes.valid) {
-        errors.push(uomRes.error || 'UOM non valida.');
-      } else {
-        resolvedUom = uomRes.unit;
-      }
-    } else if (rawUom !== undefined && rawUom !== null && String(rawUom).trim() !== '') {
+    if (!isUomEmpty) {
       const cleanU = String(rawUom).trim().toLowerCase();
-      if (!UOM_ALIAS_MAP[cleanU]) {
-        errors.push(`Unità di misura "${String(rawUom).trim()}" non valida.`);
+      const mapped = UOM_ALIAS_MAP[cleanU];
+      if (!mapped) {
+        errors.push(`Unità di misura "${String(rawUom).trim()}" non valida (usa n/pz, mt o kg).`);
       } else {
-        resolvedUom = UOM_ALIAS_MAP[cleanU];
+        resolvedUom = mapped;
       }
     }
 
@@ -223,9 +218,13 @@ export function validateRawMaterialsImportData(
     const finalTypeId = matchedType?.id || existing?.type || '';
     const finalDescription = description || existing?.description || '';
 
-    const resolvedRatio = !ratioParsed.isEmpty
+    const resolvedRapportoKgMt = !ratioParsed.isEmpty
       ? ratioParsed.value
-      : (existing?.rapportoKgMt ?? existing?.conversionFactor ?? null);
+      : (existing ? (existing.rapportoKgMt ?? null) : null);
+
+    const resolvedConversionFactor = !ratioParsed.isEmpty
+      ? ratioParsed.value
+      : (existing ? (existing.conversionFactor ?? null) : null);
 
     const resolvedMinStock = !minStockParsed.isEmpty
       ? minStockParsed.value
@@ -239,7 +238,8 @@ export function validateRawMaterialsImportData(
       ? Math.round(leadTimeParsed.value as number)
       : (existing?.leadTimeDays ?? null);
 
-    if (effectiveTypeConfig?.hasConversion && (!resolvedRatio || resolvedRatio <= 0)) {
+    const anyPositiveRatio = (resolvedRapportoKgMt ?? resolvedConversionFactor ?? 0) > 0;
+    if (effectiveTypeConfig?.hasConversion && !anyPositiveRatio) {
       warnings.push(`Rapporto conversione mancante/zero per tipologia ${finalTypeId}.`);
     }
 
@@ -247,8 +247,8 @@ export function validateRawMaterialsImportData(
       existing &&
         (resolvedUom !== existing.unitOfMeasure ||
           (!ratioParsed.isEmpty &&
-            (areNumbersSignificantlyDifferent(resolvedRatio, existing.rapportoKgMt) ||
-              areNumbersSignificantlyDifferent(resolvedRatio, existing.conversionFactor))))
+            (areNumbersSignificantlyDifferent(resolvedRapportoKgMt, existing.rapportoKgMt) ||
+              areNumbersSignificantlyDifferent(resolvedConversionFactor, existing.conversionFactor))))
     );
 
     const validatedItem: ValidatedRawMaterialImportItem = {
@@ -263,8 +263,8 @@ export function validateRawMaterialsImportData(
         description: finalDescription,
         type: finalTypeId,
         unitOfMeasure: resolvedUom,
-        rapportoKgMt: resolvedRatio,
-        conversionFactor: resolvedRatio,
+        rapportoKgMt: resolvedRapportoKgMt,
+        conversionFactor: resolvedConversionFactor,
         minStockLevel: resolvedMinStock,
         reorderLot: resolvedReorderLot,
         leadTimeDays: resolvedLeadTime,
@@ -283,8 +283,8 @@ export function validateRawMaterialsImportData(
 }
 
 /**
- * Genera il Template Excel (.xlsx) per l'importazione materie prime, includendo la legenda live
- * generata da `globalSettings.rawMaterialTypes` (incluse BARRA, PIATTO-CU e tipologie future).
+ * Genera il Template Excel (.xlsx) compatto a 1 solo foglio `Materie_Prime` allineato 1:1
+ * alle colonne dello schemino di anagrafica, con larghezze colonna preimpostate.
  */
 export function buildRawMaterialsTemplateWorkbook(globalSettings: GlobalSettings): XLSX.WorkBook {
   const types = globalSettings?.rawMaterialTypes || [];
@@ -305,27 +305,20 @@ export function buildRawMaterialsTemplateWorkbook(globalSettings: GlobalSettings
     },
   ];
 
-  const legendRows = types.map((t) => ({
-    'ID Tipologia*': t.id,
-    Etichetta: t.label,
-    'UOM Default': t.defaultUnit,
-    'Usa Conversione': t.hasConversion ? 'SI' : 'NO',
-    'Tipo Conversione': t.conversionType || '-',
-    'Richiede Taglio (mm)': t.requiresCutLength ? 'SI' : 'NO',
-    'Usa Scarto (%)': t.enableScrap ? 'SI' : 'NO',
-  }));
+  const ws = XLSX.utils.json_to_sheet(sheet1Rows);
+  ws['!cols'] = [
+    { wch: 24 },
+    { wch: 34 },
+    { wch: 22 },
+    { wch: 22 },
+    { wch: 28 },
+    { wch: 22 },
+    { wch: 22 },
+    { wch: 34 },
+  ];
 
   const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(sheet1Rows), 'Materie_Prime');
-  XLSX.utils.book_append_sheet(
-    wb,
-    XLSX.utils.json_to_sheet(
-      legendRows.length > 0
-        ? legendRows
-        : [{ 'ID Tipologia*': 'BARRA', Etichetta: 'Barra', 'UOM Default': 'mt' }]
-    ),
-    'Legenda_Tipologie'
-  );
+  XLSX.utils.book_append_sheet(wb, ws, 'Materie_Prime');
   return wb;
 }
 

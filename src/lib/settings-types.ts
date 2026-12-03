@@ -75,16 +75,20 @@ export const DEFAULT_GLOBAL_SETTINGS: GlobalSettings = {
 };
 
 /**
- * Lookup case-insensitive di una configurazione RawMaterialTypeConfig in GlobalSettings.
+ * Lookup case-insensitive di una configurazione RawMaterialTypeConfig in GlobalSettings,
+ * con fallback su `label` per compatibilità con eventuali documenti storici.
  */
 export function findMaterialTypeConfig(
   typeId?: string | null,
   globalSettings?: Partial<GlobalSettings> | null
 ): RawMaterialTypeConfig | undefined {
-  const normId = (typeId || '').trim().toUpperCase();
-  if (!normId) return undefined;
+  const norm = (typeId || '').trim().toUpperCase();
+  if (!norm) return undefined;
   const list = globalSettings?.rawMaterialTypes || DEFAULT_GLOBAL_SETTINGS.rawMaterialTypes;
-  return list.find((t) => (t?.id || '').trim().toUpperCase() === normId);
+  return (
+    list.find((t) => (t?.id || '').trim().toUpperCase() === norm) ||
+    list.find((t) => (t?.label || '').trim().toUpperCase() === norm)
+  );
 }
 
 /**

@@ -187,19 +187,19 @@ export default function GlobalParametersPage() {
                     const effectiveOdlSection = resolveMaterialOdlSection(type, type.id);
                     const effectiveTabletMode = resolveTabletWithdrawalMode(type, type.id);
                     return (
-                    <div key={index} className="grid grid-cols-1 md:grid-cols-4 gap-4 p-4 border rounded-lg bg-muted/5 relative group">
-                      <div className="space-y-2">
+                    <div key={index} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-4 p-4 border rounded-lg bg-muted/5 relative group">
+                      <div className="lg:col-span-2 min-w-0 space-y-2">
                         <Label>Codice/ID</Label>
                         <Input value={type.id} onChange={(e) => updateRawMaterialType(index, { id: e.target.value.toUpperCase() })} placeholder="Es. BOB" />
                       </div>
-                      <div className="space-y-2">
+                      <div className="lg:col-span-3 min-w-0 space-y-2">
                         <Label>Etichetta</Label>
                         <Input value={type.label} onChange={(e) => updateRawMaterialType(index, { label: e.target.value })} placeholder="Es. Bobina" />
                       </div>
-                      <div className="space-y-2">
+                      <div className="lg:col-span-2 min-w-0 space-y-2">
                         <Label>Unità Default</Label>
                         <Select value={type.defaultUnit} onValueChange={(val: any) => updateRawMaterialType(index, { defaultUnit: val })}>
-                          <SelectTrigger>
+                          <SelectTrigger className="w-full min-w-0">
                             <SelectValue />
                           </SelectTrigger>
                           <SelectContent>
@@ -207,22 +207,22 @@ export default function GlobalParametersPage() {
                           </SelectContent>
                         </Select>
                       </div>
-                      <div className="flex flex-col justify-end space-y-3 pb-1">
-                          <div className="flex items-center justify-between gap-2 px-1">
-                             <Label className="text-[10px] uppercase font-bold text-muted-foreground">Usa Conversione</Label>
-                             <Switch checked={type.hasConversion} onCheckedChange={(val) => updateRawMaterialType(index, { hasConversion: val })} />
+                      <div className="sm:col-span-2 lg:col-span-5 min-w-0 flex flex-col justify-end space-y-2.5 pb-1">
+                          <div className="flex items-center justify-between gap-3 px-1 min-w-0">
+                             <Label className="text-[11px] uppercase font-bold text-muted-foreground leading-tight min-w-0">Usa Conversione</Label>
+                             <Switch className="shrink-0" checked={type.hasConversion} onCheckedChange={(val) => updateRawMaterialType(index, { hasConversion: val })} />
                           </div>
-                          <div className="flex items-center justify-between gap-2 px-1">
-                             <Label className="text-[10px] uppercase font-bold text-muted-foreground">Richiede Taglio (mm)</Label>
-                             <Switch checked={type.requiresCutLength ?? false} onCheckedChange={(val) => updateRawMaterialType(index, { requiresCutLength: val })} />
+                          <div className="flex items-center justify-between gap-3 px-1 min-w-0">
+                             <Label className="text-[11px] uppercase font-bold text-muted-foreground leading-tight min-w-0">Richiede Taglio (mm)</Label>
+                             <Switch className="shrink-0" checked={type.requiresCutLength ?? false} onCheckedChange={(val) => updateRawMaterialType(index, { requiresCutLength: val })} />
                           </div>
-                          <div className="flex items-center justify-between gap-2 px-1">
-                             <Label className="text-[10px] uppercase font-bold text-muted-foreground">Usa Scarto (%)</Label>
-                             <Switch checked={type.enableScrap ?? false} onCheckedChange={(val) => updateRawMaterialType(index, { enableScrap: val })} />
+                          <div className="flex items-center justify-between gap-3 px-1 min-w-0">
+                             <Label className="text-[11px] uppercase font-bold text-muted-foreground leading-tight min-w-0">Usa Scarto (%)</Label>
+                             <Switch className="shrink-0" checked={type.enableScrap ?? false} onCheckedChange={(val) => updateRawMaterialType(index, { enableScrap: val })} />
                           </div>
                           {type.hasConversion && (
                              <Select value={type.conversionType} onValueChange={(val: any) => updateRawMaterialType(index, { conversionType: val })}>
-                                 <SelectTrigger className="h-8 text-xs">
+                                 <SelectTrigger className="h-8 text-xs w-full min-w-0">
                                      <SelectValue placeholder="Tipo conv." />
                                  </SelectTrigger>
                                  <SelectContent>
@@ -232,10 +232,10 @@ export default function GlobalParametersPage() {
                              </Select>
                           )}
                       </div>
-                      <div className="md:col-span-2 space-y-1.5">
+                      <div className="sm:col-span-1 lg:col-span-6 min-w-0 space-y-1.5">
                         <Label className="text-xs">Sezione Stampa ODL / C.to Lavoro</Label>
                         <Select value={effectiveOdlSection} onValueChange={(val: 'TRECCIA' | 'TUBI' | 'GUAINA') => updateRawMaterialType(index, { odlSection: val })}>
-                          <SelectTrigger className="h-9 text-xs">
+                          <SelectTrigger className="h-9 text-xs w-full min-w-0">
                             <SelectValue />
                           </SelectTrigger>
                           <SelectContent>
@@ -245,10 +245,10 @@ export default function GlobalParametersPage() {
                           </SelectContent>
                         </Select>
                       </div>
-                      <div className="md:col-span-2 space-y-1.5">
+                      <div className="sm:col-span-1 lg:col-span-6 min-w-0 space-y-1.5">
                         <Label className="text-xs">Modalità Scarico Tablet</Label>
                         <Select value={effectiveTabletMode} onValueChange={(val: 'direct' | 'session') => updateRawMaterialType(index, { tabletWithdrawalMode: val })}>
-                          <SelectTrigger className="h-9 text-xs">
+                          <SelectTrigger className="h-9 text-xs w-full min-w-0">
                             <SelectValue />
                           </SelectTrigger>
                           <SelectContent>

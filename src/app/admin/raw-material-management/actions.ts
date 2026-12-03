@@ -19,6 +19,7 @@ import type {
 } from '@/types';
 import { ensureAdmin } from '@/lib/server-auth';
 import { getGlobalSettings } from '@/lib/settings-actions';
+import { findMaterialTypeConfig } from '@/lib/settings-types';
 import { calculateBOMRequirement, calculateInventoryMovement } from '@/lib/inventory-utils';
 import { recalculateMaterialStock } from '@/lib/stock-sync';
 import { fetchInChunks } from '@/lib/firestore-utils';
@@ -30,7 +31,7 @@ import {
     type RawMaterialsValidationReport,
     type ValidatedRawMaterialImportItem,
 } from '@/lib/raw-material-import-utils';
-import { stripUndefinedDeep } from '@/lib/article-import-utils';
+import { parseItalianDecimal, stripUndefinedDeep } from '@/lib/article-import-utils';
 
 export async function validateRawMaterialsImport(
     rows: Record<string, any>[],
@@ -180,42 +181,117 @@ export async function getRawMaterials(searchTerm?: string, lastCode?: string): P
 }
 
 export async function saveRawMaterial(formData: FormData): Promise<{ success: boolean; message: string; }> {
-    await ensureAdmin();
-    const rawData = Object.fromEntries(formData.entries());
-    const id = rawData.id as string;
-    const code = String(rawData.code).trim().toUpperCase();
-    const code_normalized = code.toLowerCase();
+    try {
+        await ensureAdmin();
+        const rawData = Object.fromEntries(formData.entries());
+        const id = String(rawData.id || '').trim();
+        const code = String(rawData.code || '').trim().toUpperCase();
+        const code_normalized = code.toLowerCase();
+        const description = String(rawData.description || '').trim();
+        const typeInput = String(rawData.type || '').trim();
+        const unitOfMeasure = String(rawData.unitOfMeasure || 'n').trim() as RawMaterial['unitOfMeasure'];
 
-    // CONVALIDA DUPLICATI
-    if (!id) {
-        const snap = await adminDb.collection("rawMaterials").where("code_normalized", "==", code_normalized).get();
-        if (!snap.empty) {
+        if (code.length < 2) {
+            return { success: false, message: 'Il codice materiale deve contenere almeno 2 caratteri.' };
+        }
+        if (description.length < 3) {
+            return { success: false, message: 'La descrizione è obbligatoria (minimo 3 caratteri).' };
+        }
+
+        const [dupNormSnap, dupExactSnap, globalSettings] = await Promise.all([
+            adminDb.collection("rawMaterials").where("code_normalized", "==", code_normalized).get(),
+            adminDb.collection("rawMaterials").where("code", "==", code).get(),
+            getGlobalSettings(),
+        ]);
+
+        const duplicateDoc = [...dupNormSnap.docs, ...dupExactSnap.docs].find((d) => d.id !== id);
+        if (duplicateDoc) {
             return { success: false, message: `Codice Articolo '${code}' già presente in anagrafica.` };
         }
-    }
 
-    const dataToSave = {
-        code,
-        code_normalized,
-        type: rawData.type as RawMaterialType,
-        description: rawData.description as string,
-        unitOfMeasure: rawData.unitOfMeasure as any,
-        conversionFactor: rawData.conversionFactor ? Number(rawData.conversionFactor) : null,
-        rapportoKgMt: rawData.rapportoKgMt ? Number(rawData.rapportoKgMt) : null,
-        minStockLevel: rawData.minStockLevel ? Number(rawData.minStockLevel) : null,
-        reorderLot: rawData.reorderLot ? Number(rawData.reorderLot) : null,
-        leadTimeDays: rawData.leadTimeDays ? Number(rawData.leadTimeDays) : null,
-    };
+        const typeConfig = findMaterialTypeConfig(typeInput, globalSettings);
+        const canonicalType = (typeConfig?.id || typeInput) as RawMaterialType;
 
-    if (id) {
-        await adminDb.collection("rawMaterials").doc(id).set(dataToSave, { merge: true });
-    } else {
-        const newRef = adminDb.collection("rawMaterials").doc();
-        await newRef.set({ ...dataToSave, id: newRef.id, currentStockUnits: 0, currentWeightKg: 0, batches: [] });
+        const rawConv =
+            rawData.conversionValue ??
+            (unitOfMeasure === 'mt' ? rawData.rapportoKgMt : rawData.conversionFactor) ??
+            rawData.rapportoKgMt ??
+            rawData.conversionFactor;
+
+        let resolvedFactor: number | null = null;
+        if (typeConfig?.hasConversion) {
+            const convParsed = parseItalianDecimal(rawConv);
+            if (!convParsed.isEmpty) {
+                if (!convParsed.valid || convParsed.value === null || convParsed.value < 0) {
+                    return { success: false, message: 'Fattore di conversione non valido o negativo.' };
+                }
+                resolvedFactor = convParsed.value;
+            }
+        }
+
+        const minStockParsed = parseItalianDecimal(rawData.minStockLevel);
+        if (!minStockParsed.isEmpty && (!minStockParsed.valid || minStockParsed.value === null || minStockParsed.value < 0)) {
+            return { success: false, message: 'Sottoscorta non valida o negativa.' };
+        }
+
+        const reorderLotParsed = parseItalianDecimal(rawData.reorderLot);
+        if (!reorderLotParsed.isEmpty && (!reorderLotParsed.valid || reorderLotParsed.value === null || reorderLotParsed.value < 0)) {
+            return { success: false, message: 'Lotto riordino non valido o negativo.' };
+        }
+
+        const leadTimeParsed = parseItalianDecimal(rawData.leadTimeDays);
+        if (!leadTimeParsed.isEmpty && (!leadTimeParsed.valid || leadTimeParsed.value === null || leadTimeParsed.value < 0)) {
+            return { success: false, message: 'Tempo approvvigionamento non valido o negativo.' };
+        }
+
+        const dataToSave = {
+            code,
+            code_normalized,
+            type: canonicalType,
+            description,
+            unitOfMeasure,
+            conversionFactor: typeConfig?.hasConversion ? resolvedFactor : null,
+            rapportoKgMt: typeConfig?.hasConversion ? resolvedFactor : null,
+            minStockLevel: minStockParsed.isEmpty ? null : minStockParsed.value,
+            reorderLot: reorderLotParsed.isEmpty ? null : reorderLotParsed.value,
+            leadTimeDays: leadTimeParsed.isEmpty ? null : Math.round(leadTimeParsed.value as number),
+        };
+
+        if (id) {
+            const matRef = adminDb.collection("rawMaterials").doc(id);
+            const existingSnap = await matRef.get();
+            const existingData = existingSnap.exists ? (existingSnap.data() as RawMaterial) : null;
+
+            const uomChanged = Boolean(existingData && existingData.unitOfMeasure !== unitOfMeasure);
+            const factorChanged = Boolean(
+                existingData &&
+                (Math.abs(Number(dataToSave.rapportoKgMt ?? 0) - Number(existingData.rapportoKgMt ?? 0)) > 1e-6 ||
+                 Math.abs(Number(dataToSave.conversionFactor ?? 0) - Number(existingData.conversionFactor ?? 0)) > 1e-6)
+            );
+
+            await matRef.set(dataToSave, { merge: true });
+            if (uomChanged || factorChanged) {
+                await recalculateMaterialStock(id);
+            }
+        } else {
+            const newRef = adminDb.collection("rawMaterials").doc();
+            await newRef.set({
+                ...dataToSave,
+                id: newRef.id,
+                details: {},
+                currentStockUnits: 0,
+                currentWeightKg: 0,
+                batches: [],
+            });
+        }
+
+        await bumpMrpSyncVersion('stock', 'raw-material-management:saveRawMaterial');
+        revalidatePath('/admin/raw-material-management');
+        return { success: true, message: 'Materia prima salvata.' };
+    } catch (error: any) {
+        console.error("Error in saveRawMaterial:", error);
+        return { success: false, message: error?.message || 'Errore durante il salvataggio della materia prima.' };
     }
-    await bumpMrpSyncVersion('stock', 'raw-material-management:saveRawMaterial');
-    revalidatePath('/admin/raw-material-management');
-    return { success: true, message: 'Materia prima salvata.' };
 }
 
 export async function updateBatchInRawMaterial(formData: FormData): Promise<{ success: boolean; message: string; }> {
@@ -507,10 +583,16 @@ export async function deleteBatchFromRawMaterial(materialId: string, batchId: st
 }
 
 export async function deleteRawMaterial(id: string): Promise<{ success: boolean; message: string }> {
-    await adminDb.collection("rawMaterials").doc(id).delete();
-    await bumpMrpSyncVersion('stock', 'raw-material-management:deleteRawMaterial');
-    revalidatePath('/admin/raw-material-management');
-    return { success: true, message: 'Materia prima eliminata.' };
+    try {
+        await ensureAdmin();
+        await adminDb.collection("rawMaterials").doc(id).delete();
+        await bumpMrpSyncVersion('stock', 'raw-material-management:deleteRawMaterial');
+        revalidatePath('/admin/raw-material-management');
+        return { success: true, message: 'Materia prima eliminata.' };
+    } catch (error: any) {
+        console.error("Error in deleteRawMaterial:", error);
+        return { success: false, message: error?.message || "Errore durante l'eliminazione." };
+    }
 }
 
 export async function healAllMaterialsStock(): Promise<{ success: boolean; message: string }> {
@@ -838,11 +920,87 @@ export async function getMaterialOrderedDetails(materialCode: string): Promise<O
     }).sort((a, b) => a.expectedDeliveryDate.localeCompare(b.expectedDeliveryDate));
 }
 
-export async function searchMaterialsAndGetStatus(searchTerm?: string, lastCode?: string) {
-    const s = await getMaterialsStatus(searchTerm, lastCode);
-    const m = await getRawMaterials(searchTerm, lastCode);
-    const ids = new Set(s.map(item => item.id));
-    return { materials: m.filter(item => ids.has(item.id)), status: s };
+export async function searchMaterialsAndGetStatus(
+    searchTerm?: string,
+    lastCode?: string,
+    typeFilter?: string
+) {
+    const materialsCol = adminDb.collection("rawMaterials");
+    const lowerSearch = (searchTerm || '').toLowerCase().trim();
+    const cleanTypeFilter = (typeFilter || '').trim();
+    const isFilteringByType = Boolean(cleanTypeFilter && cleanTypeFilter.toUpperCase() !== 'ALL');
+
+    let pagedMaterials: RawMaterial[] = [];
+    let hasMore = false;
+
+    if (!isFilteringByType) {
+        let mq: admin.firestore.Query = materialsCol;
+        if (lowerSearch.length >= 1) {
+            mq = mq
+                .where("code_normalized", ">=", lowerSearch)
+                .where("code_normalized", "<=", lowerSearch + '\uf8ff')
+                .limit(100);
+            const snap = await mq.get();
+            pagedMaterials = snap.docs.map(docSnap => ({ ...docSnap.data(), id: docSnap.id } as RawMaterial));
+            hasMore = false;
+        } else {
+            mq = mq.orderBy("code_normalized");
+            if (lastCode) {
+                mq = mq.startAfter(lastCode.toLowerCase().trim());
+            }
+            mq = mq.limit(50);
+            const snap = await mq.get();
+            pagedMaterials = snap.docs.map(docSnap => ({ ...docSnap.data(), id: docSnap.id } as RawMaterial));
+            hasMore = pagedMaterials.length >= 50;
+        }
+    } else {
+        const [allSnap, settings] = await Promise.all([
+            materialsCol.orderBy("code_normalized").get(),
+            getGlobalSettings(),
+        ]);
+        const targetCfg = findMaterialTypeConfig(cleanTypeFilter, settings);
+        const targetId = (targetCfg?.id || cleanTypeFilter).trim().toUpperCase();
+
+        let filtered = allSnap.docs
+            .map(docSnap => ({ ...docSnap.data(), id: docSnap.id } as RawMaterial))
+            .filter(mat => {
+                const matCfg = findMaterialTypeConfig(mat.type, settings);
+                const resolvedId = (matCfg?.id || mat.type || '').trim().toUpperCase();
+                return resolvedId === targetId;
+            });
+
+        if (lowerSearch.length >= 1) {
+            filtered = filtered.filter(mat => {
+                const codeNorm = (mat.code_normalized || mat.code || '').toLowerCase();
+                const descNorm = (mat.description || '').toLowerCase();
+                return codeNorm.includes(lowerSearch) || descNorm.includes(lowerSearch);
+            });
+            pagedMaterials = filtered.slice(0, 100);
+            hasMore = false;
+        } else {
+            if (lastCode) {
+                const cursor = lastCode.toLowerCase().trim();
+                filtered = filtered.filter(mat => (mat.code_normalized || (mat.code || '').toLowerCase().trim()) > cursor);
+            }
+            const pageSize = 50;
+            pagedMaterials = filtered.slice(0, pageSize);
+            hasMore = filtered.length > pageSize;
+        }
+    }
+
+    const metrics = await calculateLiveAggregatedMetrics(pagedMaterials);
+    const status: MaterialStatus[] = metrics.map(m => ({
+        id: m.id,
+        code: m.code,
+        description: m.description,
+        stock: m.stock,
+        impegnato: m.impegnato,
+        disponibile: m.disponibile,
+        ordinato: m.ordinato,
+        unitOfMeasure: m.unitOfMeasure,
+    }));
+
+    return JSON.parse(JSON.stringify({ materials: pagedMaterials, status, hasMore }));
 }
 
 export async function getScrapsForMaterial(id: string): Promise<ScrapRecord[]> {
@@ -892,6 +1050,7 @@ export async function adjustRawMaterialStock(materialId: string, newStockUnits: 
     const materialRef = adminDb.collection("rawMaterials").doc(materialId);
     
     try {
+        await ensureAdmin();
         await adminDb.runTransaction(async (transaction) => {
             // FASE 1: SOLO LETTURE
             const [mSnap, wSnap] = await Promise.all([

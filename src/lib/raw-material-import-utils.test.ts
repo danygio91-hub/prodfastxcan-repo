@@ -5,7 +5,11 @@ import {
   validateRawMaterialsImportData,
   buildRawMaterialsTemplateWorkbook,
 } from './raw-material-import-utils';
-import { DEFAULT_GLOBAL_SETTINGS, type GlobalSettings } from './settings-types';
+import {
+  DEFAULT_GLOBAL_SETTINGS,
+  findMaterialTypeConfig,
+  type GlobalSettings,
+} from './settings-types';
 import type { RawMaterial } from '@/types';
 
 const TEST_SETTINGS: GlobalSettings = {
@@ -40,9 +44,30 @@ const EXISTING_MATERIALS: RawMaterial[] = [
     reorderLot: 50,
     leadTimeDays: 10,
   } as unknown as RawMaterial,
+  {
+    id: 'doc-bob-special',
+    code: 'BOB-SPECIALE-KG',
+    code_normalized: 'bob-speciale-kg',
+    description: 'Bobina gestita a peso KG',
+    type: 'BOB',
+    unitOfMeasure: 'kg',
+    rapportoKgMt: null,
+    conversionFactor: 0.42,
+    minStockLevel: 35,
+    reorderLot: 150,
+    leadTimeDays: 7,
+  } as unknown as RawMaterial,
 ];
 
-describe('raw-material-import-utils', () => {
+describe('raw-material-import-utils (FASE 111-BIS)', () => {
+  it('findMaterialTypeConfig supporta match case-insensitive sia su id sia su label storica', () => {
+    expect(findMaterialTypeConfig('piatto-cu', TEST_SETTINGS)?.id).toBe('PIATTO-CU');
+    expect(findMaterialTypeConfig('  barra ', TEST_SETTINGS)?.id).toBe('BARRA');
+    expect(findMaterialTypeConfig('Bobina', TEST_SETTINGS)?.id).toBe('BOB');
+    expect(findMaterialTypeConfig('  piatto rame ', TEST_SETTINGS)?.id).toBe('PIATTO-CU');
+    expect(findMaterialTypeConfig('INESISTENTE', TEST_SETTINGS)).toBeUndefined();
+  });
+
   it('normalizza alias UOM comuni ed effettua fallback a defaultUnit quando vuota', () => {
     const barraCfg = TEST_SETTINGS.rawMaterialTypes.find((t) => t.id === 'BARRA')!;
     expect(normalizeRawMaterialUom('', barraCfg)).toEqual({ valid: true, unit: barraCfg.defaultUnit });
@@ -135,13 +160,86 @@ describe('raw-material-import-utils', () => {
     expect(report.updatedMaterials[0].needsStockRecalc).toBe(true);
   });
 
-  it('genera il workbook template con fogli Materie_Prime e Legenda_Tipologie completa di BARRA e PIATTO-CU', () => {
-    const wb = buildRawMaterialsTemplateWorkbook(TEST_SETTINGS);
-    expect(wb.SheetNames).toEqual(['Materie_Prime', 'Legenda_Tipologie']);
+  it('preserva UOM esistente, rapportoKgMt/conversionFactor separati e soglie quando le celle opzionali sono vuote', () => {
+    const report = validateRawMaterialsImportData(
+      [
+        {
+          'CODICE*': 'BOB-SPECIALE-KG',
+          'DESCRIZIONE*': 'Bobina gestita a peso KG - agg. descrizione',
+          'TIPO*': 'BOB',
+          UOM: '',
+          'RAPPORTO KG/MT O KG/PZ': '',
+          SOTTOSCORTA: '',
+          'LOTTO RIORDINO': '',
+          'TEMPO APPROVVIGIONAMENTO (GG)': '',
+        },
+      ],
+      EXISTING_MATERIALS,
+      TEST_SETTINGS
+    );
 
-    const legend = XLSX.utils.sheet_to_json(wb.Sheets['Legenda_Tipologie']) as Array<Record<string, any>>;
-    expect(legend.some((r) => r['ID Tipologia*'] === 'BARRA')).toBe(true);
-    expect(legend.some((r) => r['ID Tipologia*'] === 'PIATTO-CU' && r['Usa Scarto (%)'] === 'SI')).toBe(true);
+    expect(report.invalidMaterials).toHaveLength(0);
+    expect(report.updatedMaterials).toHaveLength(1);
+
+    const upd = report.updatedMaterials[0];
+    expect(upd.targetDocId).toBe('doc-bob-special');
+    // BOB ha defaultUnit='mt', ma UOM vuota su esistente DEVE preservare 'kg'
+    expect(upd.data.unitOfMeasure).toBe('kg');
+    expect(upd.data.rapportoKgMt).toBeNull();
+    expect(upd.data.conversionFactor).toBe(0.42);
+    expect(upd.data.minStockLevel).toBe(35);
+    expect(upd.data.reorderLot).toBe(150);
+    expect(upd.data.leadTimeDays).toBe(7);
+    expect(upd.needsStockRecalc).toBe(false);
+  });
+
+  it('garanzia Upsert additivo (100 esistenti + 10 importati = solo 10 aggiunti senza toccare gli altri codici)', () => {
+    const archive100: RawMaterial[] = Array.from({ length: 100 }, (_, i) => ({
+      id: `doc-existing-${i}`,
+      code: `EXIST-${String(i + 1).padStart(3, '0')}`,
+      code_normalized: `exist-${String(i + 1).padStart(3, '0')}`,
+      description: `Materiale esistente ${i + 1}`,
+      type: 'BOB',
+      unitOfMeasure: 'mt',
+      currentStockUnits: 50,
+      currentWeightKg: 25,
+      batches: [{ id: `b-${i}`, date: '2026-01-01', ddt: '1', netQuantity: 50, grossWeight: 25, tareWeight: 0 }],
+    } as unknown as RawMaterial));
+
+    const import10 = Array.from({ length: 10 }, (_, i) => ({
+      'CODICE*': `NEW-MAT-${String(i + 1).padStart(2, '0')}`,
+      'DESCRIZIONE*': `Nuovo materiale ${i + 1}`,
+      'TIPO*': 'PIATTO-CU',
+      UOM: 'mt',
+      'RAPPORTO KG/MT O KG/PZ': '0,75',
+    }));
+
+    const report = validateRawMaterialsImportData(import10, archive100, TEST_SETTINGS);
+    expect(report.invalidMaterials).toHaveLength(0);
+    expect(report.updatedMaterials).toHaveLength(0);
+    expect(report.newMaterials).toHaveLength(10);
+    expect(report.newMaterials.every((m) => m.isNew && m.targetDocId === null)).toBe(true);
+  });
+
+  it('genera il workbook template a 1 solo foglio Materie_Prime con le 8 colonne esatte e larghezze !cols', () => {
+    const wb = buildRawMaterialsTemplateWorkbook(TEST_SETTINGS);
+    expect(wb.SheetNames).toEqual(['Materie_Prime']);
+
+    const ws = wb.Sheets['Materie_Prime'];
+    expect(ws['!cols']).toBeDefined();
+    expect(ws['!cols']).toHaveLength(8);
+    expect((ws['!cols'] || []).every((c) => (c.wch || 0) >= 22)).toBe(true);
+
+    const rows = XLSX.utils.sheet_to_json(ws, { defval: '' }) as Array<Record<string, any>>;
+    expect(Object.keys(rows[0])).toEqual([
+      'CODICE*',
+      'DESCRIZIONE*',
+      'TIPO*',
+      'UOM',
+      'RAPPORTO KG/MT O KG/PZ',
+      'SOTTOSCORTA',
+      'LOTTO RIORDINO',
+      'TEMPO APPROVVIGIONAMENTO (GG)',
+    ]);
   });
 });
-
