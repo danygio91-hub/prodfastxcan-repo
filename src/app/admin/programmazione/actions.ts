@@ -34,6 +34,12 @@ import { getISOWeek, getISOWeekYear, format, addWeeks } from 'date-fns';
 import { generatePlanningExcelBuffer, type ExportJobData } from '@/lib/excel-export';
 import { formatBulkStartFeedback } from '@/lib/bulk-start-feedback';
 import {
+    computeEarlyCompletionSchedulePatch,
+    computeRollbackSchedulePatch,
+    type EarlyCompletionSchedulePatch,
+    type RollbackSchedulePatch,
+} from '@/lib/early-completion-utils';
+import {
     computeNextChildOrdinePF,
     computeSplitJobPayloads,
     normalizeChildJobId,
@@ -685,7 +691,19 @@ export async function startJobProduction(
 export async function updateJobExecutionStatus(
     jobId: string, 
     targetStatus: JobDisplayStatus
-): Promise<{ success: boolean; message: string; odlNumber?: string; nextOdl?: string; updatedPhases?: JobPhase[]; updatedStatus?: string }> {
+): Promise<{
+    success: boolean;
+    message: string;
+    odlNumber?: string;
+    nextOdl?: string;
+    updatedPhases?: JobPhase[];
+    updatedStatus?: string;
+    schedulePatch?: EarlyCompletionSchedulePatch | RollbackSchedulePatch;
+    movedEarly?: boolean;
+    earlyTargetDateDisplay?: string;
+    earlyTargetWeekLabel?: string;
+    restoredOriginalSchedule?: boolean;
+}> {
     try {
         const jobRef = adminDb.collection("jobOrders").doc(jobId);
         const jobSnap = await jobRef.get();
@@ -716,6 +734,8 @@ export async function updateJobExecutionStatus(
                 materialReady: p.isIndependent || p.type === 'preparation'
             }));
 
+            const rollbackSchedule = computeRollbackSchedulePatch(job);
+
             batch.update(jobRef, {
                 status: 'IN_PIANIFICAZIONE',
                 odlCreationDate: admin.firestore.FieldValue.delete(),
@@ -725,6 +745,7 @@ export async function updateJobExecutionStatus(
                 packingListId: admin.firestore.FieldValue.delete(),
                 isProblemReported: false,
                 phases: resetPhases,
+                ...(rollbackSchedule.restoredOriginal ? rollbackSchedule.patch : {}),
                 updatedAt: admin.firestore.Timestamp.now()
             });
 
@@ -736,7 +757,10 @@ export async function updateJobExecutionStatus(
                 success: true,
                 message: `Commessa ${job.ordinePF || jobId} riportata in pianificazione.`,
                 updatedPhases: serializeForClient(resetPhases),
-                updatedStatus: 'IN_PIANIFICAZIONE'
+                updatedStatus: 'IN_PIANIFICAZIONE',
+                ...(rollbackSchedule.restoredOriginal
+                    ? { schedulePatch: rollbackSchedule.patch, restoredOriginalSchedule: true }
+                    : {}),
             };
         }
 
@@ -776,6 +800,8 @@ export async function updateJobExecutionStatus(
                 const { updatedPhases } = rollbackLastCompletedPhase(job.phases || []);
                 const nextRawStatus = 'IN_PRODUZIONE';
 
+                const rollbackSchedule = computeRollbackSchedulePatch(job);
+
                 const batch = adminDb.batch();
                 batch.update(jobRef, {
                     status: nextRawStatus,
@@ -783,6 +809,7 @@ export async function updateJobExecutionStatus(
                     forcedCompletion: admin.firestore.FieldValue.delete(),
                     overallEndTime: admin.firestore.FieldValue.delete(),
                     packingListId: admin.firestore.FieldValue.delete(),
+                    ...(rollbackSchedule.restoredOriginal ? rollbackSchedule.patch : {}),
                     updatedAt: admin.firestore.Timestamp.now()
                 });
                 await batch.commit();
@@ -793,7 +820,10 @@ export async function updateJobExecutionStatus(
                     success: true,
                     message: `Commessa ${job.ordinePF || jobId} riaperta in produzione.`,
                     updatedPhases: serializeForClient(updatedPhases),
-                    updatedStatus: nextRawStatus
+                    updatedStatus: nextRawStatus,
+                    ...(rollbackSchedule.restoredOriginal
+                        ? { schedulePatch: rollbackSchedule.patch, restoredOriginalSchedule: true }
+                        : {}),
                 };
             }
         }
@@ -823,11 +853,14 @@ export async function updateJobExecutionStatus(
                 batch.update(opDoc.ref, { stato: 'inattivo', activePhaseName: null, activeJobId: null });
             });
 
+            const earlyCompletion = computeEarlyCompletionSchedulePatch(job, 'Completato Prod.');
+
             batch.update(jobRef, {
                 status: 'completed',
                 overallEndTime: admin.firestore.Timestamp.now(),
                 forcedCompletion: true,
                 phases: updatedPhases,
+                ...(earlyCompletion.movedEarly ? earlyCompletion.patch : {}),
                 updatedAt: admin.firestore.Timestamp.now()
             });
 
@@ -838,7 +871,15 @@ export async function updateJobExecutionStatus(
                 success: true,
                 message: `Commessa ${job.ordinePF || jobId} completata con successo.`,
                 updatedPhases: serializeForClient(updatedPhases),
-                updatedStatus: 'completed'
+                updatedStatus: 'completed',
+                ...(earlyCompletion.movedEarly
+                    ? {
+                        movedEarly: true,
+                        schedulePatch: earlyCompletion.patch,
+                        earlyTargetDateDisplay: earlyCompletion.targetDateDisplay,
+                        earlyTargetWeekLabel: earlyCompletion.targetWeekLabel,
+                    }
+                    : { movedEarly: false }),
             };
         }
 
@@ -867,11 +908,14 @@ export async function updateJobExecutionStatus(
                 batch.update(opDoc.ref, { stato: 'inattivo', activePhaseName: null, activeJobId: null });
             });
 
+            const earlyCompletion = computeEarlyCompletionSchedulePatch(job, 'Spedito');
+
             batch.update(jobRef, {
                 status: 'SPEDITA',
                 overallEndTime: admin.firestore.Timestamp.now(),
                 forcedCompletion: true,
                 phases: updatedPhases,
+                ...(earlyCompletion.movedEarly ? earlyCompletion.patch : {}),
                 lastStatusChange: admin.firestore.FieldValue.serverTimestamp(),
                 updatedAt: admin.firestore.Timestamp.now()
             });
@@ -884,7 +928,15 @@ export async function updateJobExecutionStatus(
                 success: true,
                 message: `Commessa ${job.ordinePF || jobId} contrassegnata come spedita.`,
                 updatedPhases: serializeForClient(updatedPhases),
-                updatedStatus: 'SPEDITA'
+                updatedStatus: 'SPEDITA',
+                ...(earlyCompletion.movedEarly
+                    ? {
+                        movedEarly: true,
+                        schedulePatch: earlyCompletion.patch,
+                        earlyTargetDateDisplay: earlyCompletion.targetDateDisplay,
+                        earlyTargetWeekLabel: earlyCompletion.targetWeekLabel,
+                    }
+                    : { movedEarly: false }),
             };
         }
 
@@ -1511,18 +1563,54 @@ export async function bulkUpdateJobDeliveryDate(
  */
 export async function bulkShipJobs(
     jobIds: string[]
-): Promise<{ success: boolean; message: string; count: number }> {
+): Promise<{
+    success: boolean;
+    message: string;
+    count: number;
+    movedEarlyCount?: number;
+    earlyTargetDateDisplay?: string;
+    earlyTargetWeekLabel?: string;
+    updatedSchedules?: Record<string, EarlyCompletionSchedulePatch>;
+}> {
     try {
-        const batchSize = 250;
-        for (let i = 0; i < jobIds.length; i += batchSize) {
-            const chunk = jobIds.slice(i, i + batchSize);
+        const cleanIds = Array.from(new Set((jobIds || []).map((id) => (id || '').trim()).filter(Boolean)));
+        if (cleanIds.length === 0) {
+            return { success: false, message: "Nessuna commessa selezionata.", count: 0 };
+        }
+
+        const now = new Date();
+        const batchSize = 250; // <= 400 ops Firestore WriteBatch limit
+        const updatedSchedules: Record<string, EarlyCompletionSchedulePatch> = {};
+        let movedEarlyCount = 0;
+        let earlyTargetDateDisplay: string | undefined;
+        let earlyTargetWeekLabel: string | undefined;
+
+        for (let i = 0; i < cleanIds.length; i += batchSize) {
+            const chunk = cleanIds.slice(i, i + batchSize);
+            const refs = chunk.map((id) => adminDb.collection("jobOrders").doc(id));
+            const snaps = await adminDb.getAll(...refs);
             const batch = adminDb.batch();
-            chunk.forEach(id => {
-                const ref = adminDb.collection("jobOrders").doc(id);
+
+            snaps.forEach((snap, idx) => {
+                const id = chunk[idx];
+                const ref = refs[idx];
+                const jobData = snap.exists ? ({ ...snap.data(), id } as JobOrder) : null;
+                const earlyCompletion = jobData
+                    ? computeEarlyCompletionSchedulePatch(jobData, 'SPEDITA', now)
+                    : { movedEarly: false, patch: {} };
+
+                if (earlyCompletion.movedEarly) {
+                    movedEarlyCount++;
+                    updatedSchedules[id] = earlyCompletion.patch;
+                    earlyTargetDateDisplay = earlyCompletion.targetDateDisplay;
+                    earlyTargetWeekLabel = earlyCompletion.targetWeekLabel;
+                }
+
                 batch.update(ref, {
                     status: 'SPEDITA',
                     overallEndTime: admin.firestore.Timestamp.now(),
                     forcedCompletion: true,
+                    ...(earlyCompletion.movedEarly ? earlyCompletion.patch : {}),
                     lastStatusChange: admin.firestore.FieldValue.serverTimestamp(),
                     updatedAt: admin.firestore.Timestamp.now()
                 });
@@ -1534,7 +1622,15 @@ export async function bulkShipJobs(
         await bumpMrpSyncVersion('jobsBom', 'programmazione:bulkShipJobs');
         revalidatePath('/admin/production-console');
         revalidatePath('/operator/packing');
-        return { success: true, message: `${jobIds.length} commesse contrassegnate come SPEDITE.`, count: jobIds.length };
+        return {
+            success: true,
+            message: `${cleanIds.length} commesse contrassegnate come SPEDITE.`,
+            count: cleanIds.length,
+            movedEarlyCount,
+            earlyTargetDateDisplay,
+            earlyTargetWeekLabel,
+            updatedSchedules,
+        };
     } catch (e: any) {
         console.error("Errore in bulkShipJobs:", e);
         return { success: false, message: e?.message || "Errore durante la spedizione massiva.", count: 0 };

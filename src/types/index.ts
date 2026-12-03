@@ -158,6 +158,8 @@ export interface JobOrder {
   isoWeek?: number | null;
   weekYear?: number | null;
   targetWeek?: string | null;
+  originalDeliveryDate?: string | null;
+  originalPlannedWeek?: string | null;
   anomalyType?: string;
   anomalyNote?: string;
   dataFinePreparazione?: string;

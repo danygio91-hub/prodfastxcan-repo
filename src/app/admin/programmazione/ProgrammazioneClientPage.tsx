@@ -110,6 +110,13 @@ import {
 import { useToast } from '@/hooks/use-toast';
 import { parseRobustDate, formatToDateInputMask, commitDateInputMask, cn } from '@/lib/utils';
 import { classifyBulkSelection } from '@/lib/programmazione-bulk-utils';
+import {
+  computeEarlyCompletionSchedulePatch,
+  computeRollbackSchedulePatch,
+  toClientJobSchedulePatch,
+  type EarlyCompletionSchedulePatch,
+  type RollbackSchedulePatch,
+} from '@/lib/early-completion-utils';
 import { mergeServerAndLocalJobForOdlPrint } from '@/lib/bom-import-utils';
 import type { JobOrder, Department, RawMaterial, PurchaseOrder, Article, WorkCycle, JobPhase, WorkPhaseTemplate, MaterialWithdrawal } from '@/types';
 import type { GlobalSettings } from '@/lib/settings-types';
@@ -4246,6 +4253,7 @@ export default function ProgrammazioneClientPage({
 
     let optimisticStatusPatch: Partial<JobOrder> = {};
     if (newStatus === 'Pianificata') {
+      const rollbackSchedule = computeRollbackSchedulePatch(job);
       optimisticStatusPatch = {
         status: 'IN_PIANIFICAZIONE',
         forcedCompletion: false,
@@ -4254,6 +4262,7 @@ export default function ProgrammazioneClientPage({
         overallEndTime: undefined as any,
         odlCreationDate: undefined as any,
         isProblemReported: false,
+        ...(rollbackSchedule.restoredOriginal ? toClientJobSchedulePatch(rollbackSchedule.patch) : {}),
         phases: (job.phases || []).map((p) => ({
           ...p,
           status: 'pending' as const,
@@ -4266,12 +4275,14 @@ export default function ProgrammazioneClientPage({
     } else if (newStatus === 'In Produzione') {
       if (currentStatus === 'Completato Prod.' || currentStatus === 'Spedito') {
         const { updatedPhases } = rollbackLastCompletedPhase(job.phases || []);
+        const rollbackSchedule = computeRollbackSchedulePatch(job);
         optimisticStatusPatch = {
           status: 'IN_PRODUZIONE',
           phases: updatedPhases,
           forcedCompletion: false,
           overallEndTime: undefined as any,
           packingListId: undefined,
+          ...(rollbackSchedule.restoredOriginal ? toClientJobSchedulePatch(rollbackSchedule.patch) : {}),
         };
       } else {
         optimisticStatusPatch = {
@@ -4282,10 +4293,12 @@ export default function ProgrammazioneClientPage({
         };
       }
     } else if (newStatus === 'Completato Prod.') {
+      const earlyPreview = computeEarlyCompletionSchedulePatch(job, 'Completato Prod.');
       optimisticStatusPatch = {
         status: 'completed',
         forcedCompletion: true,
         overallEndTime: new Date().toISOString() as any,
+        ...(earlyPreview.movedEarly ? toClientJobSchedulePatch(earlyPreview.patch) : {}),
         phases: (job.phases || []).map((p) => ({
           ...p,
           status: 'completed' as const,
@@ -4293,10 +4306,12 @@ export default function ProgrammazioneClientPage({
         })),
       };
     } else if (newStatus === 'Spedito') {
+      const earlyPreview = computeEarlyCompletionSchedulePatch(job, 'Spedito');
       optimisticStatusPatch = {
         status: 'SPEDITA',
         forcedCompletion: true,
         overallEndTime: new Date().toISOString() as any,
+        ...(earlyPreview.movedEarly ? toClientJobSchedulePatch(earlyPreview.patch) : {}),
         phases: (job.phases || []).map((p) => ({
           ...p,
           status: 'completed' as const,
@@ -4336,6 +4351,7 @@ export default function ProgrammazioneClientPage({
         ...(res.updatedStatus ? { status: res.updatedStatus as any } : {}),
         ...(res.updatedPhases ? { phases: res.updatedPhases } : {}),
         ...(res.odlNumber ? { numeroODL: res.odlNumber, numeroODLInterno: res.odlNumber } : {}),
+        ...(res.schedulePatch ? toClientJobSchedulePatch(res.schedulePatch) : {}),
       };
 
       // 2. Iniezione diretta in cache del risultato confermato senza revalidate/router.refresh conflittuale
@@ -4346,10 +4362,17 @@ export default function ProgrammazioneClientPage({
       );
       acknowledgeLocalMutation('jobsBom', 'local:updateJobExecutionStatus');
 
-      toast({
-        title: newStatus === 'Pianificata' ? "Commessa Ripristinata" : "Stato Commessa Modificato",
-        description: res.message,
-      });
+      if (res.movedEarly && res.earlyTargetDateDisplay && res.earlyTargetWeekLabel) {
+        toast({
+          title: newStatus === 'Spedito' ? "Commessa Spedita in Anticipo" : "Commessa Completata in Anticipo",
+          description: `Anticipo rilevato: data consegna aggiornata al ${res.earlyTargetDateDisplay} e commessa spostata in ${res.earlyTargetWeekLabel}.`,
+        });
+      } else {
+        toast({
+          title: newStatus === 'Pianificata' ? "Commessa Ripristinata" : "Stato Commessa Modificato",
+          description: res.message,
+        });
+      }
     } catch (e: any) {
       mutateJobs(
         (currentJobs) => currentJobs.map((j) => (j.id === job.id ? prevJob : j)),
@@ -5097,13 +5120,20 @@ export default function ProgrammazioneClientPage({
       }
 
       const shippableSet = new Set(shippableIds);
+      const updatedSchedules = res.updatedSchedules || {};
+      const nowIso = new Date().toISOString();
       setJobs((prev) =>
         prev.map((j) => {
           if (shippableSet.has(j.id)) {
+            const earlyPatch = updatedSchedules[j.id]
+              ? toClientJobSchedulePatch(updatedSchedules[j.id])
+              : {};
             return {
               ...j,
               status: 'SPEDITA',
               forcedCompletion: true,
+              overallEndTime: nowIso as any,
+              ...earlyPatch,
             };
           }
           return j;
@@ -5111,10 +5141,21 @@ export default function ProgrammazioneClientPage({
       );
 
       acknowledgeLocalMutation('jobsBom', 'local:bulkShipJobs');
-      toast({
-        title: "Spedizione Massiva Completata",
-        description: res.message,
-      });
+      if (res.movedEarlyCount && res.movedEarlyCount > 0 && res.earlyTargetDateDisplay && res.earlyTargetWeekLabel) {
+        const earlyText =
+          res.movedEarlyCount === 1
+            ? `Anticipo rilevato: 1 commessa aggiornata al ${res.earlyTargetDateDisplay} e spostata in ${res.earlyTargetWeekLabel}.`
+            : `Anticipo rilevato: ${res.movedEarlyCount} commesse aggiornate al ${res.earlyTargetDateDisplay} e spostate in ${res.earlyTargetWeekLabel}.`;
+        toast({
+          title: "Spedizione Massiva Completata",
+          description: `${res.message} ${earlyText}`,
+        });
+      } else {
+        toast({
+          title: "Spedizione Massiva Completata",
+          description: res.message,
+        });
+      }
 
       setSelectedJobIds((prev) => prev.filter((id) => !shippableSet.has(id)));
     } catch (e: any) {
@@ -5141,6 +5182,7 @@ export default function ProgrammazioneClientPage({
     try {
       const restoredIds = new Set<string>();
       const restoredPhasesMap = new Map<string, JobPhase[]>();
+      const restoredScheduleMap = new Map<string, EarlyCompletionSchedulePatch | RollbackSchedulePatch>();
       const failedLabels: string[] = [];
 
       for (const job of restorableJobs) {
@@ -5149,6 +5191,9 @@ export default function ProgrammazioneClientPage({
           restoredIds.add(job.id);
           if (res.updatedPhases) {
             restoredPhasesMap.set(job.id, res.updatedPhases);
+          }
+          if (res.schedulePatch) {
+            restoredScheduleMap.set(job.id, res.schedulePatch);
           }
         } else {
           failedLabels.push(`${job.ordinePF || job.id}: ${res.message}`);
@@ -5170,6 +5215,7 @@ export default function ProgrammazioneClientPage({
                 qualityResult: null,
                 materialReady: p.isIndependent || p.type === 'preparation',
               }));
+            const schedulePatch = restoredScheduleMap.get(j.id);
             return {
               ...j,
               status: 'IN_PIANIFICAZIONE',
@@ -5179,6 +5225,7 @@ export default function ProgrammazioneClientPage({
               overallEndTime: undefined as any,
               odlCreationDate: undefined as any,
               isProblemReported: false,
+              ...(schedulePatch ? toClientJobSchedulePatch(schedulePatch) : {}),
               phases: updatedPhases,
             };
           })

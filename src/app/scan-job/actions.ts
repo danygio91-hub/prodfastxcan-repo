@@ -25,6 +25,7 @@ import { ensureAdmin } from '@/lib/server-auth';
 import { getOverallStatus } from '@/lib/types';
 import { updateArticleHistoricalTimes } from '@/lib/production-time-server-utils';
 import { areJobIdsEquivalent, expandOperatorDepartments } from '@/lib/utils';
+import { computeEarlyCompletionSchedulePatch } from '@/lib/early-completion-utils';
 
 export { dissolveWorkGroup };
 
@@ -1025,6 +1026,14 @@ export async function handlePhaseScanResult(
                     updates.lastStatusChange = admin.firestore.FieldValue.serverTimestamp();
                 }
 
+                // FASE 114: Riassegnazione automatica a oggi/settimana corrente se conclusa o spedita in anticipo
+                if (!isGroup) {
+                    const earlyCompletion = computeEarlyCompletionSchedulePatch(data as JobOrder, updates.status);
+                    if (earlyCompletion.movedEarly) {
+                        Object.assign(updates, earlyCompletion.patch);
+                    }
+                }
+
                 // HANDLE ANOMALIES (Quality)
                 if (anomalyData?.hasAnomaly) {
                     updates.hasAnomaly = true;
@@ -1056,12 +1065,15 @@ export async function handlePhaseScanResult(
                     }
                 }
 
-                const resolvedGroupChildRefs: admin.firestore.DocumentReference[] = [];
+                const resolvedGroupChildren: { ref: admin.firestore.DocumentReference; data: JobOrder }[] = [];
                 if (isGroup && data.jobOrderIds) {
                     for (const childId of data.jobOrderIds) {
                         const lookup = await getJobOrderRefAndSnap(childId, transaction);
                         if (lookup.jobSnap.exists) {
-                            resolvedGroupChildRefs.push(lookup.jobRef);
+                            resolvedGroupChildren.push({
+                                ref: lookup.jobRef,
+                                data: lookup.jobSnap.data() as JobOrder,
+                            });
                         }
                     }
                 }
@@ -1075,8 +1087,12 @@ export async function handlePhaseScanResult(
 
                 transaction.update(itemRef, updates);
 
-                for (const childRef of resolvedGroupChildRefs) {
-                    transaction.update(childRef, updates);
+                for (const child of resolvedGroupChildren) {
+                    const earlyChild = computeEarlyCompletionSchedulePatch(child.data, updates.status);
+                    transaction.update(child.ref, {
+                        ...updates,
+                        ...(earlyChild.movedEarly ? earlyChild.patch : {}),
+                    });
                 }
 
                 if (opSnap.exists) {

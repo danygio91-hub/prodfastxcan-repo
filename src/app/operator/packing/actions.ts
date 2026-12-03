@@ -4,6 +4,10 @@ import { revalidatePath } from 'next/cache';
 import { adminDb } from '@/lib/firebase-admin';
 import * as admin from 'firebase-admin';
 import type { JobOrder, PackingList, PackingListItem } from '@/types';
+import {
+    computeEarlyCompletionSchedulePatch,
+    computeRollbackSchedulePatch,
+} from '@/lib/early-completion-utils';
 
 /**
  * Recupera tutte le commesse candidabili per la Packing List.
@@ -80,6 +84,8 @@ export async function createPackingList(
             
             const packingListItems: PackingListItem[] = [];
             
+            const jobUpdatesToApply: { ref: admin.firestore.DocumentReference; updates: Record<string, any> }[] = [];
+
             for (const item of items) {
                 const jobRef = adminDb.collection('jobOrders').doc(item.jobId);
                 const jobSnap = await transaction.get(jobRef);
@@ -97,15 +103,25 @@ export async function createPackingList(
                     quantity: item.quantity,
                     previousStatus: jobData.status
                 });
-                
-                // Aggiorniamo la commessa
-                transaction.update(jobRef, {
-                    status: 'SPEDITA',
-                    lastStatusChange: admin.firestore.FieldValue.serverTimestamp(),
-                    packingListId: plId,
-                    actualWeightKg: item.weight || 0,
-                    numberOfPackages: item.packages || 0
+
+                const earlyCompletion = computeEarlyCompletionSchedulePatch(jobData, 'SPEDITA');
+
+                jobUpdatesToApply.push({
+                    ref: jobRef,
+                    updates: {
+                        status: 'SPEDITA',
+                        lastStatusChange: admin.firestore.FieldValue.serverTimestamp(),
+                        packingListId: plId,
+                        actualWeightKg: item.weight || 0,
+                        numberOfPackages: item.packages || 0,
+                        ...(earlyCompletion.movedEarly ? earlyCompletion.patch : {}),
+                    },
                 });
+            }
+
+            // Aggiorniamo le commesse dopo tutte le letture transazionali
+            for (const op of jobUpdatesToApply) {
+                transaction.update(op.ref, op.updates);
             }
             
             const newPL: PackingList = {
@@ -162,12 +178,25 @@ export async function cancelPackingList(packingListId: string): Promise<{ succes
             
             if (plData.status === 'cancelled') throw new Error("Packing List già annullata.");
             
-            // Ripristino commesse
+            // Lettura preventiva commesse per eventuale ripristino data originale (FASE 114)
+            const jobsToRestore: { ref: admin.firestore.DocumentReference; previousStatus: string; data: JobOrder | null }[] = [];
             for (const item of plData.items) {
                 const jobRef = adminDb.collection('jobOrders').doc(item.jobId);
-                transaction.update(jobRef, {
-                    status: item.previousStatus,
+                const jobSnap = await transaction.get(jobRef);
+                jobsToRestore.push({
+                    ref: jobRef,
+                    previousStatus: item.previousStatus,
+                    data: jobSnap.exists ? (jobSnap.data() as JobOrder) : null,
+                });
+            }
+
+            // Ripristino commesse
+            for (const entry of jobsToRestore) {
+                const rollbackSchedule = computeRollbackSchedulePatch(entry.data);
+                transaction.update(entry.ref, {
+                    status: entry.previousStatus,
                     packingListId: admin.firestore.FieldValue.delete(),
+                    ...(rollbackSchedule.restoredOriginal ? rollbackSchedule.patch : {}),
                     lastStatusChange: admin.firestore.FieldValue.serverTimestamp()
                 });
             }

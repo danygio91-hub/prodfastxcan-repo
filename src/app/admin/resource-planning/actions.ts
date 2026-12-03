@@ -10,6 +10,7 @@ import { startOfWeek, endOfWeek, format, parseISO, eachDayOfInterval } from 'dat
 import { getProductionTimeAnalysisMap } from '../production-console/actions';
 import { convertTimestampsToDates, normalizeDateStr } from '@/lib/utils';
 import { fetchInChunks, getItemRefAndSnap } from '@/lib/firestore-utils';
+import { computeEarlyCompletionSchedulePatch } from '@/lib/early-completion-utils';
 
 
 /**
@@ -518,11 +519,14 @@ export async function updateJobDepartment(jobId: string, newDeptId: string, uid?
 export async function forceCloseAndExclude(jobId: string, uid?: string) {
     try {
         if (uid) await ensureAdmin(uid);
-        const { itemRef } = await getItemRefAndSnap(adminDb, jobId);
+        const { itemRef, itemSnap } = await getItemRefAndSnap(adminDb, jobId);
+        const existingJob = itemSnap.exists ? (itemSnap.data() as JobOrder) : null;
+        const earlyCompletion = computeEarlyCompletionSchedulePatch(existingJob, 'CHIUSO');
         await itemRef.update({
             status: 'CHIUSO',
             excludedFromPackingList: true,
             overallEndTime: admin.firestore.Timestamp.now(),
+            ...(earlyCompletion.movedEarly ? earlyCompletion.patch : {}),
             updatedAt: admin.firestore.Timestamp.now()
         });
         revalidatePath('/admin/resource-planning');

@@ -14,6 +14,10 @@ import { convertTimestampsToDates, normalizeDateStr, parseRobustDate } from '@/l
 import { getOverallStatus } from '@/lib/types';
 import { getItemRefAndSnap } from '@/lib/firestore-utils';
 import { updateArticleHistoricalTimes } from '@/lib/production-time-server-utils';
+import {
+    computeEarlyCompletionSchedulePatch,
+    computeRollbackSchedulePatch,
+} from '@/lib/early-completion-utils';
 
 
 export type ProductionTimeData = {
@@ -100,7 +104,12 @@ async function propagateGroupUpdatesToJobs(transaction: admin.firestore.Transact
             hasMissing = true;
             missingIds.push(childId);
         } else {
-            transaction.update(itemRef, updatePayload);
+            const childData = itemSnap.data() as JobOrder;
+            const earlyChild = computeEarlyCompletionSchedulePatch(childData, groupData.status);
+            transaction.update(itemRef, {
+                ...updatePayload,
+                ...(earlyChild.movedEarly ? earlyChild.patch : {}),
+            });
         }
     }
 
@@ -190,6 +199,12 @@ export async function forceFinishProduction(jobId: string, uid: string | undefin
         }
 
         updates.status = finalStatus;
+        if (!isGroup) {
+            const earlyMove = computeEarlyCompletionSchedulePatch(item, finalStatus);
+            if (earlyMove.movedEarly) {
+                Object.assign(updates, earlyMove.patch);
+            }
+        }
 
         transaction.update(itemRef, updates);
 
@@ -434,12 +449,30 @@ async function internalForceCompleteJob(transaction: admin.firestore.Transaction
         phases: updatedPhases 
     };
 
+    const resolvedGroupChildren: { ref: admin.firestore.DocumentReference; data: JobOrder | null }[] = [];
+    if (isGroup) {
+        for (const id of item.jobOrderIds || []) {
+            const { itemRef: childRef, itemSnap: childSnap } = await getItemRefAndSnap(adminDb, id, transaction);
+            if (childSnap.exists) {
+                resolvedGroupChildren.push({ ref: childRef, data: childSnap.data() as JobOrder });
+            }
+        }
+    } else {
+        const earlyMove = computeEarlyCompletionSchedulePatch(item, 'completed');
+        if (earlyMove.movedEarly) {
+            Object.assign(updates, earlyMove.patch);
+        }
+    }
+
     transaction.update(itemRef, updates);
     
     if (isGroup) {
-        for (const id of item.jobOrderIds || []) {
-            const { itemRef: childRef } = await getItemRefAndSnap(adminDb, id, transaction);
-            transaction.update(childRef, updates);
+        for (const child of resolvedGroupChildren) {
+            const earlyChild = computeEarlyCompletionSchedulePatch(child.data, 'completed');
+            transaction.update(child.ref, {
+                ...updates,
+                ...(earlyChild.movedEarly ? earlyChild.patch : {}),
+            });
         }
     }
 
@@ -563,12 +596,34 @@ export async function revertCompletion(itemId: string, uid: string): Promise<{ s
           const isAct = (itemData.phases || []).some(p => p.status === 'in-progress');
           const dummyJobForStatus = { ...itemData };
           const newStatus = isAct ? 'In Lavorazione' : getOverallStatus(dummyJobForStatus as any);
-          transaction.update(itemRef, { status: newStatus, overallEndTime: admin.firestore.FieldValue.delete(), forcedCompletion: admin.firestore.FieldValue.delete() });
-          if (isGroup) { 
-              for (const id of itemData.jobOrderIds || []) { 
-                  const { itemRef: childRef } = await getItemRefAndSnap(adminDb, id, transaction);
-                  transaction.update(childRef, { status: newStatus, overallEndTime: admin.firestore.FieldValue.delete(), forcedCompletion: admin.firestore.FieldValue.delete() }); 
-              } 
+
+          const groupChildrenToReopen: { ref: admin.firestore.DocumentReference; data: JobOrder | null }[] = [];
+          if (isGroup) {
+              for (const id of itemData.jobOrderIds || []) {
+                  const { itemRef: childRef, itemSnap: childSnap } = await getItemRefAndSnap(adminDb, id, transaction);
+                  if (childSnap.exists) {
+                      groupChildrenToReopen.push({ ref: childRef, data: childSnap.data() as JobOrder });
+                  }
+              }
+          }
+
+          const rollbackMain = !isGroup ? computeRollbackSchedulePatch(itemData as JobOrder) : { restoredOriginal: false, patch: {} };
+          transaction.update(itemRef, {
+              status: newStatus,
+              overallEndTime: admin.firestore.FieldValue.delete(),
+              forcedCompletion: admin.firestore.FieldValue.delete(),
+              ...(rollbackMain.restoredOriginal ? rollbackMain.patch : {}),
+          });
+          if (isGroup) {
+              for (const child of groupChildrenToReopen) {
+                  const rollbackChild = computeRollbackSchedulePatch(child.data);
+                  transaction.update(child.ref, {
+                      status: newStatus,
+                      overallEndTime: admin.firestore.FieldValue.delete(),
+                      forcedCompletion: admin.firestore.FieldValue.delete(),
+                      ...(rollbackChild.restoredOriginal ? rollbackChild.patch : {}),
+                  });
+              }
           }
       });
       revalidatePath('/admin/production-console');
