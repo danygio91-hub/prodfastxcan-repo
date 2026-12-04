@@ -56,6 +56,12 @@ export type { DayCapacityConfigData };
 import { hydrateMaterialWithWithdrawals } from '@/lib/stock-logic';
 import { bumpMrpSyncVersion, readMrpSyncMeta, DEFAULT_MRP_SYNC_META, type MrpSyncMeta } from '@/lib/mrp-sync';
 import { resolveDepartmentForNewJob } from '@/lib/department-utils';
+import { ensureAdmin } from '@/lib/server-auth';
+import {
+    buildPropagatedWeekPayload,
+    getRemainingIsoWeeksInYear,
+    sanitizeCapacityConfig,
+} from '@/lib/capacity-drawer-utils';
 import {
     buildResyncedJobBom,
     extractJobArticleCandidateCodes,
@@ -2143,6 +2149,209 @@ export async function propagateCapacityForward(
         return {
             success: false,
             message: err?.message || "Errore durante la propagazione futura degli addetti.",
+        };
+    }
+}
+
+/**
+ * FASE 122: Salvataggio batch protetto (ensureAdmin) delle capacità settimanali
+ * per uno o più reparti in una singola transazione/batch Firestore, mantenendo
+ * l'esatto schema `capacityBuckets/${DEPT}_${year}_W${week}`.
+ */
+export async function saveWeeklyCapacitiesBatch(
+    uid: string,
+    payload: {
+        year: number;
+        week: number;
+        departmentsPayload: Record<string, DayCapacityConfigData>;
+    }
+): Promise<{
+    success: boolean;
+    message: string;
+    updatedBuckets?: Record<string, DayCapacityConfigData>;
+}> {
+    try {
+        await ensureAdmin(uid);
+
+        const year = Math.floor(Number(payload?.year));
+        const week = Math.floor(Number(payload?.week));
+        if (!Number.isFinite(year) || !Number.isFinite(week) || week < 1 || week > 53) {
+            return { success: false, message: 'Settimana o anno non validi.' };
+        }
+
+        const entries = Object.entries(payload?.departmentsPayload || {}).filter(([dept]) => {
+            const c = (dept || '').toUpperCase().trim();
+            return Boolean(c && c !== 'ALL');
+        });
+        if (entries.length === 0) {
+            return { success: false, message: 'Nessun reparto da salvare.' };
+        }
+
+        const nowTs = admin.firestore.Timestamp.now();
+        const batch = adminDb.batch();
+        const updatedBuckets: Record<string, DayCapacityConfigData> = {};
+
+        entries.forEach(([dept, rawConfig]) => {
+            const cleanDept = dept.toUpperCase().trim();
+            const clean = sanitizeCapacityConfig(rawConfig);
+            const docId = `${cleanDept}_${year}_W${week}`;
+            const docRef = adminDb.collection('capacityBuckets').doc(docId);
+
+            batch.set(
+                docRef,
+                {
+                    dept: cleanDept,
+                    year,
+                    week,
+                    L: clean.L,
+                    M: clean.M,
+                    Me: clean.Me,
+                    G: clean.G,
+                    V: clean.V,
+                    overtime: clean.overtime,
+                    updatedAt: nowTs,
+                },
+                { merge: true }
+            );
+
+            updatedBuckets[docId] = clean;
+        });
+
+        await batch.commit();
+
+        return {
+            success: true,
+            updatedBuckets,
+            message: `Capacità salvata per Sett. ${week}/${year} (${entries.length} ${entries.length === 1 ? 'reparto' : 'reparti'}).`,
+        };
+    } catch (err: any) {
+        console.error('[saveWeeklyCapacitiesBatch] Errore:', err);
+        return {
+            success: false,
+            message: err?.message || 'Errore durante il salvataggio della capacità settimanale.',
+        };
+    }
+}
+
+/**
+ * FASE 122: Propagazione protetta (ensureAdmin) della capacità settimanale da `fromWeek`
+ * fino all'ultima settimana ISO dell'anno (52 o 53) con chunking Firestore <= 400 operazioni.
+ * - Sulla settimana di partenza salva sempre la configurazione completa (incluso eventuale straordinario).
+ * - Sulle settimane successive copia Lun–Ven e azzera gli straordinari di default (o li preserva se `includeOvertime: true`).
+ * - Aggiorna contestualmente la baseline `settings/default_capacity_${dept}`.
+ */
+export async function propagateWeeklyCapacityToYearEnd(
+    uid: string,
+    payload: {
+        year: number;
+        fromWeek: number;
+        departmentsPayload: Record<string, DayCapacityConfigData>;
+        includeOvertime?: boolean;
+    }
+): Promise<{
+    success: boolean;
+    message: string;
+    weeksUpdated?: number[];
+    updatedDocsCount?: number;
+    updatedBuckets?: Record<string, DayCapacityConfigData>;
+}> {
+    try {
+        await ensureAdmin(uid);
+
+        const year = Math.floor(Number(payload?.year));
+        const fromWeek = Math.floor(Number(payload?.fromWeek));
+        const includeOvertime = payload?.includeOvertime === true;
+
+        const targetWeeks = getRemainingIsoWeeksInYear(fromWeek, year);
+        if (targetWeeks.length === 0) {
+            return { success: false, message: 'Nessuna settimana valida da propagare per l\'anno selezionato.' };
+        }
+
+        const entries = Object.entries(payload?.departmentsPayload || {}).filter(([dept]) => {
+            const c = (dept || '').toUpperCase().trim();
+            return Boolean(c && c !== 'ALL');
+        });
+        if (entries.length === 0) {
+            return { success: false, message: 'Nessun reparto selezionato per la propagazione.' };
+        }
+
+        const nowTs = admin.firestore.Timestamp.now();
+        const updatedBuckets: Record<string, DayCapacityConfigData> = {};
+        const operations: Array<{
+            ref: FirebaseFirestore.DocumentReference;
+            data: Record<string, any>;
+        }> = [];
+
+        entries.forEach(([dept, rawConfig]) => {
+            const cleanDept = dept.toUpperCase().trim();
+            const startWeekConfig = sanitizeCapacityConfig(rawConfig);
+            const propagatedConfig = buildPropagatedWeekPayload(startWeekConfig, { includeOvertime });
+
+            // 1. Aggiorna baseline globale settings/default_capacity_${dept}
+            operations.push({
+                ref: adminDb.collection('settings').doc(`default_capacity_${cleanDept}`),
+                data: {
+                    dept: cleanDept,
+                    L: propagatedConfig.L,
+                    M: propagatedConfig.M,
+                    Me: propagatedConfig.Me,
+                    G: propagatedConfig.G,
+                    V: propagatedConfig.V,
+                    overtime: propagatedConfig.overtime,
+                    effectiveFromYear: year,
+                    effectiveFromWeek: fromWeek,
+                    updatedAt: nowTs,
+                },
+            });
+
+            // 2. Scrive ogni settimana ISO da fromWeek fino a fine anno (52 o 53)
+            targetWeeks.forEach((weekNum) => {
+                const cfg = weekNum === fromWeek ? startWeekConfig : propagatedConfig;
+                const docId = `${cleanDept}_${year}_W${weekNum}`;
+                operations.push({
+                    ref: adminDb.collection('capacityBuckets').doc(docId),
+                    data: {
+                        dept: cleanDept,
+                        year,
+                        week: weekNum,
+                        L: cfg.L,
+                        M: cfg.M,
+                        Me: cfg.Me,
+                        G: cfg.G,
+                        V: cfg.V,
+                        overtime: cfg.overtime,
+                        updatedAt: nowTs,
+                    },
+                });
+                updatedBuckets[docId] = cfg;
+            });
+        });
+
+        // Commit in chunk da max 400 operazioni Firestore per batch
+        const FIRESTORE_CHUNK_LIMIT = 400;
+        for (let i = 0; i < operations.length; i += FIRESTORE_CHUNK_LIMIT) {
+            const chunk = operations.slice(i, i + FIRESTORE_CHUNK_LIMIT);
+            const batch = adminDb.batch();
+            chunk.forEach((op) => {
+                batch.set(op.ref, op.data, { merge: true });
+            });
+            await batch.commit();
+        }
+
+        const lastWeek = targetWeeks[targetWeeks.length - 1];
+        const deptNames = entries.map(([d]) => d.toUpperCase().trim()).join(', ');
+        return {
+            success: true,
+            weeksUpdated: targetWeeks,
+            updatedDocsCount: targetWeeks.length * entries.length,
+            updatedBuckets,
+            message: `Capacità propagata (${deptNames}) dalla Sett. ${fromWeek} alla Sett. ${lastWeek}/${year} (${targetWeeks.length} settimane${includeOvertime ? ', straordinari inclusi' : ', straordinari futuri azzerati'}).`,
+        };
+    } catch (err: any) {
+        console.error('[propagateWeeklyCapacityToYearEnd] Errore:', err);
+        return {
+            success: false,
+            message: err?.message || 'Errore durante la propagazione a fine anno.',
         };
     }
 }

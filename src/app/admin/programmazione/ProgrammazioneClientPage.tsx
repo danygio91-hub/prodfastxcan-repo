@@ -52,7 +52,8 @@ import {
   Activity,
   Target,
   Split,
-  ChevronDown
+  ChevronDown,
+  Users
 } from 'lucide-react';
 import { format, startOfISOWeek, endOfISOWeek, getISOWeek, getISOWeekYear, addWeeks, subWeeks } from 'date-fns';
 import { it } from 'date-fns/locale';
@@ -161,6 +162,7 @@ import { ManualMultiAddModal } from '@/components/mrp/ManualMultiAddModal';
 import { EditStandardJobModal } from '@/components/mrp/EditStandardJobModal';
 import { ContoLavoroModal } from '@/components/mrp/ContoLavoroModal';
 import { QuickArticleEditDrawer } from '@/components/mrp/QuickArticleEditDrawer';
+import { WeeklyCapacityDrawer } from '@/components/admin/WeeklyCapacityDrawer';
 import { SplitJobDialog } from '@/components/mrp/SplitJobDialog';
 import { ConfirmOdlDialog } from '@/components/mrp/ConfirmOdlDialog';
 import { EditJobNoteDialog } from '@/components/mrp/EditJobNoteDialog';
@@ -213,6 +215,7 @@ import {
   isCapacityPeriodAtOrAfter,
   type CapacityDayKey,
   type MacroDepartmentCode,
+  type ProductionDepartmentCode,
 } from '@/lib/capacity-utils';
 export { getJobDepartmentGroup, type MacroDepartmentCode };
 import { collection, onSnapshot, getDocs, query, where } from 'firebase/firestore';
@@ -2901,6 +2904,39 @@ export default function ProgrammazioneClientPage({
     }
   };
 
+  // FASE 122: Stato Drawer "Capacità & Addetti Reparti" a comparsa da sinistra
+  const [isCapacityDrawerOpen, setIsCapacityDrawerOpen] = useState(false);
+  const [capacityDrawerHighlightDept, setCapacityDrawerHighlightDept] =
+    useState<ProductionDepartmentCode | null>(null);
+
+  const handleOpenCapacityDrawer = useCallback(
+    (dept?: ProductionDepartmentCode | null) => {
+      if (dept) {
+        setCapacityDrawerHighlightDept(dept);
+      } else if (
+        selectedDept === 'CP' ||
+        selectedDept === 'CG' ||
+        selectedDept === 'BF'
+      ) {
+        setCapacityDrawerHighlightDept(selectedDept);
+      } else {
+        setCapacityDrawerHighlightDept(null);
+      }
+      setIsCapacityDrawerOpen(true);
+    },
+    [selectedDept]
+  );
+
+  const handleCapacitiesUpdatedFromDrawer = useCallback(
+    (updatedBuckets: Record<string, DayCapacityConfigData>) => {
+      setCapacitiesByBucket((prev) => ({
+        ...prev,
+        ...updatedBuckets,
+      }));
+    },
+    []
+  );
+
   const weekInterval = useMemo(() => {
     const start = startOfISOWeek(currentDateReference);
     const end = endOfISOWeek(currentDateReference);
@@ -3254,6 +3290,39 @@ export default function ProgrammazioneClientPage({
     selectedYear,
     selectedWeekNumber,
     showAllWeeks,
+    capacitiesByBucket,
+    resolveJobHours,
+    todayRefDate,
+  ]);
+
+  // FASE 122: Carico aperto per reparto produttivo (CP, CG, BF) sulla settimana attiva per WeeklyCapacityDrawer
+  const drawerOpenLoadByDepartment = useMemo(() => {
+    const breakdowns =
+      !showAllWeeks && primaryCapacity.departmentBreakdowns.length > 0
+        ? primaryCapacity.departmentBreakdowns
+        : computePrimaryCapacityDashboard({
+            allJobs: jobs,
+            selectedDept: 'ALL',
+            selectedYear,
+            selectedWeekNumber,
+            showAllWeeks: false,
+            capacitiesByBucket,
+            getJobHours: resolveJobHours,
+            getJobWeek: (job) => getJobEffectiveWeek(job, todayRefDate),
+            referenceDate: todayRefDate,
+          }).departmentBreakdowns;
+
+    const map: Record<string, number> = {};
+    breakdowns.forEach((b) => {
+      map[b.dept] = b.openLoadedHours;
+    });
+    return map;
+  }, [
+    showAllWeeks,
+    primaryCapacity.departmentBreakdowns,
+    jobs,
+    selectedYear,
+    selectedWeekNumber,
     capacitiesByBucket,
     resolveJobHours,
     todayRefDate,
@@ -6826,150 +6895,71 @@ export default function ProgrammazioneClientPage({
               </div>
             </div>
 
-            {/* FASE 102 — SPECCHIETTO 1: CRUSCOTTO CAPACITÀ REALE (PRIMARIO) + DISPONIBILITÀ GIORNALIERA */}
+            {/* FASE 102 & FASE 122 — SPECCHIETTO 1: CRUSCOTTO CAPACITÀ REALE + PULSANTE DRAWER CAPACITÀ & ADDETTI */}
             <div className="bg-card border rounded-md px-3 py-2 shadow-2xs flex flex-col gap-2">
               <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
-                <div className="flex items-center gap-2 flex-wrap text-xs">
-                  <span className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground flex items-center gap-1">
-                    <CalendarCheck className="h-3.5 w-3.5 text-blue-500" />
-                    Addetti:
-                  </span>
-
-                  {selectedDept === 'ALL' && (
-                    <Badge variant="outline" className="text-[10px] bg-blue-500/10 text-blue-500 border-blue-500/30 font-semibold px-1.5 py-0">
-                      Aggregato Aziendale (CP + CG + BF)
-                    </Badge>
-                  )}
-
-                  {/* Giorni L, M, M, G, V con evidenza giorni già trascorsi */}
-                  {CAPACITY_DAY_KEYS.map((day) => {
-                    const dayFullName: Record<CapacityDayKey, string> = {
-                      L: 'Lunedì',
-                      M: 'Martedì',
-                      Me: 'Mercoledì',
-                      G: 'Giovedì',
-                      V: 'Venerdì',
-                    };
-                    const isPastDay = !showAllWeeks && primaryCapacity.availability.pastDays[day];
-                    const isTodayDay = !showAllWeeks && primaryCapacity.availability.todayDayKey === day;
-                    const isInputDisabled = selectedDept === 'ALL' || showAllWeeks;
-                    const tooltipText = isPastDay
-                      ? `Giorno già trascorso (${dayFullName[day]}) — escluso dalla disponibilità residua${selectedDept === 'ALL' ? ' (Aggregato CP + CG + BF)' : ''}`
-                      : showAllWeeks
-                        ? 'Seleziona una singola settimana per modificare gli addetti giornalieri.'
-                        : selectedDept === 'ALL'
-                          ? `Somma addetti ${dayFullName[day]} dei reparti produttivi CP + CG + BF (Read-Only, MAG escluso). Seleziona CP, CG, BF o MAG per modificare.`
-                          : isTodayDay
-                            ? `Oggi (${dayFullName[day]}) — incluso nella disponibilità residua`
-                            : `${dayFullName[day]} — incluso nella disponibilità residua`;
-
-                    return (
-                      <div
-                        key={day}
-                        className={cn(
-                          "flex items-center gap-1.5 px-2 py-0.5 rounded border transition-opacity",
-                          isPastDay
-                            ? "bg-muted/25 border-dashed opacity-45"
-                            : isTodayDay
-                              ? "bg-blue-500/10 border-blue-500/40 ring-1 ring-blue-500/20"
-                              : selectedDept === 'ALL' || showAllWeeks
-                                ? "bg-muted/70 opacity-85 border-dashed"
-                                : "bg-muted/40"
-                        )}
-                        title={tooltipText}
-                      >
-                        <span
-                          className={cn(
-                            "font-bold text-[10px]",
-                            isPastDay
-                              ? "text-muted-foreground line-through"
-                              : isTodayDay
-                                ? "text-blue-600 dark:text-blue-400"
-                                : "text-muted-foreground"
-                          )}
-                        >
-                          {day === 'Me' ? 'M' : day}:
-                        </span>
-                        <input
-                          type="number"
-                          min={0}
-                          max={100}
-                          disabled={isInputDisabled}
-                          value={currentCapacity[day]}
-                          onChange={(e) => handleCapacityChange(day, parseInt(e.target.value))}
-                          className={cn(
-                            "w-14 min-w-[3.5rem] h-6 text-center font-mono font-bold border rounded text-xs px-1 focus:outline-hidden [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none",
-                            isInputDisabled
-                              ? "bg-muted text-muted-foreground cursor-not-allowed border-transparent"
-                              : isPastDay
-                                ? "bg-muted/40 text-muted-foreground border-border/60 focus:ring-1 focus:ring-primary"
-                                : "bg-background focus:ring-1 focus:ring-primary"
-                          )}
-                        />
-                      </div>
-                    );
-                  })}
-
-                  <div
-                    className={cn(
-                      "flex items-center gap-1.5 px-2 py-0.5 rounded border ml-1 transition-opacity",
-                      !showAllWeeks && primaryCapacity.availability.weekState === 'past'
-                        ? "bg-muted/25 border-dashed opacity-45"
-                        : selectedDept === 'ALL' || showAllWeeks
-                          ? "bg-muted/70 opacity-85 border-dashed"
-                          : "bg-muted/40"
-                    )}
-                    title={
-                      !showAllWeeks && primaryCapacity.availability.weekState === 'past'
-                        ? "Settimana trascorsa — esclusa dalla disponibilità residua (0.0 h)"
-                        : showAllWeeks
-                          ? "Seleziona una singola settimana per modificare gli straordinari."
-                          : selectedDept === 'ALL'
-                            ? "Somma straordinari dei reparti produttivi CP + CG + BF (Read-Only, MAG escluso)."
-                            : "Ore di straordinario aggiunte alla disponibilità residua della settimana"
-                    }
+                <div className="flex items-center gap-2.5 flex-wrap text-xs">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => handleOpenCapacityDrawer()}
+                    className="h-8 px-3 text-xs font-bold gap-1.5 border-blue-500/40 bg-blue-500/10 text-blue-700 dark:text-blue-300 hover:bg-blue-500/20 hover:border-blue-500/60 transition-colors shrink-0 cursor-pointer"
+                    title={`Apri la scheda rapida Capacità & Addetti per la Sett. ${selectedWeekNumber}/${selectedYear}`}
                   >
-                    <span className="font-bold text-[10px] text-muted-foreground">+ Straord:</span>
-                    <input
-                      type="number"
-                      min={0}
-                      max={200}
-                      disabled={selectedDept === 'ALL' || showAllWeeks}
-                      value={currentCapacity.overtime}
-                      onChange={(e) => handleCapacityChange('overtime', parseFloat(e.target.value))}
-                      className={cn(
-                        "w-14 min-w-[3.5rem] h-6 text-center font-mono font-bold border rounded text-xs px-1 focus:outline-hidden [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none",
-                        selectedDept === 'ALL' || showAllWeeks
-                          ? "bg-muted text-muted-foreground cursor-not-allowed border-transparent"
-                          : "bg-background focus:ring-1 focus:ring-primary"
-                      )}
-                    />
-                    <span className="text-[10px] text-muted-foreground font-mono">h</span>
-                  </div>
+                    <Users className="h-3.5 w-3.5" />
+                    <span>Capacità &amp; Addetti</span>
+                  </Button>
 
-                  {selectedDept !== 'ALL' && !showAllWeeks && (
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          disabled={isPropagatingCapacity}
-                          onClick={() => void handlePropagateCapacityForward()}
-                          className="h-7 px-2.5 text-[11px] font-semibold gap-1.5 border-blue-500/40 bg-blue-500/10 text-blue-600 dark:text-blue-400 hover:bg-blue-500/20 hover:border-blue-500/60 transition-colors shrink-0 cursor-pointer"
-                        >
-                          {isPropagatingCapacity ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : (
-                            <ChevronsRight className="h-3.5 w-3.5" />
-                          )}
-                          <span>Applica alle settimane successive</span>
-                        </Button>
-                      </TooltipTrigger>
-                      <TooltipContent side="bottom" className="max-w-xs text-xs">
-                        Imposta questi addetti giornalieri come nuova baseline di reparto ({selectedDept}) dalla Settimana {selectedWeekNumber}/{selectedYear} in poi, preservando lo storico passato.
-                      </TooltipContent>
-                    </Tooltip>
+                  {!showAllWeeks && primaryCapacity.departmentBreakdowns.length > 0 ? (
+                    <div className="flex items-center flex-wrap gap-1.5">
+                      <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground mr-0.5">
+                        Bilancio reparti produttivi:
+                      </span>
+                      {primaryCapacity.departmentBreakdowns.map((item) => {
+                        const satText =
+                          item.saturationPercent !== null
+                            ? `${item.saturationPercent}%`
+                            : item.isOverloaded
+                              ? '>100%'
+                              : '0%';
+                        const balText = `${item.balanceHours >= 0 ? '+' : ''}${formatCompactHours(item.balanceHours)}`;
+                        const chipClass =
+                          item.isOverloaded || item.balanceHours < 0
+                            ? "border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-400 hover:bg-red-500/20"
+                            : (item.saturationPercent ?? 0) > 85
+                              ? "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-400 hover:bg-amber-500/20"
+                              : "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-500/20";
+                        const isActiveDeptTab = selectedDept === item.dept;
+
+                        return (
+                          <button
+                            key={item.dept}
+                            type="button"
+                            onClick={() => handleOpenCapacityDrawer(item.dept)}
+                            className={cn(
+                              "inline-flex items-center gap-1.5 px-2 py-0.5 rounded border font-mono text-[11px] font-semibold transition-colors cursor-pointer",
+                              chipClass,
+                              isActiveDeptTab && "ring-1 ring-primary/60"
+                            )}
+                            title={`${item.dept}: Disponibili residue ${item.availableHours.toFixed(1)}h (Sett. tot ${formatCompactHours(item.fullWeekHours)}) · Carico aperto ${item.openLoadedHours.toFixed(1)}h (${item.openJobsCount} com.) · Clicca per aprire la scheda Capacità & Addetti su ${item.dept}`}
+                          >
+                            <span className="font-bold">{item.dept}:</span>
+                            <span>{satText}</span>
+                            <span>({balText})</span>
+                            {item.zeroHourOpenJobsCount > 0 && (
+                              <span className="text-[10px] font-sans text-amber-600 dark:text-amber-400">
+                                ⚠ {item.zeroHourOpenJobsCount} a 0h
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <Badge variant="outline" className="text-[10px] bg-muted/50 text-muted-foreground font-medium px-2 py-0.5">
+                      Vista tutte le settimane · Clicca Capacità &amp; Addetti per modificare Sett. {selectedWeekNumber}/{selectedYear}
+                    </Badge>
                   )}
                 </div>
 
@@ -7107,62 +7097,16 @@ export default function ProgrammazioneClientPage({
                 </div>
               </div>
 
-              {/* FASE 102-BIS — SECONDA RIGA: BILANCIO REPARTI PRODUTTIVI (SX) + SPECCHIETTO DINAMICO FILTRO/SELEZIONE (DX) */}
+              {/* FASE 102-BIS & FASE 122 — SECONDA RIGA: CONTESTO REPARTO/SETTIMANA (SX) + SPECCHIETTO DINAMICO FILTRO/SELEZIONE (DX) */}
               <div className="border-t border-border/60 pt-2 flex flex-col xl:flex-row xl:items-center justify-between gap-2.5">
-                {/* Lato Sinistro: Etichetta + Pill cliccabili CP / CG / BF (in vista TUTTI) */}
                 <div className="flex items-center flex-wrap gap-2 text-[11px]">
-                  {selectedDept === 'ALL' && !showAllWeeks && primaryCapacity.departmentBreakdowns.length > 0 ? (
-                    <>
-                      <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
-                        Bilancio reparti produttivi:
-                      </span>
-                      <div className="flex items-center flex-wrap gap-1.5">
-                        {primaryCapacity.departmentBreakdowns.map((item) => {
-                          const satText =
-                            item.saturationPercent !== null
-                              ? `${item.saturationPercent}%`
-                              : item.isOverloaded
-                                ? '>100%'
-                                : '0%';
-                          const balText = `${item.balanceHours >= 0 ? '+' : ''}${formatCompactHours(item.balanceHours)}`;
-                          const chipClass =
-                            item.isOverloaded || item.balanceHours < 0
-                              ? "border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-400 hover:bg-red-500/20"
-                              : (item.saturationPercent ?? 0) > 85
-                                ? "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-400 hover:bg-amber-500/20"
-                                : "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-500/20";
-
-                          return (
-                            <button
-                              key={item.dept}
-                              type="button"
-                              onClick={() => setSelectedDept(item.dept)}
-                              className={cn(
-                                "inline-flex items-center gap-1.5 px-2 py-0.5 rounded border font-mono text-[11px] font-semibold transition-colors cursor-pointer",
-                                chipClass
-                              )}
-                              title={`${item.dept}: Disponibili residue ${item.availableHours.toFixed(1)}h (Sett. tot ${formatCompactHours(item.fullWeekHours)}) · Carico aperto ${item.openLoadedHours.toFixed(1)}h (${item.openJobsCount} com.) · Clicca per aprire il tab ${item.dept}`}
-                            >
-                              <span className="font-bold">{item.dept}:</span>
-                              <span>{satText}</span>
-                              <span>({balText})</span>
-                              {item.zeroHourOpenJobsCount > 0 && (
-                                <span className="text-[10px] font-sans text-amber-600 dark:text-amber-400">
-                                  ⚠ {item.zeroHourOpenJobsCount} a 0h
-                                </span>
-                              )}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </>
-                  ) : (
-                    <span className="text-[10px] font-medium text-muted-foreground">
-                      {showAllWeeks
-                        ? 'Vista multi-settimana: usa lo specchietto dinamico a destra per analisi su filtri e selezioni.'
-                        : `Reparto attivo: ${selectedDept} · Specchietto dinamico di consultazione e selezione a destra.`}
-                    </span>
-                  )}
+                  <span className="text-[10px] font-medium text-muted-foreground">
+                    {showAllWeeks
+                      ? 'Vista multi-settimana: usa lo specchietto dinamico a destra per analisi su filtri e selezioni.'
+                      : selectedDept === 'ALL'
+                        ? `Aggregato Aziendale (CP + CG + BF) · Clicca una pillola reparto o "Capacità & Addetti" per bilanciare gli addetti.`
+                        : `Reparto attivo: ${selectedDept} · Clicca "Capacità & Addetti" per bilanciare tutti i reparti senza cambiare tab.`}
+                  </span>
                 </div>
 
                 {/* Lato Destro: SPECCHIETTO 2 — CONTATORE DINAMICO (FILTRO / SELEZIONE) ALLINEATO SOTTO CAPACITÀ REALE */}
@@ -7953,6 +7897,28 @@ export default function ProgrammazioneClientPage({
           workCycles={workCycles}
           globalSettings={globalSettings}
           onArticleUpdated={handleArticleUpdated}
+        />
+
+        {/* =========================================================================
+            7-BIS. SCHEDA RAPIDA CAPACITÀ & ADDETTI REPARTI DA SINISTRA (FASE 122)
+        ========================================================================== */}
+        <WeeklyCapacityDrawer
+          isOpen={isCapacityDrawerOpen}
+          onClose={() => {
+            setIsCapacityDrawerOpen(false);
+            setCapacityDrawerHighlightDept(null);
+          }}
+          year={selectedYear}
+          week={selectedWeekNumber}
+          weekDateLabel={weekInterval.label}
+          onPrevWeek={handlePrevWeek}
+          onNextWeek={handleNextWeek}
+          onCurrentWeek={handleCurrentWeek}
+          departments={departments}
+          capacitiesByBucket={capacitiesByBucket}
+          openLoadByDepartment={drawerOpenLoadByDepartment}
+          highlightedDept={capacityDrawerHighlightDept}
+          onCapacitiesUpdated={handleCapacitiesUpdatedFromDrawer}
         />
 
         {/* =========================================================================
