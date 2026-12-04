@@ -37,15 +37,18 @@ export interface QuickArticleEditDrawerProps {
 
 interface UseQuickArticleSWROptions {
   keepPreviousData?: boolean;
+  initialDepartments?: Department[];
   initialPhaseTemplates?: WorkPhaseTemplate[];
   initialWorkCycles?: WorkCycle[];
   initialGlobalSettings?: GlobalSettings | null;
+  fetchNonce?: number;
 }
 
 /**
- * FASE 90: Hook SWR-style dedicato al caricamento isolato dei dati del singolo articolo
- * con { keepPreviousData: false } per scartare istantaneamente i dati dell'articolo precedente
- * al cambio di articleId / articleCode ed evitare stalli di stato o race condition.
+ * FASE 90 & FASE 121: Hook di caricamento isolato dei dati freschi dell'articolo da Firestore.
+ * - Al cambio articolo o ad ogni riapertura (`fetchNonce`), rilegge sempre il documento fresco da Firestore
+ *   (insieme a cicli, reparti, template fasi e settings) evitando di esporre stati parziali o cache stantie.
+ * - Mantiene i fallback iniziali in ref per evitare refetch spuri dovuti a nuovi riferimenti `[]` del padre.
  */
 function useQuickArticleSWR(
   articleId: string | null,
@@ -53,22 +56,38 @@ function useQuickArticleSWR(
 ) {
   const {
     keepPreviousData = false,
+    initialDepartments = [],
     initialPhaseTemplates = [],
     initialWorkCycles = [],
     initialGlobalSettings = null,
+    fetchNonce = 0,
   } = options;
   const { toast } = useToast();
 
+  const fallbacksRef = useRef({
+    departments: initialDepartments,
+    phaseTemplates: initialPhaseTemplates,
+    workCycles: initialWorkCycles,
+    globalSettings: initialGlobalSettings,
+  });
+  fallbacksRef.current = {
+    departments: initialDepartments,
+    phaseTemplates: initialPhaseTemplates,
+    workCycles: initialWorkCycles,
+    globalSettings: initialGlobalSettings,
+  };
+
   const [data, setData] = useState<ArticleMasterData | null>(null);
-  const [loadedId, setLoadedId] = useState<string | null>(null);
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const requestCounterRef = useRef(0);
 
-  // Scarta immediatamente i dati precedenti quando cambia l'ID e keepPreviousData è false
+  const expectedKey = articleId ? `${articleId.trim().toUpperCase()}#${fetchNonce}` : null;
+
   useEffect(() => {
-    if (!articleId) {
+    if (!articleId || !expectedKey) {
       setData(null);
-      setLoadedId(null);
+      setLoadedKey(null);
       setIsLoading(false);
       return;
     }
@@ -77,32 +96,10 @@ function useQuickArticleSWR(
 
     if (!keepPreviousData) {
       setData(null);
-      setLoadedId(null);
+      setLoadedKey(null);
     }
 
-    // 1. Verifica cache client istantanea (0ms)
-    const cached = quickArticleCache.get(upper);
-    const hasCompleteMaster =
-      cached &&
-      cached.article &&
-      (cached.phaseTemplates.length > 0 || initialPhaseTemplates.length > 0) &&
-      (cached.workCycles.length > 0 || initialWorkCycles.length > 0);
-
-    if (cached && hasCompleteMaster) {
-      const mergedCached: ArticleMasterData = {
-        article: cached.article,
-        workCycles: cached.workCycles.length > 0 ? cached.workCycles : initialWorkCycles,
-        phaseTemplates: cached.phaseTemplates.length > 0 ? cached.phaseTemplates : initialPhaseTemplates,
-        globalSettings: cached.globalSettings ?? initialGlobalSettings,
-        materials: cached.materials || [],
-      };
-      setData(mergedCached);
-      setLoadedId(upper);
-      setIsLoading(false);
-      return;
-    }
-
-    // 2. Fetch server-side isolato con guardia anti-race e .finally() garantito
+    // FASE 121: Rilettura sempre fresca da Firestore ad ogni apertura del pannello
     let isCancelled = false;
     const currentReqId = ++requestCounterRef.current;
     setIsLoading(true);
@@ -111,17 +108,19 @@ function useQuickArticleSWR(
       .then((masterData) => {
         if (isCancelled || currentReqId !== requestCounterRef.current) return;
 
+        const fb = fallbacksRef.current;
         const normalizedMaster: ArticleMasterData = {
           article: masterData.article,
-          workCycles: masterData.workCycles?.length ? masterData.workCycles : initialWorkCycles,
-          phaseTemplates: masterData.phaseTemplates?.length ? masterData.phaseTemplates : initialPhaseTemplates,
-          globalSettings: masterData.globalSettings ?? initialGlobalSettings,
+          workCycles: masterData.workCycles?.length ? masterData.workCycles : fb.workCycles,
+          departments: masterData.departments?.length ? masterData.departments : fb.departments,
+          phaseTemplates: masterData.phaseTemplates?.length ? masterData.phaseTemplates : fb.phaseTemplates,
+          globalSettings: masterData.globalSettings ?? fb.globalSettings,
           materials: masterData.materials || [],
         };
 
         quickArticleCache.set(upper, normalizedMaster);
         setData(normalizedMaster);
-        setLoadedId(upper);
+        setLoadedKey(expectedKey);
       })
       .catch((err: any) => {
         console.error('Errore nel caricamento anagrafica rapida articolo:', err);
@@ -142,45 +141,46 @@ function useQuickArticleSWR(
     return () => {
       isCancelled = true;
     };
-  }, [articleId, keepPreviousData, initialPhaseTemplates, initialWorkCycles, initialGlobalSettings, toast]);
+  }, [articleId, expectedKey, keepPreviousData, toast]);
 
-  // Mutate ottimistico specifico per l'articolo corrente senza blocco UI
+  // Mutate locale immediato per l'articolo corrente senza blocco UI
   const mutate = useCallback(
     (
       updater: ArticleMasterData | ((current: ArticleMasterData | null) => ArticleMasterData | null)
     ) => {
-      if (!articleId) return;
+      if (!articleId || !expectedKey) return;
       const upper = articleId.trim().toUpperCase();
       setData((prev) => {
+        const fb = fallbacksRef.current;
         const base =
           prev ||
           quickArticleCache.get(upper) || {
             article: null,
-            workCycles: initialWorkCycles,
-            phaseTemplates: initialPhaseTemplates,
-            globalSettings: initialGlobalSettings,
+            workCycles: fb.workCycles,
+            departments: fb.departments,
+            phaseTemplates: fb.phaseTemplates,
+            globalSettings: fb.globalSettings,
             materials: [],
           };
         const next = typeof updater === 'function' ? updater(base) : updater;
         if (next) {
           quickArticleCache.set(upper, next);
-          setLoadedId(upper);
+          setLoadedKey(expectedKey);
         } else {
           quickArticleCache.invalidate(upper);
         }
         return next;
       });
     },
-    [articleId, initialWorkCycles, initialPhaseTemplates, initialGlobalSettings]
+    [articleId, expectedKey]
   );
 
-  // Con keepPreviousData: false, se l'ID richiesto non coincide con quello caricato, non esporre mai il dato vecchio
   const effectiveData =
-    !keepPreviousData && articleId && loadedId !== articleId.trim().toUpperCase() ? null : data;
+    !keepPreviousData && expectedKey && loadedKey !== expectedKey ? null : data;
 
   return {
     data: effectiveData,
-    isLoading: Boolean(articleId) && (isLoading || (!effectiveData && loadedId !== articleId?.trim().toUpperCase())),
+    isLoading: Boolean(expectedKey) && (isLoading || (!effectiveData && loadedKey !== expectedKey)),
     mutate,
   };
 }
@@ -208,18 +208,21 @@ export function QuickArticleEditDrawer({
     mode === 'create' ? 'bom' : (initialTab ?? 'times')
   );
   const [hasSavedAny, setHasSavedAny] = useState(false);
+  const [openFetchNonce, setOpenFetchNonce] = useState(0);
 
   const isCreateModePending = mode === 'create' && !createdArticle;
   const effectiveCode = createdArticle ? (createdArticle.code || createdArticle.id) : articleCode;
   const cleanCode = (effectiveCode || '').trim();
   const activeArticleKey = isOpen && !isCreateModePending && cleanCode ? cleanCode.toUpperCase() : null;
 
-  // FASE 90 (1): Hook di fetching isolato con { keepPreviousData: false }
+  // FASE 90 & FASE 121: Fetch fresco ad ogni apertura del pannello
   const { data: masterData, isLoading, mutate: mutateArticle } = useQuickArticleSWR(activeArticleKey, {
     keepPreviousData: false,
+    initialDepartments: departments,
     initialPhaseTemplates,
     initialWorkCycles,
     initialGlobalSettings,
+    fetchNonce: openFetchNonce,
   });
 
   // Reset stato locale all'apertura/chiusura o cambio articolo/modalità
@@ -229,6 +232,7 @@ export function QuickArticleEditDrawer({
       setHasSavedAny(false);
       return;
     }
+    setOpenFetchNonce((n) => n + 1);
     setHasSavedAny(false);
     setCreatedArticle(null);
     if (mode === 'create') {
@@ -239,6 +243,7 @@ export function QuickArticleEditDrawer({
   }, [isOpen, mode, articleCode, initialTab]);
 
   const currentArticle = isCreateModePending ? null : (masterData?.article ?? createdArticle);
+  const effectiveDepartments = masterData?.departments?.length ? masterData.departments : departments;
   const workCycles = masterData?.workCycles?.length ? masterData.workCycles : initialWorkCycles;
   const phaseTemplates = masterData?.phaseTemplates?.length ? masterData.phaseTemplates : initialPhaseTemplates;
   const globalSettings = masterData?.globalSettings ?? initialGlobalSettings;
@@ -248,32 +253,41 @@ export function QuickArticleEditDrawer({
     onClose(hasSavedAny);
   }, [hasSavedAny, onClose]);
 
-  // FASE 90 (2): Salvataggio Standard Tempi con Optimistic Mutate locale (NO router.refresh)
+  // FASE 90 & FASE 121: Salvataggio Standard Tempi con merge non distruttivo su cache locale e callback padre
   const handleTimesSaved = useCallback(
     (refresh?: boolean, updatedArticle?: Article) => {
       if (updatedArticle) {
+        const mergedArticle: Article = {
+          ...(currentArticle || ({} as Article)),
+          ...updatedArticle,
+        };
         mutateArticle((prev) => ({
-          article: updatedArticle,
-          workCycles: prev?.workCycles?.length ? prev.workCycles : initialWorkCycles,
-          phaseTemplates: prev?.phaseTemplates?.length ? prev.phaseTemplates : initialPhaseTemplates,
-          globalSettings: prev?.globalSettings ?? initialGlobalSettings,
+          article: { ...(prev?.article || ({} as Article)), ...mergedArticle },
+          workCycles: prev?.workCycles?.length ? prev.workCycles : workCycles,
+          departments: prev?.departments?.length ? prev.departments : effectiveDepartments,
+          phaseTemplates: prev?.phaseTemplates?.length ? prev.phaseTemplates : phaseTemplates,
+          globalSettings: prev?.globalSettings ?? globalSettings,
           materials: prev?.materials || [],
         }));
         setHasSavedAny(true);
-        onArticleUpdated?.(updatedArticle);
+        onArticleUpdated?.(mergedArticle);
       } else if (refresh) {
         setHasSavedAny(true);
       } else {
         handleClose();
       }
     },
-    [mutateArticle, initialWorkCycles, initialPhaseTemplates, initialGlobalSettings, onArticleUpdated, handleClose]
+    [currentArticle, mutateArticle, workCycles, effectiveDepartments, phaseTemplates, globalSettings, onArticleUpdated, handleClose]
   );
 
-  // FASE 90 (2), 105-BIS & 110-BIS: Salvataggio BOM con transizione automatica create -> edit nello stesso pannello
+  // FASE 90, 105-BIS, 110-BIS & 121: Salvataggio BOM con merge non distruttivo e sincronia padre
   const handleBOMSaved = useCallback(
     (refresh?: boolean, updatedArticle?: Article, resolvedMaterials?: RawMaterial[]) => {
       if (updatedArticle) {
+        const mergedArticle: Article = {
+          ...(currentArticle || ({} as Article)),
+          ...updatedArticle,
+        };
         const mergedMatsMap = new Map<string, RawMaterial>();
         (masterData?.materials || []).forEach((m) => {
           if (m?.code) mergedMatsMap.set(m.code.trim().toUpperCase(), m);
@@ -283,33 +297,34 @@ export function QuickArticleEditDrawer({
         });
 
         const nextMasterData: ArticleMasterData = {
-          article: updatedArticle,
-          workCycles: masterData?.workCycles?.length ? masterData.workCycles : initialWorkCycles,
-          phaseTemplates: masterData?.phaseTemplates?.length ? masterData.phaseTemplates : initialPhaseTemplates,
-          globalSettings: masterData?.globalSettings ?? initialGlobalSettings,
+          article: mergedArticle,
+          workCycles: masterData?.workCycles?.length ? masterData.workCycles : workCycles,
+          departments: masterData?.departments?.length ? masterData.departments : effectiveDepartments,
+          phaseTemplates: masterData?.phaseTemplates?.length ? masterData.phaseTemplates : phaseTemplates,
+          globalSettings: masterData?.globalSettings ?? globalSettings,
           materials: Array.from(mergedMatsMap.values()),
         };
 
-        const newKey = (updatedArticle.code || updatedArticle.id || '').trim().toUpperCase();
+        const newKey = (mergedArticle.code || mergedArticle.id || '').trim().toUpperCase();
         if (newKey) {
           quickArticleCache.set(newKey, nextMasterData);
         }
 
         if (isCreateModePending) {
-          setCreatedArticle(updatedArticle);
+          setCreatedArticle(mergedArticle);
         } else {
           mutateArticle(nextMasterData);
         }
 
         setHasSavedAny(true);
-        onArticleUpdated?.(updatedArticle);
+        onArticleUpdated?.(mergedArticle);
       } else if (refresh) {
         setHasSavedAny(true);
       } else {
         handleClose();
       }
     },
-    [masterData, isCreateModePending, mutateArticle, initialWorkCycles, initialPhaseTemplates, initialGlobalSettings, onArticleUpdated, handleClose]
+    [currentArticle, masterData, isCreateModePending, mutateArticle, workCycles, effectiveDepartments, phaseTemplates, globalSettings, onArticleUpdated, handleClose]
   );
 
   if (!isOpen) return null;
@@ -338,13 +353,13 @@ export function QuickArticleEditDrawer({
                       {cleanCode || 'N/D'}
                     </Badge>
                   )}
-                  {currentArticle && getArticleDefaultDepartment(currentArticle, departments) && (
+                  {currentArticle && getArticleDefaultDepartment(currentArticle, effectiveDepartments) && (
                     <Badge
                       variant="secondary"
                       className="font-mono text-xs px-2 py-0.5"
                       title="Reparto di appartenenza predefinito"
                     >
-                      Rep: {getArticleDefaultDepartment(currentArticle, departments)}
+                      Rep: {getArticleDefaultDepartment(currentArticle, effectiveDepartments)}
                     </Badge>
                   )}
                 </SheetTitle>
@@ -421,7 +436,7 @@ export function QuickArticleEditDrawer({
                     embedded
                     isOpen={isOpen}
                     article={currentArticle}
-                    departments={departments}
+                    departments={effectiveDepartments}
                     phaseTemplates={phaseTemplates}
                     workCycles={workCycles}
                     onClose={handleTimesSaved}
@@ -437,7 +452,7 @@ export function QuickArticleEditDrawer({
                     embedded
                     isOpen={isOpen}
                     article={currentArticle}
-                    departments={departments}
+                    departments={effectiveDepartments}
                     workCycles={workCycles}
                     globalSettings={globalSettings}
                     preloadedMaterials={preloadedMaterials}

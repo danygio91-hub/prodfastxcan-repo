@@ -29,9 +29,13 @@ import { Card, CardContent } from '@/components/ui/card';
 import {
     NO_DEPARTMENT_VALUE,
     buildDepartmentOptions,
-    getArticleDefaultDepartment,
     normalizeDepartmentCode,
 } from '@/lib/department-utils';
+import {
+    NO_CYCLE_VALUE,
+    isValidRadixSelectChange,
+    mapArticleToQuickEditForm,
+} from '@/lib/article-quick-edit-utils';
 
 interface ArticleTimesDialogProps {
     isOpen: boolean;
@@ -74,11 +78,14 @@ export default function ArticleTimesDialog({ isOpen, onClose, article, phaseTemp
     const [isUpdating, setIsUpdating] = useState(false);
     const [workCycles, setWorkCycles] = useState<WorkCycle[]>(initialWorkCycles || []);
     const [availableDepartments, setAvailableDepartments] = useState<Department[]>(initialDepartments || []);
+    const [cyclesReady, setCyclesReady] = useState<boolean>(Boolean(initialWorkCycles && initialWorkCycles.length > 0));
+    const [departmentsReady, setDepartmentsReady] = useState<boolean>(Boolean(initialDepartments && initialDepartments.length > 0));
+    const [hydrationVersion, setHydrationVersion] = useState<number>(0);
     const deptTouchedRef = useRef(false);
 
     const [activeView, setActiveView] = useState<'default' | 'secondary'>('default');
-    const [primaryCycleId, setPrimaryCycleId] = useState<string>('manual');
-    const [secondaryCycleId, setSecondaryCycleId] = useState<string>('manual');
+    const [primaryCycleId, setPrimaryCycleId] = useState<string>(NO_CYCLE_VALUE);
+    const [secondaryCycleId, setSecondaryCycleId] = useState<string>(NO_CYCLE_VALUE);
     const [defaultDepartmentId, setDefaultDepartmentId] = useState<string>('');
     const [expectedTotalDefault, setExpectedTotalDefault] = useState<number | string>("");
     const [expectedTotalSecondary, setExpectedTotalSecondary] = useState<number | string>("");
@@ -92,133 +99,140 @@ export default function ArticleTimesDialog({ isOpen, onClose, article, phaseTemp
 
     const articleIdentity = article?.id || article?.code || '';
 
-    // FASE 90 (1): Pulizia esplicita dello stato locale quando cambia l'ID dell'articolo
+    // FASE 90 & FASE 121: Pulizia stato locale al cambio articolo
     useEffect(() => {
         setIsPending(false);
         setIsUpdating(false);
         setActiveView('default');
+        setHydrationVersion(0);
         deptTouchedRef.current = false;
-        setPrimaryCycleId(article?.workCycleId || 'manual');
-        setSecondaryCycleId(article?.secondaryWorkCycleId || 'manual');
-        setDefaultDepartmentId(getArticleDefaultDepartment(article, availableDepartments));
-        setExpectedTotalDefault(article?.expectedMinutesDefault || "");
-        setExpectedTotalSecondary(article?.expectedMinutesSecondary || "");
-        setLocalPhaseTimesDefault({});
-        setLocalPhaseTimesSecondary({});
     }, [articleIdentity]);
 
+    // Caricamento reparti (con stato esplicito di prontezza)
     useEffect(() => {
         if (!isOpen) return;
 
         let isCancelled = false;
         if (initialDepartments && initialDepartments.length > 0) {
             setAvailableDepartments(initialDepartments);
-            if (!deptTouchedRef.current) {
-                setDefaultDepartmentId(getArticleDefaultDepartment(article, initialDepartments));
-            }
+            setDepartmentsReady(true);
         } else {
+            setDepartmentsReady(false);
             getDepartments()
                 .then((depts) => {
-                    if (isCancelled) return;
-                    setAvailableDepartments(depts);
-                    if (!deptTouchedRef.current) {
-                        setDefaultDepartmentId(getArticleDefaultDepartment(article, depts));
-                    }
+                    if (!isCancelled) setAvailableDepartments(depts);
                 })
-                .catch(() => {});
+                .catch(() => {})
+                .finally(() => {
+                    if (!isCancelled) setDepartmentsReady(true);
+                });
         }
         return () => {
             isCancelled = true;
         };
-    }, [isOpen, article, initialDepartments]);
+    }, [isOpen, initialDepartments]);
 
+    // Caricamento cicli (con stato esplicito di prontezza)
     useEffect(() => {
         if (!isOpen) return;
 
         let isCancelled = false;
-
-        const populateFromCycles = (cycles: WorkCycle[]) => {
-            if (isCancelled) return;
-            setWorkCycles(cycles);
-            if (article) {
-                const primaryId = article.workCycleId || 'manual';
-                const secondaryId = article.secondaryWorkCycleId || 'manual';
-
-                setPrimaryCycleId(primaryId);
-                setSecondaryCycleId(secondaryId);
-                setExpectedTotalDefault(article.expectedMinutesDefault || "");
-                setExpectedTotalSecondary(article.expectedMinutesSecondary || "");
-                
-                const roundTo3 = (v: any) => {
-                    const parsed = parseFloat(v);
-                    if (isNaN(parsed)) return "";
-                    return (Math.round(parsed * 1000) / 1000).toString();
-                };
-
-                const prepareInitialTimes = (obj: Record<string, ArticlePhaseTime>) => {
-                    const res: Record<string, ArticlePhaseTime> = {};
-                    Object.keys(obj).forEach(key => {
-                        res[key] = {
-                            ...obj[key],
-                            expectedMinutesPerPiece: obj[key].expectedMinutesPerPiece !== undefined ? roundTo3(obj[key].expectedMinutesPerPiece) as any : ""
-                        };
-                    });
-                    return res;
-                };
-
-                let initialDefault = prepareInitialTimes(article.phaseTimes || {});
-                let initialSecondary = prepareInitialTimes(article.phaseTimesSecondary || {});
-
-                // Auto-populate from historicalTimes
-                if (article.historicalTimes?.averagePhaseTimes) {
-                    const historicalUpdates: Record<string, number> = {};
-                    article.historicalTimes.averagePhaseTimes.forEach((rptPhase: any) => {
-                        const template = phaseTemplates.find(t => t.name.trim().toUpperCase() === rptPhase.name.trim().toUpperCase());
-                        if (template) {
-                            historicalUpdates[template.id] = rptPhase.averageMinutesPerPiece;
-                        }
-                    });
-
-                    const applyHistorical = (phaseTimesObj: Record<string, ArticlePhaseTime>) => {
-                        const newObj = { ...phaseTimesObj };
-                        Object.keys(historicalUpdates).forEach(templateId => {
-                            const existingExpected = newObj[templateId]?.expectedMinutesPerPiece;
-                            newObj[templateId] = {
-                                ...(newObj[templateId] || { expectedMinutesPerPiece: "", enabled: true }),
-                                detectedMinutesPerPiece: historicalUpdates[templateId],
-                                expectedMinutesPerPiece: existingExpected !== undefined && existingExpected !== null ? existingExpected : "" as any
-                            };
-                        });
-                        return newObj;
-                    };
-
-                    initialDefault = applyHistorical(initialDefault);
-                    initialSecondary = applyHistorical(initialSecondary);
-                }
-
-                // Apply standard phases of the cycles if they are assigned, preserving existing times/targets
-                if (primaryId !== 'manual') {
-                    initialDefault = applyCyclePhases(primaryId, cycles, initialDefault, phaseTemplates);
-                }
-                if (secondaryId !== 'manual') {
-                    initialSecondary = applyCyclePhases(secondaryId, cycles, initialSecondary, phaseTemplates);
-                }
-
-                setLocalPhaseTimesDefault(initialDefault);
-                setLocalPhaseTimesSecondary(initialSecondary);
-            }
-        };
-
         if (initialWorkCycles && initialWorkCycles.length > 0) {
-            populateFromCycles(initialWorkCycles);
+            setWorkCycles(initialWorkCycles);
+            setCyclesReady(true);
         } else {
-            getWorkCycles().then(populateFromCycles).catch(() => {});
+            setCyclesReady(false);
+            getWorkCycles()
+                .then((cycles) => {
+                    if (!isCancelled) setWorkCycles(cycles);
+                })
+                .catch(() => {})
+                .finally(() => {
+                    if (!isCancelled) setCyclesReady(true);
+                });
         }
-
         return () => {
             isCancelled = true;
         };
-    }, [isOpen, article, phaseTemplates, initialWorkCycles]);
+    }, [isOpen, initialWorkCycles]);
+
+    // FASE 121: Idratazione unificata SOLO dopo che sia cicli sia reparti sono pronti
+    useEffect(() => {
+        if (!isOpen || !cyclesReady || !departmentsReady || !article) return;
+
+        const mapped = mapArticleToQuickEditForm(article, workCycles, availableDepartments);
+        const primaryId = mapped.workCycleId;
+        const secondaryId = mapped.secondaryWorkCycleId;
+
+        setPrimaryCycleId(primaryId);
+        setSecondaryCycleId(secondaryId);
+        if (!deptTouchedRef.current) {
+            setDefaultDepartmentId(mapped.defaultDepartmentId);
+        }
+        setExpectedTotalDefault(mapped.expectedMinutesDefault);
+        setExpectedTotalSecondary(mapped.expectedMinutesSecondary);
+
+        const roundTo3 = (v: any) => {
+            const parsed = parseFloat(v);
+            if (isNaN(parsed)) return "";
+            return (Math.round(parsed * 1000) / 1000).toString();
+        };
+
+        const prepareInitialTimes = (obj: Record<string, ArticlePhaseTime>) => {
+            const res: Record<string, ArticlePhaseTime> = {};
+            Object.keys(obj).forEach(key => {
+                res[key] = {
+                    ...obj[key],
+                    expectedMinutesPerPiece: obj[key].expectedMinutesPerPiece !== undefined ? roundTo3(obj[key].expectedMinutesPerPiece) as any : ""
+                };
+            });
+            return res;
+        };
+
+        let initialDefault = prepareInitialTimes(article.phaseTimes || {});
+        let initialSecondary = prepareInitialTimes(article.phaseTimesSecondary || {});
+
+        // Auto-populate from historicalTimes
+        if (article.historicalTimes?.averagePhaseTimes) {
+            const historicalUpdates: Record<string, number> = {};
+            article.historicalTimes.averagePhaseTimes.forEach((rptPhase: any) => {
+                const template = phaseTemplates.find(t => t.name.trim().toUpperCase() === rptPhase.name.trim().toUpperCase());
+                if (template) {
+                    historicalUpdates[template.id] = rptPhase.averageMinutesPerPiece;
+                }
+            });
+
+            const applyHistorical = (phaseTimesObj: Record<string, ArticlePhaseTime>) => {
+                const newObj = { ...phaseTimesObj };
+                Object.keys(historicalUpdates).forEach(templateId => {
+                    const existingExpected = newObj[templateId]?.expectedMinutesPerPiece;
+                    newObj[templateId] = {
+                        ...(newObj[templateId] || { expectedMinutesPerPiece: "", enabled: true }),
+                        detectedMinutesPerPiece: historicalUpdates[templateId],
+                        expectedMinutesPerPiece: existingExpected !== undefined && existingExpected !== null ? existingExpected : "" as any
+                    };
+                });
+                return newObj;
+            };
+
+            initialDefault = applyHistorical(initialDefault);
+            initialSecondary = applyHistorical(initialSecondary);
+        }
+
+        // Apply standard phases of the cycles if they are assigned, preserving existing times/targets
+        if (primaryId !== NO_CYCLE_VALUE) {
+            initialDefault = applyCyclePhases(primaryId, workCycles, initialDefault, phaseTemplates);
+        }
+        if (secondaryId !== NO_CYCLE_VALUE) {
+            initialSecondary = applyCyclePhases(secondaryId, workCycles, initialSecondary, phaseTemplates);
+        }
+
+        setLocalPhaseTimesDefault(initialDefault);
+        setLocalPhaseTimesSecondary(initialSecondary);
+        setHydrationVersion((v) => v + 1);
+    }, [isOpen, cyclesReady, departmentsReady, article, workCycles, availableDepartments, phaseTemplates]);
+
+    const isHydrating = isOpen && (!cyclesReady || !departmentsReady || (Boolean(article) && hydrationVersion === 0));
 
     const currentPhaseTimes = activeView === 'default' ? localPhaseTimesDefault : localPhaseTimesSecondary;
 
@@ -385,7 +399,7 @@ export default function ArticleTimesDialog({ isOpen, onClose, article, phaseTemp
     };
 
     const handleSave = async () => {
-        if (!article || isPending) return;
+        if (!article || isPending || isHydrating) return;
         setIsPending(true);
 
         const parseTimes = (obj: Record<string, ArticlePhaseTime>) => {
@@ -429,10 +443,13 @@ export default function ArticleTimesDialog({ isOpen, onClose, article, phaseTemp
             const result = await saveArticleStandardTimes(article.id, data);
             toast({ title: result.success ? "Successo" : "Errore", description: result.message, variant: result.success ? "default" : "destructive" });
             if (result.success) {
+                deptTouchedRef.current = false;
                 const updatedArticle: Article = {
                     ...article,
+                    ...(result.article || {}),
                     ...data,
-                    code: article.code || article.id,
+                    id: result.article?.id || article.id,
+                    code: result.article?.code || article.code || article.id,
                 };
                 onClose(true, updatedArticle);
             }
@@ -473,8 +490,11 @@ export default function ArticleTimesDialog({ isOpen, onClose, article, phaseTemp
                                 <div className="space-y-2">
                                     <Label className="text-xs font-bold uppercase text-muted-foreground">Reparto di Appartenenza (Predefinito)</Label>
                                     <Select
+                                        key={`times-dept-${hydrationVersion}-${departmentOptions.length}`}
+                                        disabled={isHydrating}
                                         value={defaultDepartmentId || NO_DEPARTMENT_VALUE}
                                         onValueChange={(val) => {
+                                            if (!isValidRadixSelectChange(val)) return;
                                             deptTouchedRef.current = true;
                                             setDefaultDepartmentId(val === NO_DEPARTMENT_VALUE ? '' : val);
                                         }}
@@ -494,10 +514,18 @@ export default function ArticleTimesDialog({ isOpen, onClose, article, phaseTemp
                                 </div>
                                 <div className="space-y-2">
                                     <Label className="text-xs font-bold uppercase text-muted-foreground">Ciclo Applicato</Label>
-                                    <Select onValueChange={(v) => handleCycleChange(v, activeView)} value={activeView === 'default' ? primaryCycleId : secondaryCycleId}>
+                                    <Select
+                                        key={`times-cycle-${activeView}-${hydrationVersion}-${workCycles.length}`}
+                                        disabled={isHydrating}
+                                        onValueChange={(v) => {
+                                            if (!isValidRadixSelectChange(v)) return;
+                                            handleCycleChange(v, activeView);
+                                        }}
+                                        value={(activeView === 'default' ? primaryCycleId : secondaryCycleId) || NO_CYCLE_VALUE}
+                                    >
                                         <SelectTrigger className="w-full h-9 text-xs"><SelectValue placeholder="Seleziona..." /></SelectTrigger>
                                         <SelectContent>
-                                            <SelectItem value="manual">Manuale</SelectItem>
+                                            <SelectItem value={NO_CYCLE_VALUE}>Manuale</SelectItem>
                                             {workCycles.map(c => <SelectItem key={c.id} value={c.id}>{c.name}</SelectItem>)}
                                         </SelectContent>
                                     </Select>
@@ -616,7 +644,10 @@ export default function ArticleTimesDialog({ isOpen, onClose, article, phaseTemp
 
             <div className="p-4 border-t bg-muted/20 flex items-center justify-end gap-2">
                 <Button variant="outline" onClick={() => onClose()}>Annulla</Button>
-                <Button onClick={handleSave} disabled={isPending}>{isPending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Save className="mr-2 h-4 w-4" />}Salva</Button>
+                <Button onClick={handleSave} disabled={isPending || isHydrating}>
+                    {isPending || isHydrating ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Save className="mr-2 h-4 w-4" />}
+                    {isHydrating ? 'Caricamento...' : 'Salva'}
+                </Button>
             </div>
         </div>
     );

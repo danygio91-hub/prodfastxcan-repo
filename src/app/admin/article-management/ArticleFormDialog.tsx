@@ -38,9 +38,13 @@ import { calculateBOMRequirement } from '@/lib/inventory-utils';
 import {
   NO_DEPARTMENT_VALUE,
   buildDepartmentOptions,
-  getArticleDefaultDepartment,
-  normalizeDepartmentCode,
 } from '@/lib/department-utils';
+import {
+  NO_CYCLE_VALUE,
+  isValidRadixSelectChange,
+  mapArticleToQuickEditForm,
+  resolveArticleRoutingFieldsForSave,
+} from '@/lib/article-quick-edit-utils';
 import { optionalCutLengthMmSchema, optionalScrapPercentageSchema } from '@/lib/bom-import-utils';
 
 const bomItemSchema = z.object({
@@ -106,27 +110,52 @@ export default function ArticleFormDialog({
   const [availableWorkCycles, setAvailableWorkCycles] = useState<WorkCycle[]>(initialWorkCycles || []);
   const [availableDepartments, setAvailableDepartments] = useState<Department[]>(initialDepartments || []);
   const [globalSettings, setGlobalSettings] = useState<GlobalSettings | null>(initialGlobalSettings || null);
+  const [cyclesReady, setCyclesReady] = useState<boolean>(Boolean(initialWorkCycles && initialWorkCycles.length > 0));
+  const [departmentsReady, setDepartmentsReady] = useState<boolean>(Boolean(initialDepartments && initialDepartments.length > 0));
+  const [hydrationVersion, setHydrationVersion] = useState<number>(0);
+  const [hydratedFingerprint, setHydratedFingerprint] = useState<string>('');
 
   // Load initial materials, work cycles, departments and global settings
   useEffect(() => {
     if (!isOpen) return;
+    let isCancelled = false;
 
     if (initialWorkCycles && initialWorkCycles.length > 0) {
       setAvailableWorkCycles(initialWorkCycles);
+      setCyclesReady(true);
     } else {
-      getWorkCycles().then(setAvailableWorkCycles);
+      setCyclesReady(false);
+      getWorkCycles()
+        .then((cycles) => {
+          if (!isCancelled) setAvailableWorkCycles(cycles);
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (!isCancelled) setCyclesReady(true);
+        });
     }
 
     if (initialDepartments && initialDepartments.length > 0) {
       setAvailableDepartments(initialDepartments);
+      setDepartmentsReady(true);
     } else {
-      getDepartments().then(setAvailableDepartments).catch(() => { });
+      setDepartmentsReady(false);
+      getDepartments()
+        .then((depts) => {
+          if (!isCancelled) setAvailableDepartments(depts);
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (!isCancelled) setDepartmentsReady(true);
+        });
     }
 
     if (initialGlobalSettings) {
       setGlobalSettings(initialGlobalSettings);
     } else {
-      getGlobalSettings().then(setGlobalSettings);
+      getGlobalSettings().then((s) => {
+        if (!isCancelled) setGlobalSettings(s);
+      }).catch(() => {});
     }
 
     const preloadedSet = new Set<string>();
@@ -153,6 +182,7 @@ export default function ArticleFormDialog({
       );
       if (missingCodes.length > 0) {
         getMaterialsByCodes(missingCodes).then((mats) => {
+          if (isCancelled) return;
           setMaterialCache((prev) => {
             const newC = { ...prev };
             mats.forEach((m) => {
@@ -160,9 +190,13 @@ export default function ArticleFormDialog({
             });
             return newC;
           });
-        });
+        }).catch(() => {});
       }
     }
+
+    return () => {
+      isCancelled = true;
+    };
   }, [isOpen, article, initialWorkCycles, initialDepartments, initialGlobalSettings, preloadedMaterials]);
 
   const handleSearch = (term: string) => {
@@ -196,8 +230,8 @@ export default function ArticleFormDialog({
       code: '',
       defaultDepartmentId: '',
       billOfMaterials: [],
-      workCycleId: '',
-      secondaryWorkCycleId: '',
+      workCycleId: NO_CYCLE_VALUE,
+      secondaryWorkCycleId: NO_CYCLE_VALUE,
       technicalNotes: '',
       technicalDrawingUrl: '',
     },
@@ -215,6 +249,28 @@ export default function ArticleFormDialog({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const articleIdentity = article?.id || article?.code || '';
+  const expectedFingerprint = React.useMemo(() => {
+    if (!isOpen) return '';
+    if (!article) return `new|${availableWorkCycles.length}|${availableDepartments.length}`;
+    return [
+      article.id || '',
+      article.code || '',
+      article.defaultDepartmentId ?? '',
+      article.defaultDepartmentCode ?? '',
+      article.department ?? '',
+      article.workCycleId ?? '',
+      article.secondaryWorkCycleId ?? '',
+      article.technicalNotes ?? '',
+      article.technicalDrawingUrl ?? '',
+      article.packagingType ?? '',
+      article.packingInstructions ?? '',
+      String(article.unitWeightKg ?? 0),
+      String(article.packagingTareWeightKg ?? 0),
+      JSON.stringify(article.billOfMaterials || []),
+      String(availableWorkCycles.length),
+      String(availableDepartments.length),
+    ].join('|');
+  }, [isOpen, article, availableWorkCycles.length, availableDepartments.length]);
 
   useEffect(() => {
     setIsPending(false);
@@ -224,53 +280,60 @@ export default function ArticleFormDialog({
     setUploadedFileName('');
   }, [articleIdentity]);
 
+  // FASE 121: Idrata il form SOLO dopo che sia l'articolo sia cicli e reparti sono pronti
   useEffect(() => {
-    if (isOpen) {
-      setUploadedFileName('');
-      if (article) {
-        const resolvedDept = getArticleDefaultDepartment(article, availableDepartments);
-        form.reset({
-          id: article.id,
-          code: article.code,
-          defaultDepartmentId: resolvedDept,
-          billOfMaterials: article.billOfMaterials || [],
-          workCycleId: article.workCycleId || '',
-          secondaryWorkCycleId: article.secondaryWorkCycleId || '',
-          technicalNotes: article.technicalNotes || '',
-          technicalDrawingUrl: article.technicalDrawingUrl || '',
-          packagingType: article.packagingType || '',
-          packingInstructions: article.packingInstructions || '',
-          unitWeightKg: article.unitWeightKg || 0,
-          packagingTareWeightKg: article.packagingTareWeightKg || 0,
-        });
-      } else {
-        const defaultBOM = Array(5).fill({ component: '', unit: 'n', quantity: 1, lunghezzaTaglioMm: undefined, note: '' });
-        form.reset({
-          id: undefined,
-          code: '',
-          defaultDepartmentId: '',
-          billOfMaterials: defaultBOM,
-          workCycleId: '',
-          secondaryWorkCycleId: '',
-          technicalNotes: '',
-          technicalDrawingUrl: '',
-          packagingType: '',
-          packingInstructions: '',
-          unitWeightKg: 0,
-          packagingTareWeightKg: 0,
-        });
-      }
+    if (!isOpen) {
+      setHydratedFingerprint('');
+      return;
     }
-  }, [article, form, isOpen]);
+    if (!cyclesReady || !departmentsReady) return;
+    if (hydratedFingerprint === expectedFingerprint) return;
 
-  useEffect(() => {
-    if (isOpen && article && availableDepartments.length > 0 && !form.formState.dirtyFields.defaultDepartmentId) {
-      const resolvedDept = getArticleDefaultDepartment(article, availableDepartments);
-      if (resolvedDept && resolvedDept !== form.getValues('defaultDepartmentId')) {
-        form.setValue('defaultDepartmentId', resolvedDept, { shouldDirty: false });
-      }
+    setUploadedFileName('');
+    if (article) {
+      const mapped = mapArticleToQuickEditForm(article, availableWorkCycles, availableDepartments);
+      form.reset({
+        id: mapped.id,
+        code: mapped.code,
+        defaultDepartmentId: mapped.defaultDepartmentId,
+        billOfMaterials: mapped.billOfMaterials,
+        workCycleId: mapped.workCycleId,
+        secondaryWorkCycleId: mapped.secondaryWorkCycleId,
+        technicalNotes: mapped.technicalNotes,
+        technicalDrawingUrl: mapped.technicalDrawingUrl,
+        packagingType: mapped.packagingType,
+        packingInstructions: mapped.packingInstructions,
+        unitWeightKg: mapped.unitWeightKg,
+        packagingTareWeightKg: mapped.packagingTareWeightKg,
+      });
+    } else {
+      const defaultBOM = Array.from({ length: 5 }, () => ({
+        component: '',
+        unit: 'n' as const,
+        quantity: 1,
+        lunghezzaTaglioMm: undefined,
+        note: '',
+      }));
+      form.reset({
+        id: undefined,
+        code: '',
+        defaultDepartmentId: '',
+        billOfMaterials: defaultBOM,
+        workCycleId: NO_CYCLE_VALUE,
+        secondaryWorkCycleId: NO_CYCLE_VALUE,
+        technicalNotes: '',
+        technicalDrawingUrl: '',
+        packagingType: '',
+        packingInstructions: '',
+        unitWeightKg: 0,
+        packagingTareWeightKg: 0,
+      });
     }
-  }, [isOpen, article, availableDepartments, form]);
+    setHydratedFingerprint(expectedFingerprint);
+    setHydrationVersion((v) => v + 1);
+  }, [isOpen, cyclesReady, departmentsReady, expectedFingerprint, hydratedFingerprint, article, availableWorkCycles, availableDepartments, form]);
+
+  const isHydrating = isOpen && (!cyclesReady || !departmentsReady || hydratedFingerprint !== expectedFingerprint);
 
   const handleDrawingFileUpload = async (file: File) => {
     const allowedTypes = ['image/png', 'image/jpeg', 'application/pdf'];
@@ -394,10 +457,22 @@ export default function ArticleFormDialog({
   };
 
   const onSubmit = async (data: ArticleFormValues) => {
-    if (isPending) return;
+    if (isPending || isHydrating) return;
     setIsPending(true);
     try {
-      const normalizedDept = normalizeDepartmentCode(data.defaultDepartmentId, availableDepartments);
+      const routingFields = resolveArticleRoutingFieldsForSave({
+        formDepartment: data.defaultDepartmentId,
+        formWorkCycleId: data.workCycleId,
+        formSecondaryWorkCycleId: data.secondaryWorkCycleId,
+        sourceArticle: article,
+        availableCycles: availableWorkCycles,
+        availableDepartments,
+        dirtyFields: {
+          defaultDepartmentId: Boolean(form.formState.dirtyFields.defaultDepartmentId),
+          workCycleId: Boolean(form.formState.dirtyFields.workCycleId),
+          secondaryWorkCycleId: Boolean(form.formState.dirtyFields.secondaryWorkCycleId),
+        },
+      });
       const nonEmptyRows = (data.billOfMaterials || []).filter(
         (item) => item.component && item.component.trim() !== ''
       );
@@ -426,9 +501,12 @@ export default function ArticleFormDialog({
       // Filter out empty rows and ensure codes are uppercase before sending to server
       const filteredData = {
         ...data,
-        defaultDepartmentId: normalizedDept || null,
-        defaultDepartmentCode: normalizedDept || null,
-        department: normalizedDept || '',
+        id: article?.id || data.id,
+        defaultDepartmentId: routingFields.defaultDepartmentId,
+        defaultDepartmentCode: routingFields.defaultDepartmentCode,
+        department: routingFields.department,
+        workCycleId: routingFields.workCycleId,
+        secondaryWorkCycleId: routingFields.secondaryWorkCycleId,
         billOfMaterials: nonEmptyRows.map((item) => {
           const compCode = (item.component || '').trim().toUpperCase();
           const material = effectiveMaterialCache[compCode];
@@ -463,17 +541,18 @@ export default function ArticleFormDialog({
         variant: result.success ? "default" : "destructive",
       });
       if (result.success) {
-        const docId = (data.code || '').toUpperCase();
+        const canonicalCode = (data.code || '').toUpperCase().trim();
         const updatedArticle: Article = {
-          ...(article || {} as Article),
-          id: docId,
-          code: docId,
-          defaultDepartmentId: normalizedDept || null,
-          defaultDepartmentCode: normalizedDept || null,
-          department: normalizedDept || '',
+          ...(article || ({} as Article)),
+          ...(result.article || {}),
+          id: result.article?.id || article?.id || canonicalCode,
+          code: result.article?.code || canonicalCode,
+          defaultDepartmentId: routingFields.defaultDepartmentId,
+          defaultDepartmentCode: routingFields.defaultDepartmentCode,
+          department: routingFields.department,
           billOfMaterials: (filteredData.billOfMaterials || []) as Article['billOfMaterials'],
-          workCycleId: filteredData.workCycleId,
-          secondaryWorkCycleId: filteredData.secondaryWorkCycleId,
+          workCycleId: routingFields.workCycleId,
+          secondaryWorkCycleId: routingFields.secondaryWorkCycleId,
           technicalNotes: filteredData.technicalNotes || '',
           technicalDrawingUrl: filteredData.technicalDrawingUrl || '',
           packagingType: data.packagingType,
@@ -539,7 +618,12 @@ export default function ArticleFormDialog({
                   <FormItem>
                     <FormLabel>Reparto di Appartenenza (Predefinito)</FormLabel>
                     <Select
-                      onValueChange={(val) => field.onChange(val === NO_DEPARTMENT_VALUE ? '' : val)}
+                      key={`bom-dept-${hydrationVersion}-${departmentOptions.length}`}
+                      disabled={isHydrating}
+                      onValueChange={(val) => {
+                        if (!isValidRadixSelectChange(val)) return;
+                        field.onChange(val === NO_DEPARTMENT_VALUE ? '' : val);
+                      }}
                       value={field.value || NO_DEPARTMENT_VALUE}
                     >
                       <FormControl>
@@ -568,14 +652,22 @@ export default function ArticleFormDialog({
                 render={({ field }) => (
                   <FormItem>
                     <FormLabel>Ciclo Predefinito (Opzionale)</FormLabel>
-                    <Select onValueChange={field.onChange} value={field.value}>
+                    <Select
+                      key={`bom-cycle1-${hydrationVersion}-${availableWorkCycles.length}`}
+                      disabled={isHydrating}
+                      onValueChange={(val) => {
+                        if (!isValidRadixSelectChange(val)) return;
+                        field.onChange(val);
+                      }}
+                      value={field.value || NO_CYCLE_VALUE}
+                    >
                       <FormControl>
                         <SelectTrigger>
                           <SelectValue placeholder="Seleziona ciclo..." />
                         </SelectTrigger>
                       </FormControl>
                       <SelectContent>
-                        <SelectItem value="manual">Nessun ciclo (Manuale)</SelectItem>
+                        <SelectItem value={NO_CYCLE_VALUE}>Nessun ciclo (Manuale)</SelectItem>
                         {availableWorkCycles.map(c => (
                           <SelectItem key={c.id} value={c.id}>{c.name}</SelectItem>
                         ))}
@@ -591,14 +683,22 @@ export default function ArticleFormDialog({
                 render={({ field }) => (
                   <FormItem>
                     <FormLabel>Ciclo Secondario (Opzionale)</FormLabel>
-                    <Select onValueChange={field.onChange} value={field.value}>
+                    <Select
+                      key={`bom-cycle2-${hydrationVersion}-${availableWorkCycles.length}`}
+                      disabled={isHydrating}
+                      onValueChange={(val) => {
+                        if (!isValidRadixSelectChange(val)) return;
+                        field.onChange(val);
+                      }}
+                      value={field.value || NO_CYCLE_VALUE}
+                    >
                       <FormControl>
                         <SelectTrigger>
                           <SelectValue placeholder="Seleziona ciclo..." />
                         </SelectTrigger>
                       </FormControl>
                       <SelectContent>
-                        <SelectItem value="manual">Nessun ciclo (Manuale)</SelectItem>
+                        <SelectItem value={NO_CYCLE_VALUE}>Nessun ciclo (Manuale)</SelectItem>
                         {availableWorkCycles.map(c => (
                           <SelectItem key={c.id} value={c.id}>{c.name}</SelectItem>
                         ))}
@@ -1058,9 +1158,9 @@ export default function ArticleFormDialog({
 
           <DialogFooter className="p-4 border-t sticky bottom-0 bg-background">
             <Button type="button" variant="outline" onClick={() => onClose()}>Annulla</Button>
-            <Button type="submit" disabled={isPending}>
-              {isPending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Save className="mr-2 h-4 w-4" />}
-              Salva Distinta Base
+            <Button type="submit" disabled={isPending || isHydrating}>
+              {isPending || isHydrating ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Save className="mr-2 h-4 w-4" />}
+              {isHydrating ? 'Caricamento...' : 'Salva Distinta Base'}
             </Button>
           </DialogFooter>
         </form>

@@ -4,7 +4,7 @@
 import { revalidatePath } from 'next/cache';
 import { adminDb } from '@/lib/firebase-admin';
 import * as admin from 'firebase-admin';
-import type { Article, ArticlePhaseTime, WorkCycle, RawMaterial, JobOrder } from '@/types';
+import type { Article, ArticlePhaseTime, Department, WorkCycle, RawMaterial, JobOrder } from '@/types';
 import * as z from 'zod';
 import { syncJobBOMItems } from '@/lib/inventory-utils';
 import { getGlobalSettings } from '@/lib/settings-actions';
@@ -117,7 +117,7 @@ export async function getArticles(searchTerm?: string, lastCode?: string, limitC
     return JSON.parse(JSON.stringify(articles));
 }
 
-export async function saveArticle(data: any): Promise<{ success: boolean; message: string; }> {
+export async function saveArticle(data: any): Promise<{ success: boolean; message: string; article?: Article }> {
     try {
         // Filter out empty components before validation to allow partial forms and ensure uppercase
         if (data.billOfMaterials && Array.isArray(data.billOfMaterials)) {
@@ -163,7 +163,30 @@ export async function saveArticle(data: any): Promise<{ success: boolean; messag
             return { success: false, message: `Componenti non trovati in anagrafica: ${invalid.map(i => i.component).join(', ')}` };
         }
 
-        const docId = code.toUpperCase();
+        const canonicalCode = code.toUpperCase().trim();
+        // FASE 121: Risolve l'ID documento canonico esistente (evita duplicazione su articoli con ID diverso da code)
+        let docId = canonicalCode;
+        const requestedId = typeof data.id === 'string' ? data.id.trim() : '';
+        if (requestedId && requestedId !== canonicalCode) {
+            const reqSnap = await adminDb.collection('articles').doc(requestedId).get();
+            if (reqSnap.exists) {
+                docId = reqSnap.id;
+            }
+        }
+        if (docId === canonicalCode) {
+            const canonicalSnap = await adminDb.collection('articles').doc(canonicalCode).get();
+            if (!canonicalSnap.exists) {
+                const byCodeSnap = await adminDb
+                    .collection('articles')
+                    .where('code', '==', canonicalCode)
+                    .limit(1)
+                    .get();
+                if (!byCodeSnap.empty) {
+                    docId = byCodeSnap.docs[0].id;
+                }
+            }
+        }
+
         const globalSettings = await getGlobalSettings();
         const normalizedBillOfMaterials = billOfMaterials.map((item) => {
             const compUpper = item.component.toUpperCase().trim();
@@ -192,7 +215,7 @@ export async function saveArticle(data: any): Promise<{ success: boolean; messag
         // Build articleData carefully to avoid undefined values
         const articleData: any = {
             id: docId,
-            code: docId,
+            code: canonicalCode,
             billOfMaterials: normalizedBillOfMaterials,
             technicalNotes: technicalNotes ?? '',
             technicalDrawingUrl: technicalDrawingUrl ?? '',
@@ -221,6 +244,10 @@ export async function saveArticle(data: any): Promise<{ success: boolean; messag
         if (packagingTareWeightKg !== undefined) articleData.packagingTareWeightKg = packagingTareWeightKg;
 
         await adminDb.collection('articles').doc(docId).set(articleData, { merge: true });
+        const savedArticleSnap = await adminDb.collection('articles').doc(docId).get();
+        const savedArticle: Article = savedArticleSnap.exists
+            ? ({ ...savedArticleSnap.data(), id: savedArticleSnap.id } as Article)
+            : ({ ...articleData, id: docId, code: canonicalCode } as Article);
 
         // --- AUTO-SYNC JOBS LISTENER (Solo commesse PIANIFICATA - Ciclo Congelato) ---
         try {
@@ -230,9 +257,8 @@ export async function saveArticle(data: any): Promise<{ success: boolean; messag
                 expectedMinutesDefault !== undefined ||
                 expectedMinutesSecondary !== undefined;
 
-            const [linkedJobDocs, articleSnap, workCycles, phaseTemplates] = await Promise.all([
-                fetchJobDocsByArticleKeys(docId, docId),
-                shouldSyncCycles ? adminDb.collection('articles').doc(docId).get() : Promise.resolve(null),
+            const [linkedJobDocs, workCycles, phaseTemplates] = await Promise.all([
+                fetchJobDocsByArticleKeys(docId, canonicalCode),
                 shouldSyncCycles ? getWorkCycles() : Promise.resolve([] as WorkCycle[]),
                 shouldSyncCycles ? getWorkPhaseTemplates() : Promise.resolve([]),
             ]);
@@ -269,10 +295,9 @@ export async function saveArticle(data: any): Promise<{ success: boolean; messag
                 );
 
                 const mergedArticle: Partial<Article> = {
-                    ...(articleSnap?.data() || {}),
-                    ...articleData,
+                    ...savedArticle,
                     id: docId,
-                    code: docId,
+                    code: canonicalCode,
                 };
 
                 for (let i = 0; i < plannedJobDocs.length; i += 450) {
@@ -320,9 +345,9 @@ export async function saveArticle(data: any): Promise<{ success: boolean; messag
                             updatePayload.expectedHours = cycleSync.expectedHours;
                         }
 
-                        updatePayload.articleCode = docId;
-                        updatePayload.details = docId;
-                        updatePayload.articolo = docId;
+                        updatePayload.articleCode = canonicalCode;
+                        updatePayload.details = canonicalCode;
+                        updatePayload.articolo = canonicalCode;
 
                         batch.update(doc.ref, updatePayload);
                     });
@@ -337,10 +362,14 @@ export async function saveArticle(data: any): Promise<{ success: boolean; messag
         }
         // -------------------------------
         // FASE 90 & FASE 105-BIS: Invalida memo cache ODL e aggiorna version token MRP
-        await invalidateOdlArticleMemoCache(docId);
+        await invalidateOdlArticleMemoCache(canonicalCode);
         await bumpMrpSyncVersion('jobsBom', 'article-management:saveArticle');
 
-        return { success: true, message: 'Articolo salvato e impegni commesse sincronizzati.' };
+        return {
+            success: true,
+            message: 'Articolo salvato e impegni commesse sincronizzati.',
+            article: JSON.parse(JSON.stringify(savedArticle)),
+        };
     } catch (error: any) {
         console.error('Error in saveArticle:', error);
         return { success: false, message: "Errore durante il salvataggio: " + (error.message || "Errore sconosciuto") };
@@ -714,6 +743,8 @@ export async function saveArticleStandardTimes(articleId: string, data: Partial<
 
         let syncedCount = 0;
         let skippedFrozenCount = 0;
+        let savedArticleDoc: Article | null = null;
+        let resolvedArticleCode = (data.code || articleId || '').toString().trim().toUpperCase();
 
         // --- FASE 95: PROPAGAZIONE GLOBALE TEMPI/CICLI SU TUTTE LE COMMESSE ATTIVE ---
         // Esclude solo le commesse "Conclusa" e inietta con Hard-Override l'intero array fasi e il ricalcolo ore.
@@ -725,12 +756,14 @@ export async function saveArticleStandardTimes(articleId: string, data: Partial<
             ]);
             const articleDocData = articleDoc.data() || {};
             const articleCode = (data.code || articleDocData.code || articleId || '').toString().trim().toUpperCase();
-            const mergedArticle: Partial<Article> = {
-                ...articleDocData,
-                ...data,
+            resolvedArticleCode = articleCode;
+            savedArticleDoc = {
+                ...(articleDocData as Article),
+                ...payloadToSave,
                 id: articleId,
                 code: articleCode,
-            };
+            } as Article;
+            const mergedArticle: Partial<Article> = savedArticleDoc;
 
             const allJobDocs = await fetchJobDocsByArticleKeys(articleId, articleCode);
 
@@ -790,7 +823,8 @@ export async function saveArticleStandardTimes(articleId: string, data: Partial<
             console.error("Error during mass sync of job expected times:", syncErr);
         }
         // ------------------------------------------------
-        // FASE 90: Rimossi revalidatePath massivi che bloccavano la coda Server Actions sul client.
+        // FASE 121: Invalida sempre anche la memo cache ODL oltre al version token MRP
+        await invalidateOdlArticleMemoCache(resolvedArticleCode);
         await bumpMrpSyncVersion('jobsBom', 'article-management:saveArticleStandardTimes');
 
         const freezeSuffix = skippedFrozenCount > 0
@@ -801,6 +835,7 @@ export async function saveArticleStandardTimes(articleId: string, data: Partial<
             message: `Standard Tempi e Cicli aggiornati. ${syncedCount > 0 ? `${syncedCount} commesse attive sincronizzate` : 'Commesse attive sincronizzate'} con successo.${freezeSuffix}`,
             syncedCount,
             skippedFrozenCount,
+            article: savedArticleDoc ? JSON.parse(JSON.stringify(savedArticleDoc)) : undefined,
         };
     } catch (e) {
         console.error("Error saving article standard times:", e);
@@ -835,10 +870,11 @@ export async function getArticleMasterData(articleCode: string): Promise<Article
     const upper = cleanCode.toUpperCase();
 
     // 1. Parallelizzazione di tutte le query indipendenti (Eliminazione Waterfall)
-    const [articleSnap, articleQuerySnap, workCyclesSnap, phaseTemplates, globalSettings] = await Promise.all([
+    const [articleSnap, articleQuerySnap, workCyclesSnap, departmentsSnap, phaseTemplates, globalSettings] = await Promise.all([
         adminDb.collection('articles').doc(upper).get(),
         adminDb.collection('articles').where('code', '==', upper).limit(1).get(),
         adminDb.collection('workCycles').orderBy('name').get(),
+        adminDb.collection('departments').orderBy('name').get(),
         getWorkPhaseTemplates(),
         getGlobalSettings(),
     ]);
@@ -852,6 +888,9 @@ export async function getArticleMasterData(articleCode: string): Promise<Article
 
     const workCycles: WorkCycle[] = workCyclesSnap.docs.map(
         d => ({ ...d.data(), id: d.id } as WorkCycle)
+    );
+    const departments: Department[] = departmentsSnap.docs.map(
+        d => ({ ...d.data(), id: d.id } as Department)
     );
 
     // 2. Pre-caricamento parallelo dei materiali BOM (senza lo storico pesante dei batches)
@@ -891,6 +930,7 @@ export async function getArticleMasterData(articleCode: string): Promise<Article
     return JSON.parse(JSON.stringify({
         article,
         workCycles,
+        departments,
         phaseTemplates,
         globalSettings,
         materials,

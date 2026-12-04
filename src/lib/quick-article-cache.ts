@@ -1,10 +1,11 @@
-import type { Article, WorkCycle, WorkPhaseTemplate, RawMaterial } from '@/types';
+import type { Article, Department, WorkCycle, WorkPhaseTemplate, RawMaterial } from '@/types';
 import type { GlobalSettings } from '@/lib/settings-types';
 
 export interface ArticleMasterData {
     article: Article | null;
     workCycles: WorkCycle[];
     phaseTemplates: WorkPhaseTemplate[];
+    departments?: Department[];
     globalSettings: GlobalSettings | null;
     materials: RawMaterial[];
 }
