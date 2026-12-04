@@ -11,7 +11,7 @@ import {
     type HydratedLotInfo,
 } from '@/lib/stock-logic';
 
-import type { JobOrder, JobPhase, RawMaterial, MaterialConsumption, WorkGroup, Operator, MaterialWithdrawal, ActiveMaterialSessionData, InventoryRecord, JobBillOfMaterialsItem } from '@/types';
+import type { JobOrder, JobPhase, RawMaterial, MaterialConsumption, WorkGroup, Operator, MaterialWithdrawal, ActiveMaterialSessionData, InventoryRecord, JobBillOfMaterialsItem, ProductionProblemReport } from '@/types';
 import { getGlobalSettings } from '@/lib/settings-actions';
 import { findMaterialTypeConfig, resolveTabletWithdrawalMode } from '@/lib/settings-types';
 import {
@@ -265,20 +265,25 @@ export async function resolveJobProblem(jobId: string, uid: string): Promise<{ s
     try {
         await ensureAdmin(uid);
         const isGroup = jobId.startsWith('group-');
-        let itemRef;
+        let itemRef: admin.firestore.DocumentReference;
+        const candidateJobIds = new Set<string>([jobId]);
         if (isGroup) {
             itemRef = adminDb.collection("workGroups").doc(jobId);
         } else {
             const lookup = await getJobOrderRefAndSnap(jobId);
             itemRef = lookup.jobRef;
+            candidateJobIds.add(itemRef.id);
         }
 
-        await itemRef.update({
+        const unlockData = {
             isProblemReported: false,
+            isSuspended: false,
             problemType: admin.firestore.FieldValue.delete(),
             problemNotes: admin.firestore.FieldValue.delete(),
             problemReportedBy: admin.firestore.FieldValue.delete()
-        });
+        };
+
+        await itemRef.update(unlockData);
 
         if (isGroup) {
             const gSnap = await itemRef.get();
@@ -286,18 +291,41 @@ export async function resolveJobProblem(jobId: string, uid: string): Promise<{ s
                 const gData = gSnap.data() as WorkGroup;
                 const batch = adminDb.batch();
                 (gData.jobOrderIds || []).forEach(id => {
-                    batch.update(adminDb.collection("jobOrders").doc(id), {
-                        isProblemReported: false,
-                        problemType: admin.firestore.FieldValue.delete(),
-                        problemNotes: admin.firestore.FieldValue.delete(),
-                        problemReportedBy: admin.firestore.FieldValue.delete()
-                    });
+                    candidateJobIds.add(id);
+                    batch.update(adminDb.collection("jobOrders").doc(id), unlockData);
                 });
                 await batch.commit();
             }
         }
 
+        // FASE 120-BIS: Chiude in modo sincronizzato le eventuali segnalazioni aperte in productionProblemReports
+        try {
+            const idsToClose = Array.from(candidateJobIds).filter(Boolean).slice(0, 30);
+            if (idsToClose.length > 0) {
+                const reportsSnap = await adminDb
+                    .collection('productionProblemReports')
+                    .where('jobId', 'in', idsToClose)
+                    .get();
+                const openDocs = reportsSnap.docs.filter((d) => d.data()?.status === 'open');
+                if (openDocs.length > 0) {
+                    const resolvedAt = new Date().toISOString();
+                    const closeBatch = adminDb.batch();
+                    openDocs.forEach((doc) => {
+                        closeBatch.update(doc.ref, {
+                            status: 'resolved',
+                            resolvedAt,
+                            resolvedBy: uid,
+                        });
+                    });
+                    await closeBatch.commit();
+                }
+            }
+        } catch (syncErr) {
+            console.warn('[resolveJobProblem] Errore non bloccante nella chiusura productionProblemReports:', syncErr);
+        }
+
         revalidatePath('/admin/production-console');
+        revalidatePath('/admin/non-conformity-reports');
         return { success: true, message: "Problema segnato come risolto." };
     } catch (e) {
         return { success: false, message: "Errore durante la risoluzione del problema." };
@@ -1259,6 +1287,7 @@ export async function handlePhasePause(
 ): Promise<{ success: boolean; error?: string; message?: string }> {
     try {
         const isGroup = jobId.startsWith('group-');
+        let pauseProblemPayload: Omit<ProductionProblemReport, 'id'> | null = null;
         await adminDb.runTransaction(async (transaction) => {
             let itemRef;
             let snap;
@@ -1312,6 +1341,7 @@ export async function handlePhasePause(
 
             const dummyJob = { ...data, phases: phs };
             const updateData: any = { phases: phs, status: getOverallStatus(dummyJob) };
+            const operatorName = (opSnap.data() as any)?.nome || 'Operatore';
 
             if (reason === 'Manca Materiale') {
                 phs[idx].materialStatus = 'missing';
@@ -1321,18 +1351,35 @@ export async function handlePhasePause(
                 updateData.isSuspended = true;
                 updateData.isProblemReported = true;
                 updateData.problemType = 'MANCA_MATERIALE';
-                updateData.problemReportedBy = (opSnap.data() as any)?.nome || 'Operatore';
+                updateData.problemReportedBy = operatorName;
                 updateData.problemNotes = notes || 'Segnalato automaticamente dalla pausa.';
             } else if (reason === 'Altro' && notes) {
                 updateData.isSuspended = true;
                 updateData.isProblemReported = true;
                 updateData.problemType = 'ALTRO';
+                updateData.problemReportedBy = operatorName;
                 updateData.problemNotes = notes;
             } else {
                 const isAnyPhaseInProgress = phs.some((p: any) => p.status === 'in-progress');
                 if (!isAnyPhaseInProgress) {
                     updateData.isSuspended = true;
                 }
+            }
+
+            if (updateData.isProblemReported === true) {
+                pauseProblemPayload = {
+                    jobId: itemRef.id,
+                    jobOrderPF: data.ordinePF || data.name || jobId,
+                    phaseId: phs[idx].id || phaseId,
+                    phaseName: phs[idx].name || phaseId,
+                    problemType: updateData.problemType || (reason || 'ALTRO'),
+                    operatorId: opId,
+                    operatorName,
+                    reportDate: new Date().toISOString(),
+                    status: 'open',
+                    source: 'phase_pause',
+                    ...(updateData.problemNotes ? { notes: String(updateData.problemNotes) } : {}),
+                };
             }
 
             transaction.update(itemRef, updateData);
@@ -1349,6 +1396,16 @@ export async function handlePhasePause(
                 });
             }
         });
+
+        // FASE 120-BIS: Registra in modo non bloccante la segnalazione nel registro productionProblemReports
+        if (pauseProblemPayload) {
+            try {
+                await adminDb.collection('productionProblemReports').add(pauseProblemPayload);
+                revalidatePath('/admin/non-conformity-reports');
+            } catch (reportErr) {
+                console.warn('[handlePhasePause] Errore non bloccante nel salvataggio productionProblemReports:', reportErr);
+            }
+        }
 
         await bumpMrpSyncVersion('jobsBom', 'scan-job:handlePhasePause');
         revalidatePath('/scan-job');

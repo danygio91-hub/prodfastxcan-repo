@@ -23,9 +23,26 @@ import {
   AlertDialogTitle,
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Textarea } from '@/components/ui/textarea';
+import { Label } from '@/components/ui/label';
 import { useToast } from '@/hooks/use-toast';
-import { ShieldAlert, Loader2, Warehouse, AlertCircle, PackageCheck, Undo2, Trash2, ShieldCheck, ShieldX } from 'lucide-react';
-import { approveNonConformity, confirmReturn, deleteIncomingNonConformityReports, deleteProductionProblemReports } from './actions';
+import { useAuth } from '@/components/auth/AuthProvider';
+import { ShieldAlert, Loader2, Warehouse, AlertCircle, PackageCheck, Undo2, Trash2, ShieldCheck, ShieldX, CheckCircle2 } from 'lucide-react';
+import {
+  approveNonConformity,
+  confirmReturn,
+  deleteIncomingNonConformityReports,
+  deleteProductionProblemReports,
+  resolveProductionProblemReport,
+} from './actions';
 import type { NonConformityReport, ProductionProblemReport } from '@/types';
 
 interface NonConformityClientPageProps {
@@ -39,7 +56,10 @@ export default function NonConformityClientPage({ initialIncomingReports, initia
     const [isPending, setIsPending] = useState(false);
     const [selectedIncomingRows, setSelectedIncomingRows] = useState<string[]>([]);
     const [selectedProductionRows, setSelectedProductionRows] = useState<string[]>([]);
+    const [resolvingReport, setResolvingReport] = useState<ProductionProblemReport | null>(null);
+    const [resolutionNotes, setResolutionNotes] = useState('');
 
+    const { user } = useAuth();
     const { toast } = useToast();
     const router = useRouter();
 
@@ -53,8 +73,12 @@ export default function NonConformityClientPage({ initialIncomingReports, initia
     }, [initialIncomingReports, initialProductionReports]);
 
     const handleApprove = async (reportId: string) => {
+        if (!user?.uid) {
+            toast({ title: "Accesso richiesto", description: "Sessione amministratore non trovata.", variant: "destructive" });
+            return;
+        }
         setIsPending(true);
-        const result = await approveNonConformity(reportId);
+        const result = await approveNonConformity(reportId, user.uid);
         toast({
             title: result.success ? "Operazione Completata" : "Errore",
             description: result.message,
@@ -67,8 +91,12 @@ export default function NonConformityClientPage({ initialIncomingReports, initia
     };
 
     const handleConfirmReturn = async (reportId: string) => {
+        if (!user?.uid) {
+            toast({ title: "Accesso richiesto", description: "Sessione amministratore non trovata.", variant: "destructive" });
+            return;
+        }
         setIsPending(true);
-        const result = await confirmReturn(reportId);
+        const result = await confirmReturn(reportId, user.uid);
          toast({
             title: result.success ? "Operazione Completata" : "Errore",
             description: result.message,
@@ -81,8 +109,12 @@ export default function NonConformityClientPage({ initialIncomingReports, initia
     };
     
     const handleDeleteIncomingSelected = async () => {
+        if (!user?.uid) {
+            toast({ title: "Accesso richiesto", description: "Sessione amministratore non trovata.", variant: "destructive" });
+            return;
+        }
         setIsPending(true);
-        const result = await deleteIncomingNonConformityReports(selectedIncomingRows);
+        const result = await deleteIncomingNonConformityReports(selectedIncomingRows, user.uid);
         toast({
             title: result.success ? "Operazione Completata" : "Errore",
             description: result.message,
@@ -96,8 +128,12 @@ export default function NonConformityClientPage({ initialIncomingReports, initia
     }
     
     const handleDeleteProductionSelected = async () => {
+        if (!user?.uid) {
+            toast({ title: "Accesso richiesto", description: "Sessione amministratore non trovata.", variant: "destructive" });
+            return;
+        }
         setIsPending(true);
-        const result = await deleteProductionProblemReports(selectedProductionRows);
+        const result = await deleteProductionProblemReports(selectedProductionRows, user.uid);
         toast({
             title: result.success ? "Operazione Completata" : "Errore",
             description: result.message,
@@ -109,6 +145,31 @@ export default function NonConformityClientPage({ initialIncomingReports, initia
         }
         setIsPending(false);
     }
+
+    const handleResolveProductionReport = async () => {
+        if (!resolvingReport) return;
+        if (!user?.uid) {
+            toast({ title: "Accesso richiesto", description: "Sessione amministratore non trovata.", variant: "destructive" });
+            return;
+        }
+        setIsPending(true);
+        const result = await resolveProductionProblemReport(
+            resolvingReport.id,
+            user.uid,
+            resolutionNotes
+        );
+        toast({
+            title: result.success ? "Segnalazione Risolta" : "Errore",
+            description: result.message,
+            variant: result.success ? "default" : "destructive",
+        });
+        if (result.success) {
+            setResolvingReport(null);
+            setResolutionNotes('');
+            refreshData();
+        }
+        setIsPending(false);
+    };
 
     const handleSelectAllIncoming = (checked: boolean | 'indeterminate') => {
         setSelectedIncomingRows(checked === true ? incomingReports.map(r => r.id) : []);
@@ -197,7 +258,16 @@ export default function NonConformityClientPage({ initialIncomingReports, initia
                                                 {report.status === 'pending' ? 'In Attesa' : (report.status === 'approved' ? 'Approvato' : 'Reso Confermato')}
                                             </Badge>
                                         </TableCell>
-                                        <TableCell className="font-medium">{report.materialCode}</TableCell>
+                                        <TableCell className="font-medium">
+                                            <div>{report.materialCode}</div>
+                                            {(report.purchaseOrderNumber || report.supplierName) && (
+                                                <div className="text-xs text-muted-foreground font-normal">
+                                                    {report.purchaseOrderNumber ? `ODA ${report.purchaseOrderNumber}` : ''}
+                                                    {report.purchaseOrderNumber && report.supplierName ? ' · ' : ''}
+                                                    {report.supplierName || ''}
+                                                </div>
+                                            )}
+                                        </TableCell>
                                         <TableCell>{report.lotto}</TableCell>
                                         <TableCell>{report.quantity}</TableCell>
                                         <TableCell>{report.reason}{report.notes && <span className="text-muted-foreground italic"> - {report.notes}</span>}</TableCell>
@@ -313,6 +383,7 @@ export default function NonConformityClientPage({ initialIncomingReports, initia
                                 <TableHead>Tipo Problema</TableHead>
                                 <TableHead>Note</TableHead>
                                 <TableHead>Operatore</TableHead>
+                                <TableHead className="text-right">Azioni</TableHead>
                             </TableRow>
                         </TableHeader>
                         <TableBody>
@@ -333,16 +404,39 @@ export default function NonConformityClientPage({ initialIncomingReports, initia
                                                 {report.status === 'open' ? 'Da Risolvere' : 'Risolto'}
                                             </Badge>
                                         </TableCell>
-                                        <TableCell className="font-medium">{report.jobOrderPF}</TableCell>
-                                        <TableCell>{report.phaseName}</TableCell>
+                                        <TableCell className="font-medium">{report.jobOrderPF || '—'}</TableCell>
+                                        <TableCell>{report.phaseName || '—'}</TableCell>
                                         <TableCell>{report.problemType.replace(/_/g, ' ')}</TableCell>
-                                        <TableCell className="text-muted-foreground italic">{report.notes || 'N/D'}</TableCell>
+                                        <TableCell className="text-muted-foreground italic">
+                                            <div>{report.notes || 'N/D'}</div>
+                                            {report.resolutionNotes && (
+                                                <div className="text-xs text-green-700 dark:text-green-400 not-italic mt-0.5">
+                                                    Risoluzione: {report.resolutionNotes}
+                                                </div>
+                                            )}
+                                        </TableCell>
                                         <TableCell>{report.operatorName}</TableCell>
+                                        <TableCell className="text-right">
+                                            {report.status === 'open' && (
+                                                <Button
+                                                    size="sm"
+                                                    variant="outline"
+                                                    className="text-green-600 border-green-600 hover:bg-green-100 hover:text-green-700 dark:hover:bg-green-900/50"
+                                                    disabled={isPending}
+                                                    onClick={() => {
+                                                        setResolvingReport(report);
+                                                        setResolutionNotes('');
+                                                    }}
+                                                >
+                                                    <CheckCircle2 className="mr-1.5 h-4 w-4" /> Risolvi
+                                                </Button>
+                                            )}
+                                        </TableCell>
                                     </TableRow>
                                 ))
                             ) : (
                                 <TableRow>
-                                    <TableCell colSpan={8} className="h-24 text-center">
+                                    <TableCell colSpan={9} className="h-24 text-center">
                                         Nessuna segnalazione di non conformità dalla produzione.
                                     </TableCell>
                                 </TableRow>
@@ -384,6 +478,42 @@ export default function NonConformityClientPage({ initialIncomingReports, initia
                     {renderOutgoingReports()}
                 </TabsContent>
             </Tabs>
+
+            <Dialog open={!!resolvingReport} onOpenChange={(open) => { if (!open) setResolvingReport(null); }}>
+                <DialogContent>
+                    <DialogHeader>
+                        <DialogTitle>Risolvi Segnalazione Produzione</DialogTitle>
+                        <DialogDescription>
+                            {resolvingReport?.jobOrderPF
+                                ? `Chiudendo la segnalazione per ${resolvingReport.jobOrderPF}, l'eventuale blocco sulla commessa verrà rimosso automaticamente.`
+                                : 'La segnalazione verrà archiviata come risolta.'}
+                        </DialogDescription>
+                    </DialogHeader>
+                    <div className="space-y-2 py-2">
+                        <Label htmlFor="nc-resolution-notes">Note di risoluzione (opzionale)</Label>
+                        <Textarea
+                            id="nc-resolution-notes"
+                            placeholder="Es. Materiale reintegrato, attrezzatura ripristinata..."
+                            value={resolutionNotes}
+                            onChange={(e) => setResolutionNotes(e.target.value)}
+                            rows={3}
+                        />
+                    </div>
+                    <DialogFooter>
+                        <Button variant="outline" onClick={() => setResolvingReport(null)} disabled={isPending}>
+                            Annulla
+                        </Button>
+                        <Button
+                            onClick={handleResolveProductionReport}
+                            disabled={isPending}
+                            className="bg-green-600 hover:bg-green-700 text-white"
+                        >
+                            {isPending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+                            Conferma Risoluzione
+                        </Button>
+                    </DialogFooter>
+                </DialogContent>
+            </Dialog>
         </div>
     );
 }

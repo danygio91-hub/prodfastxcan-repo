@@ -1,6 +1,13 @@
 
 export type RawMaterialOdlSection = 'TRECCIA' | 'TUBI' | 'GUAINA';
 export type TabletWithdrawalMode = 'direct' | 'session';
+export type ProblemReportScope = 'incoming' | 'production' | 'client';
+
+export interface ProductionProblemType {
+  id: string;
+  label: string;
+  scopes?: ProblemReportScope[];
+}
 
 export interface RawMaterialTypeConfig {
   id: string; // e.g. "BOB"
@@ -36,7 +43,7 @@ export interface SmartCodeSettings {
 export interface GlobalSettings {
   rawMaterialTypes: RawMaterialTypeConfig[];
   unitsOfMeasure: string[];
-  productionProblemTypes: { id: string, label: string }[];
+  productionProblemTypes: ProductionProblemType[];
   phaseTypes: { id: string, label: string, isExternalRouting: boolean, isTerminal: boolean, macroArea: 'PREPARAZIONE' | 'PRODUZIONE' | 'QLTY_PACK' | 'ESTERNA' }[];
   materialSessionCategories: string[];
   jobOrderQrCodeRule?: string; // e.g. "{ordinePF}@{details}@{qta}"
@@ -53,10 +60,10 @@ export const DEFAULT_GLOBAL_SETTINGS: GlobalSettings = {
   ],
   unitsOfMeasure: ['n', 'mt', 'kg'],
   productionProblemTypes: [
-    { id: 'FERMO_MACCHINA', label: 'Fermo Macchina' },
-    { id: 'MANCA_MATERIALE', label: 'Manca Materiale' },
-    { id: 'PROBLEMA_QUALITA', label: 'Problema Qualità' },
-    { id: 'ALTRO', label: 'Altro' },
+    { id: 'FERMO_MACCHINA', label: 'Fermo Macchina', scopes: ['production'] },
+    { id: 'MANCA_MATERIALE', label: 'Manca Materiale', scopes: ['production'] },
+    { id: 'PROBLEMA_QUALITA', label: 'Problema Qualità', scopes: ['production'] },
+    { id: 'ALTRO', label: 'Altro', scopes: ['production'] },
   ],
   phaseTypes: [
     { id: 'preparation', label: 'Preparazione', isExternalRouting: false, isTerminal: false, macroArea: 'PREPARAZIONE' },
@@ -159,4 +166,72 @@ export function resolveTabletWithdrawalMode(
   }
 
   return 'direct';
+}
+
+export const PROBLEM_SCOPE_LABELS: Record<ProblemReportScope, string> = {
+  incoming: 'Ingresso',
+  production: 'Produzione',
+  client: 'Cliente',
+};
+
+export const DEFAULT_INCOMING_PROBLEM_TYPES: ProductionProblemType[] = [
+  { id: 'CODIFICA_ERRATA', label: 'Codifica Errata', scopes: ['incoming'] },
+  { id: 'DIMENSIONI_ERRATE', label: 'Dimensioni Errate', scopes: ['incoming'] },
+  { id: 'MATERIALE_DANNEGGIATO', label: 'Materiale Danneggiato', scopes: ['incoming'] },
+  { id: 'ALTRO', label: 'Altro', scopes: ['incoming'] },
+];
+
+export const DEFAULT_CLIENT_PROBLEM_TYPES: ProductionProblemType[] = [
+  { id: 'DIFETTO_DIMENSIONALE', label: 'Difetto Dimensionale', scopes: ['client'] },
+  { id: 'DIFETTO_ESTETICO', label: 'Difetto Estetico', scopes: ['client'] },
+  { id: 'ARTICOLO_ERRATO', label: 'Articolo Errato', scopes: ['client'] },
+  { id: 'ALTRO', label: 'Altro', scopes: ['client'] },
+];
+
+const VALID_PROBLEM_SCOPES: ProblemReportScope[] = ['incoming', 'production', 'client'];
+
+/**
+ * Normalizza gli ambiti (scopes) di un motivo di segnalazione / NC.
+ * Retrocompatibilità: i documenti storici senza `scopes` vengono trattati come `['production']`.
+ */
+export function normalizeProblemTypeScopes(
+  scopes?: ProblemReportScope[] | null
+): ProblemReportScope[] {
+  if (!Array.isArray(scopes) || scopes.length === 0) {
+    return ['production'];
+  }
+  const filtered = Array.from(
+    new Set(scopes.filter((s): s is ProblemReportScope => VALID_PROBLEM_SCOPES.includes(s)))
+  );
+  return filtered.length > 0 ? filtered : ['production'];
+}
+
+/**
+ * Restituisce i motivi configurati in GlobalSettings per un determinato ambito
+ * (`incoming`, `production`, `client`), con fallback sicuri se nessun motivo copre quello scope.
+ */
+export function getProblemTypesForScope(
+  settings?: Partial<GlobalSettings> | null,
+  scope: ProblemReportScope = 'production'
+): ProductionProblemType[] {
+  const sourceList = Array.isArray(settings?.productionProblemTypes)
+    ? settings.productionProblemTypes
+    : DEFAULT_GLOBAL_SETTINGS.productionProblemTypes;
+
+  const matched = sourceList
+    .filter((item) => item && typeof item.label === 'string' && item.label.trim().length > 0)
+    .filter((item) => normalizeProblemTypeScopes(item.scopes).includes(scope))
+    .map((item) => ({
+      id: item.id || item.label.trim().toUpperCase().replace(/\s+/g, '_'),
+      label: item.label.trim(),
+      scopes: normalizeProblemTypeScopes(item.scopes),
+    }));
+
+  if (matched.length > 0) {
+    return matched;
+  }
+
+  if (scope === 'incoming') return DEFAULT_INCOMING_PROBLEM_TYPES;
+  if (scope === 'client') return DEFAULT_CLIENT_PROBLEM_TYPES;
+  return DEFAULT_GLOBAL_SETTINGS.productionProblemTypes;
 }

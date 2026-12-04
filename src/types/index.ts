@@ -498,6 +498,13 @@ export interface NonConformityReport {
   operatorName: string;
   reportDate: Date | string;
   status: 'pending' | 'approved' | 'returned';
+  purchaseOrderId?: string;
+  purchaseOrderNumber?: string;
+  supplierName?: string;
+  approvedAt?: Date | string;
+  approvedBy?: string;
+  returnedAt?: Date | string;
+  returnedBy?: string;
 }
 
 export interface ProductionProblemReport {
@@ -514,6 +521,8 @@ export interface ProductionProblemReport {
   status: 'open' | 'resolved';
   resolvedAt?: Date | string;
   resolvedBy?: string;
+  resolutionNotes?: string;
+  source?: 'standalone' | 'phase_pause';
   isSanatoria?: boolean;
 }
 

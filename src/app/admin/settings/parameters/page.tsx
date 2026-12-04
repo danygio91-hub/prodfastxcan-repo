@@ -20,7 +20,10 @@ import { quickArticleCache } from '@/lib/quick-article-cache';
 import { getGlobalSettings, updateGlobalSettings } from '@/lib/settings-actions';
 import {
   GlobalSettings,
+  ProblemReportScope,
+  PROBLEM_SCOPE_LABELS,
   RawMaterialTypeConfig,
+  normalizeProblemTypeScopes,
   resolveMaterialOdlSection,
   resolveTabletWithdrawalMode,
 } from '@/lib/settings-types';
@@ -110,14 +113,37 @@ export default function GlobalParametersPage() {
     if (!settings) return;
     setSettings({ 
       ...settings, 
-      productionProblemTypes: [...settings.productionProblemTypes, { id: `PROB_${Date.now()}`, label: 'Nuovo Problema' }] 
+      productionProblemTypes: [
+        ...settings.productionProblemTypes,
+        { id: `PROB_${Date.now()}`, label: 'Nuovo Problema', scopes: ['production'] }
+      ] 
     });
   };
 
   const updateProblemType = (index: number, label: string) => {
     if (!settings) return;
     const newList = [...settings.productionProblemTypes];
-    newList[index] = { ...newList[index], label, id: label.toUpperCase().replace(/\s+/g, '_') };
+    const currentScopes = normalizeProblemTypeScopes(newList[index].scopes);
+    newList[index] = { ...newList[index], label, id: label.toUpperCase().replace(/\s+/g, '_'), scopes: currentScopes };
+    setSettings({ ...settings, productionProblemTypes: newList });
+  };
+
+  const toggleProblemTypeScope = (index: number, scope: ProblemReportScope) => {
+    if (!settings) return;
+    const newList = [...settings.productionProblemTypes];
+    const currentScopes = normalizeProblemTypeScopes(newList[index].scopes);
+    const hasScope = currentScopes.includes(scope);
+    if (hasScope && currentScopes.length === 1) {
+      toast({
+        title: "Ambito obbligatorio",
+        description: "Ogni motivo deve rimanere attivo in almeno una scheda.",
+      });
+      return;
+    }
+    const nextScopes: ProblemReportScope[] = hasScope
+      ? currentScopes.filter((s) => s !== scope)
+      : [...currentScopes, scope];
+    newList[index] = { ...newList[index], scopes: nextScopes };
     setSettings({ ...settings, productionProblemTypes: newList });
   };
 
@@ -316,28 +342,62 @@ export default function GlobalParametersPage() {
                <Card>
                 <CardHeader className="flex flex-row items-center justify-between">
                   <div>
-                    <CardTitle>Tipi di Problemi</CardTitle>
-                    <CardDescription>Personalizza i motivi di segnalazione problemi in produzione.</CardDescription>
+                    <CardTitle>Tipi di Problemi &amp; Motivi NC</CardTitle>
+                    <CardDescription>Personalizza i motivi di segnalazione e scegli in quali schede renderli disponibili (Ingresso, Produzione, Cliente).</CardDescription>
                   </div>
                   <Button variant="outline" size="sm" onClick={addProblemType} className="gap-1">
                     <Plus className="h-4 w-4" /> Aggiungi Motivo
                   </Button>
                 </CardHeader>
                 <CardContent className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                    {settings.productionProblemTypes.map((prob, index) => (
-                        <div key={index} className="flex gap-2 p-2 border rounded items-center">
-                            <div className="flex-1 space-y-1">
-                                <Label className="text-[10px] uppercase text-muted-foreground">ID: {prob.id}</Label>
-                                <Input value={prob.label} onChange={(e) => updateProblemType(index, e.target.value)} />
+                    {settings.productionProblemTypes.map((prob, index) => {
+                        const activeScopes = normalizeProblemTypeScopes(prob.scopes);
+                        const scopeOrder: ProblemReportScope[] = ['incoming', 'production', 'client'];
+                        return (
+                        <div key={index} className="flex flex-col gap-2.5 p-3 border rounded-lg bg-muted/5">
+                            <div className="flex gap-2 items-center">
+                                <div className="flex-1 space-y-1">
+                                    <Label className="text-[10px] uppercase text-muted-foreground">ID: {prob.id}</Label>
+                                    <Input value={prob.label} onChange={(e) => updateProblemType(index, e.target.value)} />
+                                </div>
+                                <Button variant="ghost" size="icon" onClick={() => {
+                                    const newList = settings.productionProblemTypes.filter((_, i) => i !== index);
+                                    setSettings({ ...settings, productionProblemTypes: newList });
+                                }} className="text-destructive mt-4 shrink-0">
+                                    <Trash2 className="h-4 w-4" />
+                                </Button>
                             </div>
-                            <Button variant="ghost" size="icon" onClick={() => {
-                                const newList = settings.productionProblemTypes.filter((_, i) => i !== index);
-                                setSettings({ ...settings, productionProblemTypes: newList });
-                            }} className="text-destructive mt-4">
-                                <Trash2 className="h-4 w-4" />
-                            </Button>
+                            <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t">
+                                <span className="text-[10px] font-semibold uppercase text-muted-foreground mr-1">Schede:</span>
+                                {scopeOrder.map((scope) => {
+                                    const isActive = activeScopes.includes(scope);
+                                    const activeClass =
+                                      scope === 'incoming'
+                                        ? 'bg-amber-500/15 text-amber-700 border-amber-500/40 dark:text-amber-300'
+                                        : scope === 'production'
+                                        ? 'bg-red-500/15 text-red-700 border-red-500/40 dark:text-red-300'
+                                        : 'bg-blue-500/15 text-blue-700 border-blue-500/40 dark:text-blue-300';
+                                    return (
+                                      <button
+                                        key={scope}
+                                        type="button"
+                                        onClick={() => toggleProblemTypeScope(index, scope)}
+                                        aria-pressed={isActive}
+                                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium border transition-colors cursor-pointer ${
+                                          isActive
+                                            ? activeClass
+                                            : 'bg-background text-muted-foreground border-border hover:bg-muted'
+                                        }`}
+                                      >
+                                        <span className={`inline-block w-1.5 h-1.5 rounded-full ${isActive ? 'bg-current' : 'bg-muted-foreground/40'}`} />
+                                        {PROBLEM_SCOPE_LABELS[scope]}
+                                      </button>
+                                    );
+                                })}
+                            </div>
                         </div>
-                    ))}
+                        );
+                    })}
                 </CardContent>
               </Card>
             </TabsContent>

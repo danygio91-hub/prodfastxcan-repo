@@ -180,14 +180,17 @@ export async function addBatchToRawMaterial(formData: FormData): Promise<{ succe
 }
 
 const ncReportSchema = z.object({
-    materialId: z.string(),
-    materialCode: z.string(),
-    lotto: z.string(),
+    materialId: z.string().min(1),
+    materialCode: z.string().min(1),
+    lotto: z.string().min(1),
     quantity: z.coerce.number().positive("La quantità è obbligatoria."),
-    reason: z.string(),
+    reason: z.string().min(1, "Il motivo è obbligatorio."),
     notes: z.string().optional(),
-    operatorId: z.string(),
-    operatorName: z.string(),
+    operatorId: z.string().min(1),
+    operatorName: z.string().min(1),
+    purchaseOrderId: z.string().optional(),
+    purchaseOrderNumber: z.string().optional(),
+    supplierName: z.string().optional(),
 });
 
 export async function reportNonConformity(data: z.infer<typeof ncReportSchema>): Promise<{ success: boolean; message: string; }> {
@@ -195,11 +198,22 @@ export async function reportNonConformity(data: z.infer<typeof ncReportSchema>):
     if (!validated.success) return { success: false, message: 'Dati non validi.' };
     
     try {
+        const d = validated.data;
         const reportData: Omit<NonConformityReport, 'id'> = {
-            ...validated.data,
+            materialId: d.materialId,
+            materialCode: d.materialCode,
+            lotto: d.lotto,
+            quantity: d.quantity,
+            reason: d.reason,
+            operatorId: d.operatorId,
+            operatorName: d.operatorName,
             reportDate: new Date().toISOString(),
             status: 'pending',
-        }
+            ...(d.notes && d.notes.trim() ? { notes: d.notes.trim() } : {}),
+            ...(d.purchaseOrderId && d.purchaseOrderId.trim() ? { purchaseOrderId: d.purchaseOrderId.trim() } : {}),
+            ...(d.purchaseOrderNumber && d.purchaseOrderNumber.trim() ? { purchaseOrderNumber: d.purchaseOrderNumber.trim() } : {}),
+            ...(d.supplierName && d.supplierName.trim() ? { supplierName: d.supplierName.trim() } : {}),
+        };
         await adminDb.collection("nonConformityReports").add(reportData);
         revalidatePath('/admin/non-conformity-reports');
         return { success: true, message: 'Segnalazione inviata.' };

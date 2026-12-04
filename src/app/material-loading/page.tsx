@@ -24,6 +24,12 @@ import { useToast } from "@/hooks/use-toast";
 import { useAuth } from '@/components/auth/AuthProvider';
 import { addBatchToRawMaterial, reportNonConformity, getPackagingItems, getOpenPurchaseOrdersForMaterial } from './actions';
 import { getRawMaterialByCode } from '@/app/scan-job/actions';
+import { getGlobalSettings } from '@/lib/settings-actions';
+import {
+    DEFAULT_INCOMING_PROBLEM_TYPES,
+    getProblemTypesForScope,
+    type ProductionProblemType,
+} from '@/lib/settings-types';
 import { calculateInventoryMovement } from '@/lib/inventory-utils';
 import { resolvePurchaseOrderYear } from '@/lib/purchase-order-utils';
 import type { RawMaterial, Packaging, PurchaseOrder } from '@/types';
@@ -46,7 +52,7 @@ type BatchFormValues = z.infer<typeof batchFormSchema>;
 
 const ncReportFormSchema = z.object({
     quantity: z.coerce.number().positive("La quantità è obbligatoria."),
-    reason: z.string(),
+    reason: z.string().min(1, "Seleziona un motivo."),
     notes: z.string().optional(),
 });
 type NcReportFormValues = z.infer<typeof ncReportFormSchema>;
@@ -82,8 +88,25 @@ export default function MaterialLoadingPage() {
     const [scannedLotto, setScannedLotto] = useState<string | null>(null);
     const [packagingItems, setPackagingItems] = useState<Packaging[]>([]);
     const [showNCReport, setShowNCReport] = useState(false);
+    const [incomingReasons, setIncomingReasons] = useState<ProductionProblemType[]>(DEFAULT_INCOMING_PROBLEM_TYPES);
     const [inputUnit, setInputUnit] = useState<'primary' | 'kg'>('primary');
     const [isLoadingOrders, setIsLoadingOrders] = useState(false);
+
+    useEffect(() => {
+        let active = true;
+        getGlobalSettings()
+            .then((settings) => {
+                if (active) {
+                    setIncomingReasons(getProblemTypesForScope(settings, 'incoming'));
+                }
+            })
+            .catch(() => {
+                // Mantiene fallback DEFAULT_INCOMING_PROBLEM_TYPES
+            });
+        return () => {
+            active = false;
+        };
+    }, []);
     
     useEffect(() => {
         if (!authLoading && operator) {
@@ -118,7 +141,10 @@ export default function MaterialLoadingPage() {
         defaultValues: { date: format(new Date(), 'yyyy-MM-dd'), ddt: 'CARICO_RAPIDO' },
     });
     
-    const ncForm = useForm<NcReportFormValues>();
+    const ncForm = useForm<NcReportFormValues>({
+        resolver: zodResolver(ncReportFormSchema),
+        defaultValues: { reason: '', notes: '' },
+    });
 
     const selectedPackagingId = form.watch('packagingId');
     const enteredQuantity = form.watch('quantity');
@@ -236,6 +262,9 @@ export default function MaterialLoadingPage() {
             notes: values.notes,
             operatorId: operator.id,
             operatorName: operator.nome,
+            purchaseOrderId: selectedOrder?.id,
+            purchaseOrderNumber: selectedOrder?.orderNumber,
+            supplierName: selectedOrder?.supplierName,
         });
 
         if (result.success) {
@@ -386,10 +415,17 @@ export default function MaterialLoadingPage() {
                                                       render={({ field }) => (
                                                           <FormItem>
                                                               <FormLabel>Motivo della Non Conformità</FormLabel>
-                                                              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                                                                  <Button type="button" variant={field.value === 'Codifica Errata' ? 'default' : 'outline'} onClick={() => field.onChange('Codifica Errata')}>Codifica Errata</Button>
-                                                                  <Button type="button" variant={field.value === 'Dimensioni Errate' ? 'default' : 'outline'} onClick={() => field.onChange('Dimensioni Errate')}>Dimensioni Errate</Button>
-                                                                  <Button type="button" variant={field.value === 'Altro' ? 'default' : 'outline'} onClick={() => field.onChange('Altro')}>Altro</Button>
+                                                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                                                  {incomingReasons.map((reasonItem) => (
+                                                                      <Button
+                                                                          key={reasonItem.id}
+                                                                          type="button"
+                                                                          variant={field.value === reasonItem.label ? 'default' : 'outline'}
+                                                                          onClick={() => field.onChange(reasonItem.label)}
+                                                                      >
+                                                                          {reasonItem.label}
+                                                                      </Button>
+                                                                  ))}
                                                               </div>
                                                               <FormMessage />
                                                           </FormItem>
