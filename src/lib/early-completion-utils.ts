@@ -1,6 +1,7 @@
 import { getISOWeek, getISOWeekYear } from 'date-fns';
 import type { JobOrder } from '@/types';
 import { parseRobustDate } from '@/lib/utils';
+import { parseTargetWeekKey, resolveJobWeekAndYear } from '@/lib/job-week-utils';
 
 const COMPLETED_OR_SHIPPED_STATUS_SET = new Set([
   'spedito',
@@ -85,70 +86,12 @@ function getLocalDayStart(date: Date): Date {
   return new Date(date.getFullYear(), date.getMonth(), date.getDate(), 0, 0, 0, 0);
 }
 
-function parseWeekKeyTuple(weekKey?: string | null): { year: number; week: number } | null {
-  if (!weekKey || typeof weekKey !== 'string') return null;
-  const trimmed = weekKey.trim();
-  if (!trimmed || ['unassigned', 'non ass.', 'none'].includes(trimmed.toLowerCase())) {
-    return null;
-  }
-  const match = trimmed.match(/^(\d{4})-W(\d{1,2})$/i);
-  if (!match) return null;
-  const year = parseInt(match[1], 10);
-  const week = parseInt(match[2], 10);
-  if (!Number.isFinite(year) || !Number.isFinite(week) || week < 1 || week > 53) {
-    return null;
-  }
-  return { year, week };
-}
-
 /**
  * Risolve la settimana ISO attualmente pianificata per la commessa
- * rispettando la stessa priorità di getJobWeekAndYear in ProgrammazioneClientPage:
- * 1. assignedDate -> 2. isoWeek + weekYear -> 3. targetWeek -> 4. dataConsegnaFinale / dataFinePreparazione
+ * delegando alla SSoT condivisa `resolveJobWeekAndYear` (FASE 123-BIS: mai fallback su `dataFinePreparazione`).
  */
 function resolveJobPlannedWeekTuple(job: Partial<JobOrder>): { year: number; week: number } | null {
-  if (
-    job.targetWeek === 'unassigned' ||
-    job.targetWeek === 'Non ass.' ||
-    job.targetWeek === 'none'
-  ) {
-    return null;
-  }
-
-  if (job.assignedDate && typeof job.assignedDate === 'string' && job.assignedDate.trim()) {
-    const d = parseRobustDate(job.assignedDate);
-    if (d && !isNaN(d.getTime())) {
-      return { year: getISOWeekYear(d), week: getISOWeek(d) };
-    }
-  }
-
-  if (
-    typeof job.isoWeek === 'number' &&
-    typeof job.weekYear === 'number' &&
-    job.isoWeek > 0 &&
-    job.weekYear > 0
-  ) {
-    return { year: job.weekYear, week: job.isoWeek };
-  }
-
-  const fromTarget = parseWeekKeyTuple(job.targetWeek);
-  if (fromTarget) {
-    return fromTarget;
-  }
-
-  const fallbackDateStr =
-    (typeof job.dataConsegnaFinale === 'string' && job.dataConsegnaFinale.trim()) ||
-    (typeof job.dataFinePreparazione === 'string' && job.dataFinePreparazione.trim()) ||
-    '';
-
-  if (fallbackDateStr) {
-    const dFallback = parseRobustDate(fallbackDateStr);
-    if (dFallback && !isNaN(dFallback.getTime())) {
-      return { year: getISOWeekYear(dFallback), week: getISOWeek(dFallback) };
-    }
-  }
-
-  return null;
+  return resolveJobWeekAndYear(job);
 }
 
 /**
@@ -296,7 +239,7 @@ export function computeRollbackSchedulePatch(
     return { restoredOriginal: false, patch: {} };
   }
 
-  const origWeekTuple = parseWeekKeyTuple(job.originalPlannedWeek);
+  const origWeekTuple = parseTargetWeekKey(job.originalPlannedWeek);
   const parsedOrigDate = parseRobustDate(origDelivery);
 
   let isoWeek: number | undefined;
@@ -333,3 +276,4 @@ export function computeRollbackSchedulePatch(
     patch,
   };
 }
+

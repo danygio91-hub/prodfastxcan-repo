@@ -62,6 +62,7 @@ import {
     getRemainingIsoWeeksInYear,
     sanitizeCapacityConfig,
 } from '@/lib/capacity-drawer-utils';
+import { computeWeekFieldsFromDeliveryDate } from '@/lib/job-week-utils';
 import {
     buildResyncedJobBom,
     extractJobArticleCandidateCodes,
@@ -1026,26 +1027,18 @@ export async function updateJobDeliveryDate(
 ): Promise<{ success: boolean; message: string; updatedFields?: Partial<JobOrder> }> {
     try {
         const val = (newDate || '').trim();
-        let isoWeek: number | null = null;
-        let weekYear: number | null = null;
-        let targetWeek: string | null = null;
-        if (val) {
-            const d = parseRobustDate(val) || new Date(val);
-            if (d && !isNaN(d.getTime())) {
-                isoWeek = getISOWeek(d);
-                weekYear = getISOWeekYear(d);
-                targetWeek = `${weekYear}-W${String(isoWeek).padStart(2, '0')}`;
-            }
-        }
+        const { isoWeek, weekYear, targetWeek } = computeWeekFieldsFromDeliveryDate(val);
 
         const nowIso = new Date().toISOString();
         const updatePayload: Record<string, any> = {
             dataConsegnaFinale: val,
+            assignedDate: admin.firestore.FieldValue.delete(),
+            isManualWeekOverride: false,
+            isoWeek,
+            weekYear,
+            targetWeek,
             updatedAt: nowIso,
         };
-        if (isoWeek !== null) updatePayload.isoWeek = isoWeek;
-        if (weekYear !== null) updatePayload.weekYear = weekYear;
-        if (targetWeek !== null) updatePayload.targetWeek = targetWeek;
 
         await adminDb.collection("jobOrders").doc(jobId).update(updatePayload);
         await bumpMrpSyncVersion('jobsBom', 'programmazione:updateJobDeliveryDate');
@@ -1054,6 +1047,8 @@ export async function updateJobDeliveryDate(
             message: 'Data di consegna aggiornata con successo.',
             updatedFields: {
                 dataConsegnaFinale: val,
+                assignedDate: undefined,
+                isManualWeekOverride: false,
                 isoWeek,
                 weekYear,
                 targetWeek,
@@ -1067,7 +1062,7 @@ export async function updateJobDeliveryDate(
 }
 
 /**
- * Riassegnazione manuale settimana per una commessa
+ * Riassegnazione manuale settimana per una commessa (unico punto autorizzato a impostare override manuale).
  */
 export async function updateJobAssignedWeek(
     jobId: string, 
@@ -1078,22 +1073,41 @@ export async function updateJobAssignedWeek(
 ): Promise<{ success: boolean; message: string; updatedFields?: Partial<JobOrder> }> {
     try {
         const nowIso = new Date().toISOString();
-        const payload: Record<string, any> = {
-            assignedDate: assignedDate || null,
-            isoWeek: isoWeek || null,
-            weekYear: weekYear || null,
-            targetWeek: targetWeek || null,
-            updatedAt: nowIso,
-        };
+        const isUnassigning =
+            !assignedDate ||
+            !assignedDate.trim() ||
+            targetWeek === 'unassigned' ||
+            targetWeek === 'Non ass.' ||
+            targetWeek === 'none';
+
+        const payload: Record<string, any> = isUnassigning
+            ? {
+                assignedDate: admin.firestore.FieldValue.delete(),
+                isManualWeekOverride: false,
+                isoWeek: null,
+                weekYear: null,
+                targetWeek: targetWeek || null,
+                updatedAt: nowIso,
+            }
+            : {
+                assignedDate: assignedDate.trim(),
+                isManualWeekOverride: true,
+                isoWeek: isoWeek || null,
+                weekYear: weekYear || null,
+                targetWeek: targetWeek || null,
+                updatedAt: nowIso,
+            };
+
         await adminDb.collection("jobOrders").doc(jobId).update(payload);
         await bumpMrpSyncVersion('jobsBom', 'programmazione:updateJobAssignedWeek');
         return {
             success: true,
             message: 'Settimana aggiornata con successo.',
             updatedFields: {
-                assignedDate: assignedDate || undefined,
-                isoWeek: isoWeek || null,
-                weekYear: weekYear || null,
+                assignedDate: isUnassigning ? undefined : assignedDate.trim(),
+                isManualWeekOverride: !isUnassigning,
+                isoWeek: isUnassigning ? null : (isoWeek || null),
+                weekYear: isUnassigning ? null : (weekYear || null),
                 targetWeek: targetWeek || null,
                 updatedAt: nowIso,
             },
@@ -1470,8 +1484,8 @@ export async function saveManualMultiJobOrders(items: {
                 qta: qtaNum,
                 department: targetDept,
                 dataConsegnaFinale: normalizedDeliveryDate,
-                dataFinePreparazione: normalizedDeliveryDate,
-                assignedDate: normalizedDeliveryDate,
+                dataFinePreparazione: (row as any).dataFinePreparazione ? String((row as any).dataFinePreparazione).trim() : '',
+                isManualWeekOverride: false,
                 postazioneLavoro: 'Da Assegnare',
                 sortIndex: 0,
                 numeroODLInterno: odlToAssign,
@@ -1529,17 +1543,7 @@ export async function bulkUpdateJobDeliveryDate(
 ): Promise<{ success: boolean; message: string; updatedCount: number }> {
     try {
         const val = (newDate || '').trim();
-        let isoWeek: number | null = null;
-        let weekYear: number | null = null;
-        let targetWeek: string | null = null;
-        if (val) {
-            const d = parseRobustDate(val) || new Date(val);
-            if (d && !isNaN(d.getTime())) {
-                isoWeek = getISOWeek(d);
-                weekYear = getISOWeekYear(d);
-                targetWeek = `${weekYear}-W${String(isoWeek).padStart(2, '0')}`;
-            }
-        }
+        const { isoWeek, weekYear, targetWeek } = computeWeekFieldsFromDeliveryDate(val);
 
         const batchSize = 450;
         for (let i = 0; i < jobIds.length; i += batchSize) {
@@ -1549,11 +1553,13 @@ export async function bulkUpdateJobDeliveryDate(
                 const ref = adminDb.collection("jobOrders").doc(id);
                 const updatePayload: Record<string, any> = {
                     dataConsegnaFinale: val,
+                    assignedDate: admin.firestore.FieldValue.delete(),
+                    isManualWeekOverride: false,
+                    isoWeek,
+                    weekYear,
+                    targetWeek,
                     updatedAt: new Date().toISOString(),
                 };
-                if (isoWeek !== null) updatePayload.isoWeek = isoWeek;
-                if (weekYear !== null) updatePayload.weekYear = weekYear;
-                if (targetWeek !== null) updatePayload.targetWeek = targetWeek;
                 batch.update(ref, updatePayload);
             });
             await batch.commit();

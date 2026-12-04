@@ -221,6 +221,7 @@ export { getJobDepartmentGroup, type MacroDepartmentCode };
 import { collection, onSnapshot, getDocs, query, where } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { getJobDisplayStatus, getDerivedJobStatus, rollbackLastCompletedPhase, type JobDisplayStatus } from '@/lib/job-status';
+import { resolveJobWeekAndYear } from '@/lib/job-week-utils';
 import {
   DEFAULT_MRP_SYNC_META,
   normalizeMrpSyncMeta,
@@ -443,66 +444,12 @@ export function generateAvailableWeeksFromJobs(jobs: JobOrder[] = []): WeekOptio
 }
 
 /**
- * FASE 48: Risoluzione Settimana e Anno Commessa (con Assegnazione Automatica / Fallback di Default)
- * 1. Rispetta la disassegnazione esplicita manuale ('unassigned' / 'Non ass.')
- * 2. Rispetta l'assegnazione manuale/forzata (assignedDate, targetWeek, isoWeek+weekYear)
- * 3. Fallback di Default: auto-seleziona la settimana da dataConsegnaFinale o dataFinePreparazione
+ * FASE 48 & FASE 123-BIS: Risoluzione Settimana e Anno Commessa tramite SSoT condivisa `resolveJobWeekAndYear`.
+ * Nei reparti produttivi fa fede esclusivamente `dataConsegnaFinale` (salvo override manuale esplicito da dropdown Settimana);
+ * `dataFinePreparazione` non influisce mai sul secchiello settimanale produttivo.
  */
 export function getJobWeekAndYear(job: JobOrder): { week: number; year: number } | null {
-  // 1. Disassegnazione esplicita manuale
-  if (job.targetWeek === 'unassigned' || job.targetWeek === 'Non ass.' || job.targetWeek === 'none') {
-    return null;
-  }
-
-  // 2. Data assegnata esplicitamente a mano
-  if (job.assignedDate && job.assignedDate.trim()) {
-    const d = parseRobustDate(job.assignedDate);
-    if (d && !isNaN(d.getTime())) {
-      return {
-        week: getISOWeek(d),
-        year: getISOWeekYear(d),
-      };
-    }
-  }
-
-  // 3. Campi isoWeek e weekYear espliciti
-  if (
-    typeof job.isoWeek === 'number' &&
-    typeof job.weekYear === 'number' &&
-    job.isoWeek > 0 &&
-    job.weekYear > 0
-  ) {
-    return {
-      week: job.isoWeek,
-      year: job.weekYear,
-    };
-  }
-
-  // 4. TargetWeek esplicito (formato YYYY-Www)
-  if (job.targetWeek && typeof job.targetWeek === 'string') {
-    const fullMatch = job.targetWeek.match(/^(\d{4})-W(\d{1,2})$/i);
-    if (fullMatch) {
-      return {
-        year: parseInt(fullMatch[1], 10),
-        week: parseInt(fullMatch[2], 10),
-      };
-    }
-  }
-
-  // 5. Fallback di default: Data Consegna Finale o Data Fine Preparazione
-  const fallbackDateStr =
-    (job.dataConsegnaFinale && job.dataConsegnaFinale.trim()) ||
-    (job.dataFinePreparazione && job.dataFinePreparazione.trim());
-
-  if (!fallbackDateStr) return null;
-
-  const dFallback = parseRobustDate(fallbackDateStr);
-  if (!dFallback || isNaN(dFallback.getTime())) return null;
-
-  return {
-    week: getISOWeek(dFallback),
-    year: getISOWeekYear(dFallback),
-  };
+  return resolveJobWeekAndYear(job);
 }
 
 /**
@@ -4138,6 +4085,7 @@ export default function ProgrammazioneClientPage({
       const emptyPatch: Partial<JobOrder> = {
         dataConsegnaFinale: '',
         assignedDate: undefined,
+        isManualWeekOverride: false,
         isoWeek: null,
         weekYear: null,
         targetWeek: null,
@@ -4196,6 +4144,7 @@ export default function ProgrammazioneClientPage({
     const optimisticPatch: Partial<JobOrder> = {
       dataConsegnaFinale: isoFormatted,
       assignedDate: undefined,
+      isManualWeekOverride: false,
       isoWeek: newWeek,
       weekYear: newYear,
       targetWeek: newTargetWeek,
@@ -5230,6 +5179,7 @@ export default function ProgrammazioneClientPage({
               ...j,
               dataConsegnaFinale: isoFormatted,
               assignedDate: undefined,
+              isManualWeekOverride: false,
               isoWeek: newWeek,
               weekYear: newYear,
               targetWeek: newTargetWeek,
@@ -5799,6 +5749,7 @@ export default function ProgrammazioneClientPage({
       const unassignPatch: Partial<JobOrder> = {
         targetWeek: 'unassigned',
         assignedDate: undefined,
+        isManualWeekOverride: false,
         isoWeek: null,
         weekYear: null,
       };
@@ -5842,6 +5793,7 @@ export default function ProgrammazioneClientPage({
 
     const assignPatch: Partial<JobOrder> = {
       assignedDate: mondayIso,
+      isManualWeekOverride: true,
       isoWeek: opt.weekNumber,
       weekYear: opt.year,
       targetWeek: targetWeekStr,

@@ -11,6 +11,7 @@ import { distributeTheoreticalTimes } from '@/lib/production-time-server-utils';
 import { buildJobBOMItemsFromArticle, calculateBOMRequirement, syncJobBOMItems } from '@/lib/inventory-utils';
 import { GlobalSettings } from '@/lib/settings-types';
 import { getJobDisplayStatus, evaluateJobStartEligibility } from '@/lib/job-status';
+import { computeWeekFieldsFromDeliveryDate } from '@/lib/job-week-utils';
 import { formatBulkStartFeedback } from '@/lib/bulk-start-feedback';
 import { bumpMrpSyncVersion } from '@/lib/mrp-sync';
 import {
@@ -641,17 +642,30 @@ export async function syncJobOrderDates(itemId: string, newDate: string, field: 
 
         const isGroup = itemId.startsWith('group-');
         const itemRef = adminDb.collection(isGroup ? 'workGroups' : 'jobOrders').doc(itemId);
-        const fieldName = field === 'delivery' ? 'dataConsegnaFinale' : 'dataFinePreparazione';
+
+        const updatePayload: Record<string, any> =
+            field === 'delivery'
+                ? (() => {
+                    const { isoWeek, weekYear, targetWeek } = computeWeekFieldsFromDeliveryDate(normalized);
+                    return {
+                        dataConsegnaFinale: normalized,
+                        isoWeek,
+                        weekYear,
+                        targetWeek,
+                        assignedDate: admin.firestore.FieldValue.delete(),
+                        isManualWeekOverride: false,
+                        updatedAt: admin.firestore.Timestamp.now(),
+                    };
+                })()
+                : {
+                    dataFinePreparazione: normalized,
+                    updatedAt: admin.firestore.Timestamp.now(),
+                };
 
         await adminDb.runTransaction(async (t) => {
             const snap = await t.get(itemRef);
             if (!snap.exists) throw new Error("Elemento non trovato.");
-            
-            const updatePayload = { 
-                [fieldName]: normalized,
-                updatedAt: admin.firestore.Timestamp.now()
-            };
-            
+
             t.update(itemRef, updatePayload);
 
             if (isGroup) {
@@ -666,6 +680,7 @@ export async function syncJobOrderDates(itemId: string, newDate: string, field: 
         revalidatePath('/admin/data-management');
         revalidatePath('/admin/resource-planning');
         revalidatePath('/admin/production-console');
+        revalidatePath('/admin/programmazione');
         
         return { success: true, message: 'Data sincronizzata con successo.' };
     } catch (error) {
@@ -1211,6 +1226,7 @@ export async function updateJobOrder(jobId: string, data: {
     expectedMinutes?: number;
     details?: string;
     articleCode?: string;
+    note?: string;
 }) {
     try {
         const jobRef = adminDb.collection("jobOrders").doc(jobId);
@@ -1219,13 +1235,69 @@ export async function updateJobOrder(jobId: string, data: {
         
         const job = jobSnap.data() as JobOrder;
 
-        // FASE 43: SSoT Security Check - Only "Pianificata" (or null/pending) can be edited.
-        // Block modification if status is "In Produzione", "Completato Prod." or "Spedito".
+        // Normalizzazione date nel formato standard YYYY-MM-DD
+        const normalizedPrep = normalizeDateStr(data.dataFinePreparazione) || '';
+        const normalizedDelivery = normalizeDateStr(data.dataConsegnaFinale) || '';
+        const existingDelivery = normalizeDateStr(job.dataConsegnaFinale) || (job.dataConsegnaFinale || '').trim();
+        const deliveryChanged = normalizedDelivery !== existingDelivery;
+
+        // FASE 43 & FASE 123-BIS:
+        // - Completato Prod. / Spedito: bloccate completamente.
+        // - In Produzione: consente l'aggiornamento sicuro di dataConsegnaFinale, dataFinePreparazione (e note)
+        //   senza toccare campi strutturali (articolo, qta, ciclo, fasi, tempi).
         const displayStatus = getJobDisplayStatus(job);
-        if (displayStatus === 'In Produzione' || displayStatus === 'Completato Prod.' || displayStatus === 'Spedito') {
+        if (displayStatus === 'Completato Prod.' || displayStatus === 'Spedito') {
             return {
                 success: false,
-                message: `La commessa si trova nello stato "${displayStatus}" e non può essere modificata. Solo le commesse in stato "Pianificata" sono modificabili.`
+                message: `La commessa si trova nello stato "${displayStatus}" e non può essere modificata.`
+            };
+        }
+
+        if (displayStatus === 'In Produzione') {
+            const nowIso = new Date().toISOString();
+            const inProdUpdate: Record<string, any> = {
+                dataFinePreparazione: normalizedPrep,
+                dataConsegnaFinale: normalizedDelivery,
+                updatedAt: admin.firestore.Timestamp.now(),
+            };
+            const clientUpdatedFields: Partial<JobOrder> = {
+                id: jobId,
+                dataFinePreparazione: normalizedPrep,
+                dataConsegnaFinale: normalizedDelivery,
+                updatedAt: nowIso,
+            };
+
+            if (data.note !== undefined) {
+                inProdUpdate.note = data.note;
+                clientUpdatedFields.note = data.note;
+            }
+
+            if (deliveryChanged || Boolean(job.assignedDate && !job.isManualWeekOverride)) {
+                const { isoWeek, weekYear, targetWeek } = computeWeekFieldsFromDeliveryDate(normalizedDelivery);
+                inProdUpdate.isoWeek = isoWeek;
+                inProdUpdate.weekYear = weekYear;
+                inProdUpdate.targetWeek = targetWeek;
+                inProdUpdate.assignedDate = admin.firestore.FieldValue.delete();
+                inProdUpdate.isManualWeekOverride = false;
+
+                clientUpdatedFields.isoWeek = isoWeek;
+                clientUpdatedFields.weekYear = weekYear;
+                clientUpdatedFields.targetWeek = targetWeek;
+                clientUpdatedFields.assignedDate = undefined;
+                clientUpdatedFields.isManualWeekOverride = false;
+            }
+
+            await jobRef.update(inProdUpdate);
+            await bumpMrpSyncVersion('jobsBom', 'data-management:updateJobOrder:inProductionDates');
+            revalidatePath('/admin/data-management');
+            revalidatePath('/admin/programmazione');
+            revalidatePath('/admin/production-console');
+
+            return {
+                success: true,
+                message: 'Date commessa aggiornate con successo (campi strutturali protetti su commessa avviata).',
+                newJobId: jobId,
+                updatedFields: serializeForClient(clientUpdatedFields),
             };
         }
 
@@ -1233,9 +1305,6 @@ export async function updateJobOrder(jobId: string, data: {
         const oldArticle = (job.details || '').trim().toUpperCase();
         const isArticleChanged = Boolean(finalArticle && finalArticle !== oldArticle);
 
-        // Normalizzazione date nel formato standard YYYY-MM-DD e parsing sicuro numeri
-        const normalizedPrep = normalizeDateStr(data.dataFinePreparazione) || '';
-        const normalizedDelivery = normalizeDateStr(data.dataConsegnaFinale) || '';
         const parsedQta = parseSafeDecimal(data.qta, 1);
         const parsedExpectedMinutes = data.expectedMinutes !== undefined ? parseSafeDecimal(data.expectedMinutes, 0) : undefined;
 
@@ -1255,12 +1324,19 @@ export async function updateJobOrder(jobId: string, data: {
             updatePayload.details = finalArticle;
         }
 
-        if (updatePayload.dataConsegnaFinale) {
-            const d = parseRobustDate(updatePayload.dataConsegnaFinale);
-            if (d && !isNaN(d.getTime())) {
-                updatePayload.isoWeek = getISOWeek(d);
-                updatePayload.weekYear = getISOWeekYear(d);
-                updatePayload.targetWeek = `${updatePayload.weekYear}-W${String(updatePayload.isoWeek).padStart(2, '0')}`;
+        const shouldResetManualWeek = deliveryChanged || Boolean(job.assignedDate && !job.isManualWeekOverride);
+        if (shouldResetManualWeek) {
+            const { isoWeek, weekYear, targetWeek } = computeWeekFieldsFromDeliveryDate(normalizedDelivery);
+            updatePayload.isoWeek = isoWeek;
+            updatePayload.weekYear = weekYear;
+            updatePayload.targetWeek = targetWeek;
+            updatePayload.isManualWeekOverride = false;
+        } else if (updatePayload.dataConsegnaFinale) {
+            const { isoWeek, weekYear, targetWeek } = computeWeekFieldsFromDeliveryDate(updatePayload.dataConsegnaFinale);
+            if (isoWeek !== null) {
+                updatePayload.isoWeek = isoWeek;
+                updatePayload.weekYear = weekYear;
+                updatePayload.targetWeek = targetWeek;
             }
         }
 
@@ -1362,13 +1438,17 @@ export async function updateJobOrder(jobId: string, data: {
             const newDocRef = adminDb.collection("jobOrders").doc(newJobId);
 
             // Create full migrated document data
-            const migratedJob = {
+            const migratedJob: Record<string, any> = {
                 ...job,
                 ...sanitizedPayload,
                 id: newJobId,
                 ordinePF: updatePayload.ordinePF,
                 annoCompetenza: targetAnno
             };
+            if (shouldResetManualWeek) {
+                delete migratedJob.assignedDate;
+                migratedJob.isManualWeekOverride = false;
+            }
 
             batch.set(newDocRef, JSON.parse(JSON.stringify(migratedJob)));
             batch.delete(jobRef);
@@ -1437,7 +1517,11 @@ export async function updateJobOrder(jobId: string, data: {
             }
         } else {
             // Document ID is not changing, just update in place
-            batch.update(jobRef, sanitizedPayload);
+            const inPlacePayload: Record<string, any> = {
+                ...sanitizedPayload,
+                ...(shouldResetManualWeek ? { assignedDate: admin.firestore.FieldValue.delete(), isManualWeekOverride: false } : {}),
+            };
+            batch.update(jobRef, inPlacePayload);
         }
 
         await batch.commit();
@@ -1448,14 +1532,18 @@ export async function updateJobOrder(jobId: string, data: {
         revalidatePath('/admin/programmazione');
         revalidatePath('/admin/production-console');
 
-        // FASE 59: Serializzazione rigorosa al 100% per evitare errori di render client-side
+        // FASE 59 & FASE 123-BIS: Serializzazione rigorosa al 100% + azzeramento assignedDate client
         const safeUpdatedFields = serializeForClient({
             ...sanitizedPayload,
             id: newJobId,
             ordinePF: (data.ordinePF || '').trim(),
             details: finalArticle || job.details,
+            ...(shouldResetManualWeek ? { isManualWeekOverride: false } : {}),
             updatedAt: new Date().toISOString()
         });
+        if (shouldResetManualWeek) {
+            (safeUpdatedFields as any).assignedDate = undefined;
+        }
 
         return { 
             success: true, 

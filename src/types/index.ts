@@ -143,6 +143,7 @@ export interface JobOrder {
   isPrinted?: boolean;
   odlPrinted?: boolean;
   assignedDate?: string;
+  isManualWeekOverride?: boolean;
   isPriority?: boolean;
   sortIndex?: number;
   isCarryover?: boolean;
