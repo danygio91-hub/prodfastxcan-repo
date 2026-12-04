@@ -6,6 +6,7 @@ import {
   hydrateMaterialWithWithdrawals,
   normStockLot,
   previewWithdrawalImpact,
+  stripDerivedBatchFields,
 } from './stock-logic';
 import type { MaterialWithdrawal, RawMaterial } from '@/types';
 
@@ -310,5 +311,97 @@ describe('FASE 80: SSoT Stock Logic & Operator Alignment', () => {
     expect(preview.currentAvailableUnits).toBe(105);
     expect(preview.isOverdraw).toBe(false);
     expect(preview.estimatedRemainingUnits).toBe(0);
+  });
+});
+
+describe('FASE 119-BIS: batches puliti e peso senza fallback 1:1', () => {
+  it('stripDerivedBatchFields rimuove currentQuantity / currentWeightKg e conserva i dati sorgente (incluso isExhausted)', () => {
+    const hydrated = hydrateMaterialWithWithdrawals(makeMaterial(), [makeWithdrawal('LOT-A', 300)]);
+    expect(hydrated.batches?.[0].currentQuantity).toBe(0);
+    expect(hydrated.batches?.[0].currentWeightKg).toBe(0);
+
+    const stripped = stripDerivedBatchFields(hydrated.batches);
+    expect(stripped).toHaveLength(1);
+    expect('currentQuantity' in stripped[0]).toBe(false);
+    expect('currentWeightKg' in stripped[0]).toBe(false);
+    expect(stripped[0]).toMatchObject({
+      id: 'b-1',
+      lotto: 'LOT-A',
+      netQuantity: 300,
+      grossWeight: 302,
+      tareWeight: 2,
+      isExhausted: true,
+    });
+    // input non mutato
+    expect(hydrated.batches?.[0].currentQuantity).toBe(0);
+    expect(stripDerivedBatchFields(undefined)).toEqual([]);
+  });
+
+  it('500 mt di Guaina senza fattore di conversione -> currentWeightKg === 0 (mai 500 kg)', () => {
+    const guaina = makeMaterial({
+      code: 'GUAINA-01',
+      type: 'GUAINA',
+      unitOfMeasure: 'mt',
+      rapportoKgMt: undefined,
+      conversionFactor: undefined,
+      currentStockUnits: 500,
+      batches: [
+        {
+          id: 'g-1',
+          lotto: 'LOT-G',
+          ddt: 'DDT-G',
+          date: '2026-01-10T00:00:00.000Z',
+          grossWeight: 0,
+          tareWeight: 0,
+          netQuantity: 500,
+          isExhausted: false,
+        },
+      ],
+    });
+    const hydrated = hydrateMaterialWithWithdrawals(guaina, []);
+    expect(hydrated.currentStockUnits).toBe(500);
+    expect(hydrated.currentWeightKg).toBe(0);
+    expect(hydrated.batches?.[0].currentWeightKg).toBe(0);
+
+    const zeroFactor = hydrateMaterialWithWithdrawals({ ...guaina, rapportoKgMt: 0, conversionFactor: 0 }, []);
+    expect(zeroFactor.currentWeightKg).toBe(0);
+
+    const disabledConversion = hydrateMaterialWithWithdrawals(
+      { ...guaina, rapportoKgMt: 0.2 },
+      [],
+      {
+        rawMaterialTypes: [
+          { id: 'GUAINA', label: 'Guaina', defaultUnit: 'mt', hasConversion: false },
+        ],
+      }
+    );
+    expect(disabledConversion.currentWeightKg).toBe(0);
+    expect(disabledConversion.batches?.[0].currentWeightKg).toBe(0);
+  });
+
+  it('100 mt con fattore 0.25 kg/mt -> currentWeightKg === 25', () => {
+    const treccia = makeMaterial({
+      code: 'TRECCIA-01',
+      type: 'BOB',
+      unitOfMeasure: 'mt',
+      rapportoKgMt: 0.25,
+      currentStockUnits: 100,
+      batches: [
+        {
+          id: 't-1',
+          lotto: 'LOT-T',
+          ddt: 'DDT-T',
+          date: '2026-01-10T00:00:00.000Z',
+          grossWeight: 25,
+          tareWeight: 0,
+          netQuantity: 100,
+          isExhausted: false,
+        },
+      ],
+    });
+    const hydrated = hydrateMaterialWithWithdrawals(treccia, []);
+    expect(hydrated.currentStockUnits).toBe(100);
+    expect(hydrated.currentWeightKg).toBe(25);
+    expect(hydrated.batches?.[0].currentWeightKg).toBe(25);
   });
 });

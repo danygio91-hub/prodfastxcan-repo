@@ -62,22 +62,10 @@ export async function getPackagingItems(): Promise<Packaging[]> {
  */
 export async function searchInventoryMaterials(query: string): Promise<RawMaterial[]> {
   const cleanQuery = (query || '').trim().toLowerCase();
-  const [materialsSnap, withdrawalsSnap] = await Promise.all([
-    adminDb.collection('rawMaterials').get(),
-    adminDb.collection('materialWithdrawals').get(),
-  ]);
+  const materialsSnap = await adminDb.collection('rawMaterials').get();
 
-  const withdrawalsByMaterial = new Map<string, MaterialWithdrawal[]>();
-  withdrawalsSnap.docs.forEach((doc) => {
-    const data = doc.data() as MaterialWithdrawal;
-    if (!data.materialId) return;
-    const list = withdrawalsByMaterial.get(data.materialId) || [];
-    list.push({ ...data, id: doc.id });
-    withdrawalsByMaterial.set(data.materialId, list);
-  });
-
-  const results: RawMaterial[] = [];
-
+  // FASE 119-BIS: filtra prima i materiali corrispondenti (max 30), poi legge gli scarichi SOLO per quei materialId
+  const matched: RawMaterial[] = [];
   for (const doc of materialsSnap.docs) {
     const raw = { ...(doc.data() as RawMaterial), id: doc.id };
     const codeMatch = (raw.code || '').toLowerCase().includes(cleanQuery);
@@ -85,16 +73,40 @@ export async function searchInventoryMaterials(query: string): Promise<RawMateri
     const lotMatch = (raw.batches || []).some((b) =>
       (b.lotto || '').toLowerCase().includes(cleanQuery)
     );
-
     if (!cleanQuery || codeMatch || descMatch || lotMatch) {
-      const matWithdrawals = withdrawalsByMaterial.get(raw.id) || [];
-      const hydrated = hydrateMaterialWithWithdrawals(raw, matWithdrawals);
-      results.push(hydrated);
+      matched.push(raw);
     }
   }
 
-  results.sort((a, b) => (a.code || '').localeCompare(b.code || ''));
-  return serializeFirestoreData(results.slice(0, 30));
+  matched.sort((a, b) => (a.code || '').localeCompare(b.code || ''));
+  const topMaterials = matched.slice(0, 30);
+  if (topMaterials.length === 0) return [];
+
+  const matIds = topMaterials.map((m) => m.id);
+  const withdrawalsByMaterial = new Map<string, MaterialWithdrawal[]>();
+  const idChunks: string[][] = [];
+  for (let i = 0; i < matIds.length; i += 30) {
+    idChunks.push(matIds.slice(i, i + 30));
+  }
+  const withdrawalSnaps = await Promise.all(
+    idChunks.map((chunk) =>
+      adminDb.collection('materialWithdrawals').where('materialId', 'in', chunk).get()
+    )
+  );
+  for (const snap of withdrawalSnaps) {
+    snap.docs.forEach((doc) => {
+      const data = doc.data() as MaterialWithdrawal;
+      if (!data.materialId || data.status === 'cancelled') return;
+      const list = withdrawalsByMaterial.get(data.materialId) || [];
+      list.push({ ...data, id: doc.id });
+      withdrawalsByMaterial.set(data.materialId, list);
+    });
+  }
+
+  const results = topMaterials.map((raw) =>
+    hydrateMaterialWithWithdrawals(raw, withdrawalsByMaterial.get(raw.id) || [])
+  );
+  return serializeFirestoreData(results);
 }
 
 const inventoryBatchSchema = z.object({

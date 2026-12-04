@@ -1,10 +1,52 @@
 import { RawMaterial, RawMaterialBatch, MaterialWithdrawal } from '@/types';
+import { findMaterialTypeConfig, type GlobalSettings } from './settings-types';
 
 /**
  * Normalizza un codice lotto per lookup/aggregazioni case-insensitive e trim-safe.
  */
 export function normStockLot(lotto?: string | null): string {
     return (lotto || 'SENZA_LOTTO').trim().toUpperCase();
+}
+
+/**
+ * FASE 119-BIS: Campi derivati runtime (calcolati da hydrateMaterialWithWithdrawals) che NON devono mai
+ * essere persistiti dentro `rawMaterials.batches[]` su Firestore.
+ */
+export const DERIVED_BATCH_RUNTIME_FIELDS = ['currentQuantity', 'currentWeightKg'] as const;
+
+/**
+ * FASE 119-BIS: Rimuove i campi derivati runtime dai batch prima della scrittura su Firestore,
+ * lasciando solo i dati sorgente del lotto (incluso `isExhausted`).
+ */
+export function stripDerivedBatchFields(batches: RawMaterialBatch[] | null | undefined): RawMaterialBatch[] {
+    return (Array.isArray(batches) ? batches : []).map((b) => {
+        const clean: Record<string, any> = { ...(b as any) };
+        for (const f of DERIVED_BATCH_RUNTIME_FIELDS) {
+            delete clean[f];
+        }
+        return clean as RawMaterialBatch;
+    });
+}
+
+/**
+ * FASE 119-BIS: Fattore kg per unità base SENZA fallback 1:1 fittizio.
+ * Restituisce 0 se il materiale è in mt/n/pz privo di fattore valido o se la tipologia
+ * in GlobalSettings ha `hasConversion === false`.
+ */
+export function resolveStrictWeightFactor(
+    material: Partial<RawMaterial>,
+    globalSettings?: Partial<GlobalSettings> | null
+): number {
+    const uom = String(material.unitOfMeasure || '').trim().toLowerCase();
+    if (uom === 'kg') return 1;
+    if (globalSettings && material.type) {
+        const typeCfg = findMaterialTypeConfig(material.type, globalSettings);
+        if (typeCfg?.hasConversion === false) return 0;
+    }
+    const raw = uom === 'mt' || uom === 'm'
+        ? Number(material.rapportoKgMt || material.conversionFactor || 0)
+        : Number(material.conversionFactor || 0);
+    return Number.isFinite(raw) && raw > 0 ? raw : 0;
 }
 
 export interface HydratedLotInfo {
@@ -20,7 +62,11 @@ export interface HydratedLotInfo {
  * Re-calculates and hydrates material batches with live residual stock based on recorded withdrawals.
  * Mirroring the logic from Admin's getAllGroupedBatches to ensure 100% parity.
  */
-export function hydrateMaterialWithWithdrawals(material: RawMaterial, withdrawals: MaterialWithdrawal[]): RawMaterial {
+export function hydrateMaterialWithWithdrawals(
+    material: RawMaterial,
+    withdrawals: MaterialWithdrawal[],
+    globalSettings?: Partial<GlobalSettings> | null
+): RawMaterial {
     const hydratedMaterial = JSON.parse(JSON.stringify(material)) as RawMaterial;
 
     const normLot = normStockLot;
@@ -61,8 +107,9 @@ export function hydrateMaterialWithWithdrawals(material: RawMaterial, withdrawal
             if (hydratedMaterial.unitOfMeasure === 'kg') {
                 batch.currentWeightKg = batch.currentQuantity;
             } else {
-                const batchFactor = (hydratedMaterial.unitOfMeasure === 'mt' ? (hydratedMaterial.rapportoKgMt || hydratedMaterial.conversionFactor) : hydratedMaterial.conversionFactor) || 1;
-                batch.currentWeightKg = Number((batch.currentQuantity * batchFactor).toFixed(3));
+                // FASE 119-BIS: nessun fallback 1:1 fittizio -> senza fattore il peso è 0 (N/D)
+                const batchFactor = resolveStrictWeightFactor(hydratedMaterial, globalSettings);
+                batch.currentWeightKg = batchFactor > 0 ? Number((batch.currentQuantity * batchFactor).toFixed(3)) : 0;
             }
 
             // TASSATIVO: Ricalcola l'estenuazione in base al residuo reale idratato
@@ -83,8 +130,8 @@ export function hydrateMaterialWithWithdrawals(material: RawMaterial, withdrawal
     if (hydratedMaterial.unitOfMeasure === 'kg') {
         hydratedMaterial.currentWeightKg = hydratedMaterial.currentStockUnits;
     } else {
-        const factor = (hydratedMaterial.unitOfMeasure === 'mt' ? (hydratedMaterial.rapportoKgMt || hydratedMaterial.conversionFactor) : hydratedMaterial.conversionFactor) || 1;
-        hydratedMaterial.currentWeightKg = Number((hydratedMaterial.currentStockUnits * factor).toFixed(3));
+        const factor = resolveStrictWeightFactor(hydratedMaterial, globalSettings);
+        hydratedMaterial.currentWeightKg = factor > 0 ? Number((hydratedMaterial.currentStockUnits * factor).toFixed(3)) : 0;
     }
 
     return hydratedMaterial;

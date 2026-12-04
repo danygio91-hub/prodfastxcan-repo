@@ -2,15 +2,9 @@
 
 import { adminDb } from '@/lib/firebase-admin';
 import * as admin from 'firebase-admin';
-import type { RawMaterial, RawMaterialBatch, Packaging, InventoryRecord, Operator } from '@/types';
-import * as z from 'zod';
+import type { RawMaterial, Packaging, InventoryRecord } from '@/types';
 import { revalidatePath } from 'next/cache';
 import { ensureAdmin } from '@/lib/server-auth';
-
-import { getGlobalSettings } from '@/lib/settings-actions';
-import { calculateInventoryMovement } from '@/lib/inventory-utils';
-import { recalculateMaterialStock } from '@/lib/stock-sync';
-import { bumpMrpSyncVersion } from '@/lib/mrp-sync';
 
 function convertTimestamps(obj: any): any {
     if (obj instanceof Date) return obj.toISOString();
@@ -20,6 +14,9 @@ function convertTimestamps(obj: any): any {
     }
     return obj;
 }
+
+const LEGACY_DEPRECATION_PREFIX =
+    'Azione deprecata: gestire le rilevazioni esclusivamente dal Registro Inventario SSoT (/admin/inventory-ledger)';
 
 export async function getPackagingItems(): Promise<Packaging[]> {
   const snap = await adminDb.collection('packaging').orderBy("name").get();
@@ -84,73 +81,28 @@ export async function rejectInventoryRecord(id: string, uid: string) {
     return { success: true, message: 'Rifiutata.' };
 }
 
-export async function revertInventoryRecordStatus(id: string, uid: string) {
+/**
+ * FASE 119-BIS: SIGILLATA. Lo storno passa esclusivamente da `revertLedgerInventoryRecord`
+ * (/admin/inventory-ledger), che gestisce batch RETTIFICA_INVENTARIO e materialWithdrawals.
+ */
+export async function revertInventoryRecordStatus(_id: string, uid: string): Promise<{ success: boolean; message: string; }> {
     await ensureAdmin(uid);
-    await adminDb.runTransaction(async (transaction) => {
-        const rSnap = await transaction.get(adminDb.collection('inventoryRecords').doc(id));
-        if (!rSnap.exists) return;
-        const rec = rSnap.data() as InventoryRecord;
-        if (rec.status === 'approved') {
-            const mRef = adminDb.collection('rawMaterials').doc(rec.materialId);
-            const [mSnap, withdrawalsSnap] = await Promise.all([
-                transaction.get(mRef),
-                adminDb.collection('materialWithdrawals').where('materialId', '==', rec.materialId).get()
-            ]);
-
-            if (mSnap.exists) {
-                const mat = mSnap.data() as RawMaterial;
-                const withdrawals = withdrawalsSnap.docs.map((d: any) => d.data());
-                const batch = (mat.batches || []).find(b => b.inventoryRecordId === id);
-                if (batch) {
-                    const updatedBatches = (mat.batches || []).filter(b => b.inventoryRecordId !== id);
-                    transaction.update(mRef, { 
-                        batches: updatedBatches,
-                        stock: admin.firestore.FieldValue.increment(-(batch.netQuantity || 0)),
-                        currentStockUnits: admin.firestore.FieldValue.increment(-(batch.netQuantity || 0)),
-                        currentWeightKg: admin.firestore.FieldValue.increment(-((batch.grossWeight || 0) - (batch.tareWeight || 0)))
-                    });
-                }
-            }
-        }
-        transaction.update(adminDb.collection('inventoryRecords').doc(id), { status: 'pending', approvedBy: admin.firestore.FieldValue.delete(), approvedAt: admin.firestore.FieldValue.delete() });
-    });
-    await bumpMrpSyncVersion('stock', 'inventory-management:revertInventoryRecordStatus');
-    revalidatePath('/admin/inventory-management');
-    revalidatePath('/admin/raw-material-management');
-    return { success: true, message: 'Annullata.' };
+    return {
+        success: false,
+        message: `${LEGACY_DEPRECATION_PREFIX} con il comando Storno.`,
+    };
 }
 
-export async function updateInventoryRecord(id: string, qty: number, unit: string, packId: string, uid: string) {
+/**
+ * FASE 119-BIS: SIGILLATA. La modifica delle rilevazioni pendenti passa esclusivamente da
+ * `updatePendingLedgerInventoryRecord` (/admin/inventory-ledger).
+ */
+export async function updateInventoryRecord(_id: string, _qty: number, _unit: string, _packId: string, uid: string): Promise<{ success: boolean; message: string; }> {
     await ensureAdmin(uid);
-    const snap = await adminDb.collection('inventoryRecords').doc(id).get();
-    if (!snap.exists) return { success: false, message: 'Registrazione non trovata.' };
-    
-    const mat = await getMaterialById(snap.data()?.materialId);
-    if (!mat) return { success: false, message: 'Materiale non trovato.' };
-
-    let tare = 0;
-    if (packId && packId !== 'none') {
-        const pSnap = await adminDb.collection('packaging').doc(packId).get();
-        tare = pSnap.data()?.weightKg || 0;
-    }
-
-    const factor = (unit === 'mt') 
-        ? (mat.rapportoKgMt || mat.conversionFactor || 0)
-        : (mat.conversionFactor || 0);
-
-    let net = unit === 'kg' ? qty - tare : qty * factor;
-    
-    await adminDb.collection('inventoryRecords').doc(id).update({ 
-        inputQuantity: qty, 
-        inputUnit: unit, 
-        packagingId: packId === 'none' ? null : packId, 
-        tareWeight: tare, 
-        netWeight: net, 
-        grossWeight: unit === 'kg' ? qty : net + tare 
-    });
-    
-    revalidatePath('/admin/inventory-management');
-    return { success: true, message: 'Aggiornata.' };
+    return {
+        success: false,
+        message: `${LEGACY_DEPRECATION_PREFIX} con il comando Modifica.`,
+    };
 }
 
 export async function approveMultipleInventoryRecords(_ids: string[], uid: string): Promise<{ success: boolean; message: string; }> {

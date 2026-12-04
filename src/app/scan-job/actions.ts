@@ -308,8 +308,16 @@ export async function getRawMaterialByCode(code: string | undefined): Promise<Ra
     const trimmed = (code || '').trim();
     if (!trimmed) return { error: `Il codice inserito è vuoto.`, title: 'Codice Vuoto' };
     const snap = await adminDb.collection("rawMaterials").where("code_normalized", "==", trimmed.toLowerCase()).get();
-    if (snap.empty) return { error: `Materia prima "${trimmed}" non trovata a sistema.`, title: 'Materiale non Trovato' };
-    const materialData = { ...snap.docs[0].data(), id: snap.docs[0].id } as RawMaterial;
+    let materialDoc = snap.empty ? null : snap.docs[0];
+    if (!materialDoc) {
+        // FASE 119-BIS: fallback su `code` esatto (trim/uppercase) per materiali appena importati o privi di code_normalized
+        const upper = trimmed.toUpperCase();
+        const candidates = Array.from(new Set([trimmed, upper]));
+        const fallbackSnap = await adminDb.collection("rawMaterials").where("code", "in", candidates).limit(1).get();
+        if (!fallbackSnap.empty) materialDoc = fallbackSnap.docs[0];
+    }
+    if (!materialDoc) return { error: `Materia prima "${trimmed}" non trovata a sistema.`, title: 'Materiale non Trovato' };
+    const materialData = { ...materialDoc.data(), id: materialDoc.id } as RawMaterial;
 
     // Fetch withdrawals for hydration (SSoT)
     const wSnap = await adminDb.collection("materialWithdrawals").where("materialId", "==", materialData.id).get();

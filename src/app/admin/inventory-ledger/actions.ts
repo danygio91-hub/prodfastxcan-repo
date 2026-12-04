@@ -565,7 +565,7 @@ export async function approveLedgerInventoryRecord(
           withdrawals
         );
 
-        transaction.update(materialRef, { batches: rehydrated.batches });
+        // FASE 119-BIS: unica scrittura atomica del documento materiale (batches puliti + stock) via recalculateMaterialStock
         await recalculateMaterialStock(rawMaterial.id, transaction, {
           material: rehydrated,
           withdrawals,
@@ -617,7 +617,7 @@ export async function approveLedgerInventoryRecord(
         ];
         const rehydrated = hydrateMaterialWithWithdrawals(rawMaterial, updatedWithdrawals);
 
-        transaction.update(materialRef, { batches: rehydrated.batches });
+        // FASE 119-BIS: unica scrittura atomica del documento materiale (batches puliti + stock) via recalculateMaterialStock
         await recalculateMaterialStock(rawMaterial.id, transaction, {
           material: rehydrated,
           withdrawals: updatedWithdrawals,
@@ -840,7 +840,7 @@ export async function writeOffUnscannedLots(
           ];
           const rehydrated = hydrateMaterialWithWithdrawals(rawMaterial, updatedWithdrawals);
 
-          transaction.update(materialRef, { batches: rehydrated.batches });
+          // FASE 119-BIS: unica scrittura atomica del documento materiale via recalculateMaterialStock
           await recalculateMaterialStock(rawMaterial.id, transaction, {
             material: rehydrated,
             withdrawals: updatedWithdrawals,
@@ -971,7 +971,7 @@ export async function revertLedgerInventoryRecord(
         updatedWithdrawals
       );
 
-      transaction.update(materialRef, { batches: rehydrated.batches });
+      // FASE 119-BIS: unica scrittura atomica del documento materiale via recalculateMaterialStock
       await recalculateMaterialStock(rawMaterial.id, transaction, {
         material: rehydrated,
         withdrawals: updatedWithdrawals,

@@ -1,6 +1,6 @@
 import { adminDb } from './firebase-admin';
 import { RawMaterial, RawMaterialBatch, MaterialWithdrawal } from '@/types';
-import { hydrateMaterialWithWithdrawals } from './stock-logic';
+import { hydrateMaterialWithWithdrawals, stripDerivedBatchFields } from './stock-logic';
 
 /**
  * SOURCE OF TRUTH (SSoT) SYNC ENGINE
@@ -46,7 +46,8 @@ export async function recalculateMaterialStock(
 
     // 2. Sync isExhausted flags on persisted batches from hydrated SSoT
     const hydratedById = new Map((hydrated.batches || []).map((b) => [b.id, b]));
-    const syncedBatches = (material.batches || []).map((b) => {
+    // FASE 119-BIS: salva solo dati sorgente del lotto (niente currentQuantity / currentWeightKg)
+    const syncedBatches = stripDerivedBatchFields(material.batches || []).map((b) => {
         const hb = hydratedById.get(b.id);
         if (!hb) return b;
         return {

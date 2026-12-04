@@ -441,7 +441,7 @@ export default function InventoryPage() {
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h1 className="text-3xl font-bold font-headline tracking-tight flex items-center gap-3">
                 <Warehouse className="h-8 w-8 text-primary" />
-                Registrazione Inventario (SSoT)
+                Registrazione Inventario
               </h1>
               {activeSession ? (
                 <Badge className="bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1 text-xs font-semibold">
@@ -729,10 +729,12 @@ export default function InventoryPage() {
                             Peso Netto Teorico (KG)
                           </span>
                           <span className="text-lg font-bold text-foreground">
-                            {formatDisplayStock(
-                              activeLotIdentikit ? activeLotIdentikit.theoreticalWeightKg : 0,
-                              'kg'
-                            )}
+                            {scannedMaterial.unitOfMeasure !== 'kg' && liveMaterialFactor <= 0
+                              ? 'N/D (nessun fattore peso)'
+                              : formatDisplayStock(
+                                  activeLotIdentikit ? activeLotIdentikit.theoreticalWeightKg : 0,
+                                  'kg'
+                                )}
                           </span>
                         </div>
                       </div>
