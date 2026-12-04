@@ -148,6 +148,10 @@ export interface JobOrder {
   isCarryover?: boolean;
   packingListId?: string;
   excludedFromPackingList?: boolean;
+  isNcOrder?: boolean;
+  sourceNcId?: string;
+  sourceNcCode?: string;
+  ncShippingReason?: string;
   technicalNotes?: string;
   technicalDrawingUrl?: string;
   /** @deprecated Usa technicalNotes e technicalDrawingUrl */
@@ -524,6 +528,35 @@ export interface ProductionProblemReport {
   resolutionNotes?: string;
   source?: 'standalone' | 'phase_pause';
   isSanatoria?: boolean;
+}
+
+export interface NonConformityCase {
+  id: string;
+  ncCode: string;
+  year: number;
+  sequenceNumber: number;
+  origin: 'client' | 'internal' | 'incoming';
+  status: 'open' | 'in_production' | 'resolved';
+  customerName?: string;
+  articleId?: string;
+  articleCode?: string;
+  quantity?: number;
+  reason?: string;
+  notes?: string;
+  originalJobId?: string;
+  originalOrderPF?: string;
+  resolutionType?: 'administrative' | 'production_order';
+  adminResolutionReason?: string;
+  resolutionNotes?: string;
+  shippingReason?: string;
+  linkedJobId?: string;
+  linkedOrderPF?: string;
+  linkedJobStatus?: string;
+  sourceProductionProblemId?: string;
+  createdAt: Date | string;
+  createdBy: string;
+  resolvedAt?: Date | string;
+  resolvedBy?: string;
 }
 
 export interface InventoryRecord {

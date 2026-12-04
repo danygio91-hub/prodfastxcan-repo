@@ -20,6 +20,7 @@ import { useToast } from '@/hooks/use-toast';
 import { createPackingList, getArticlesByCodes, getPackingLists, cancelPackingList } from './actions';
 import { generatePackingListPDF } from '@/lib/packing-pdf-utils';
 import { useAuth } from '@/components/auth/AuthProvider';
+import { getNcShippingReasonLabel } from '@/lib/nc-utils';
 import { cn } from '@/lib/utils';
 
 interface PackingRow {
@@ -38,6 +39,8 @@ interface PackingRow {
 
 interface OrderGroup {
     numeroODL: string;
+    isNcOrder?: boolean;
+    ncShippingReason?: string;
     articles: Record<string, PackingRow>;
 }
 
@@ -123,7 +126,17 @@ export default function PackingClientPage({ initialJobs }: PackingClientPageProp
                     groups[cliente] = { cliente, orders: {} };
                 }
                 if (!groups[cliente].orders[orderNum]) {
-                    groups[cliente].orders[orderNum] = { numeroODL: orderNum, articles: {} };
+                    groups[cliente].orders[orderNum] = {
+                        numeroODL: orderNum,
+                        isNcOrder: Boolean(job.isNcOrder || job.sourceNcCode),
+                        ncShippingReason: job.ncShippingReason,
+                        articles: {},
+                    };
+                } else if (job.isNcOrder || job.ncShippingReason) {
+                    groups[cliente].orders[orderNum].isNcOrder = true;
+                    if (job.ncShippingReason) {
+                        groups[cliente].orders[orderNum].ncShippingReason = job.ncShippingReason;
+                    }
                 }
 
                 if (!groups[cliente].orders[orderNum].articles[artCode]) {
@@ -300,7 +313,19 @@ export default function PackingClientPage({ initialJobs }: PackingClientPageProp
                                                                     className="h-5 w-5"
                                                                 />
                                                             </td>
-                                                            <td className="p-4 font-bold text-primary">{job.ordinePF}</td>
+                                                            <td className="p-4 font-bold text-primary">
+                                                                <div className="flex items-center gap-2 flex-wrap">
+                                                                    <span>{job.ordinePF}</span>
+                                                                    {(job.isNcOrder || job.ncShippingReason) && (
+                                                                        <Badge
+                                                                            variant="outline"
+                                                                            className="text-[10px] font-bold bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/40 whitespace-nowrap"
+                                                                        >
+                                                                            NC{job.ncShippingReason ? ` · ${getNcShippingReasonLabel(job.ncShippingReason)}` : ''}
+                                                                        </Badge>
+                                                                    )}
+                                                                </div>
+                                                            </td>
                                                             <td className="p-4 font-medium">{job.cliente}</td>
                                                             <td className="p-4 font-mono text-xs">{job.details}</td>
                                                             <td className="p-4 text-right font-bold text-base">{job.qta}</td>
@@ -348,9 +373,17 @@ export default function PackingClientPage({ initialJobs }: PackingClientPageProp
                                         {Object.values(clienteGroup.orders).map(order => (
                                             <Card key={order.numeroODL} className="overflow-hidden border-2 border-primary/10 shadow-md">
                                                 <div className="bg-primary/5 px-4 py-3 font-bold text-sm flex items-center justify-between border-b">
-                                                    <div className="flex items-center gap-2">
+                                                    <div className="flex items-center gap-2 flex-wrap">
                                                         <ListTodo className="h-4 w-4 text-primary" /> 
                                                         Ordine PF: <span className="text-primary">{order.numeroODL}</span>
+                                                        {(order.isNcOrder || order.ncShippingReason) && (
+                                                            <Badge
+                                                                variant="outline"
+                                                                className="text-[10px] font-bold bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/40 whitespace-nowrap"
+                                                            >
+                                                                NC{order.ncShippingReason ? ` · ${getNcShippingReasonLabel(order.ncShippingReason)}` : ''}
+                                                            </Badge>
+                                                        )}
                                                     </div>
                                                 </div>
                                                 <CardContent className="p-4 space-y-6">

@@ -3,6 +3,7 @@
 import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
+import { getNcShippingReasonLabel } from '@/lib/nc-utils';
 import {
   ChevronLeft,
   ChevronRight,
@@ -1322,28 +1323,28 @@ const JobTableRow = React.memo(function JobTableRow({
         {(() => {
           const jobNote = (job.note || '').trim();
           const hasJobNote = jobNote.length > 0;
+          const isNc = Boolean(job.isNcOrder || job.sourceNcCode);
+          const ncReasonLabel = getNcShippingReasonLabel(job.ncShippingReason);
+          const ncTooltipText = ncReasonLabel
+            ? `Commessa NC${job.sourceNcCode ? ` (${job.sourceNcCode})` : ''} • ${ncReasonLabel}`
+            : `Commessa di Risoluzione NC${job.sourceNcCode ? ` (${job.sourceNcCode})` : ''}`;
+
+          const ncBadge = isNc ? (
+            <Tooltip delayDuration={100}>
+              <TooltipTrigger asChild>
+                <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-black uppercase tracking-wider bg-amber-500/20 text-amber-700 dark:text-amber-300 border border-amber-500/50 shrink-0 cursor-help">
+                  NC
+                </span>
+              </TooltipTrigger>
+              <TooltipContent side="top" className="text-xs bg-amber-950 text-amber-100 border border-amber-500/50 z-50">
+                {ncTooltipText}
+              </TooltipContent>
+            </Tooltip>
+          ) : null;
 
           if (!hasJobNote) {
             return (
-              <Link
-                href={`/admin/production-console?search=${encodeURIComponent(job.ordinePF || '')}`}
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  onOpenNoteModal(job);
-                }}
-                className="font-mono font-bold text-blue-500 hover:text-blue-600 dark:text-blue-400 dark:hover:text-blue-300 hover:underline cursor-pointer tracking-tight transition-colors inline-block"
-                title={`Apri console di produzione per commessa ${job.ordinePF} (Tasto destro per inserire nota rapida)`}
-                prefetch={false}
-              >
-                {job.ordinePF || 'N/A'}
-              </Link>
-            );
-          }
-
-          return (
-            <Tooltip delayDuration={100}>
-              <TooltipTrigger asChild>
+              <div className="inline-flex items-center gap-1.5 flex-wrap">
                 <Link
                   href={`/admin/production-console?search=${encodeURIComponent(job.ordinePF || '')}`}
                   onContextMenu={(e) => {
@@ -1351,23 +1352,47 @@ const JobTableRow = React.memo(function JobTableRow({
                     e.stopPropagation();
                     onOpenNoteModal(job);
                   }}
-                  className="font-mono font-extrabold bg-amber-500/20 text-amber-600 dark:text-amber-300 border border-amber-500/50 hover:bg-amber-500/30 px-1.5 py-0.5 rounded shadow-2xs hover:underline cursor-pointer tracking-tight transition-colors inline-flex items-center gap-1"
+                  className="font-mono font-bold text-blue-500 hover:text-blue-600 dark:text-blue-400 dark:hover:text-blue-300 hover:underline cursor-pointer tracking-tight transition-colors inline-block"
+                  title={`Apri console di produzione per commessa ${job.ordinePF} (Tasto destro per inserire nota rapida)`}
                   prefetch={false}
                 >
-                  <span>{job.ordinePF || 'N/A'}</span>
+                  {job.ordinePF || 'N/A'}
                 </Link>
-              </TooltipTrigger>
-              <TooltipContent
-                side="top"
-                align="start"
-                className="max-w-xs bg-amber-950 text-amber-100 border border-amber-500/50 text-xs whitespace-pre-wrap break-words shadow-xl z-50"
-              >
-                <div className="font-bold text-amber-400 text-[10px] uppercase tracking-wider mb-0.5">
-                  Nota Commessa {job.ordinePF}
-                </div>
-                <div>{jobNote}</div>
-              </TooltipContent>
-            </Tooltip>
+                {ncBadge}
+              </div>
+            );
+          }
+
+          return (
+            <div className="inline-flex items-center gap-1.5 flex-wrap">
+              <Tooltip delayDuration={100}>
+                <TooltipTrigger asChild>
+                  <Link
+                    href={`/admin/production-console?search=${encodeURIComponent(job.ordinePF || '')}`}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      onOpenNoteModal(job);
+                    }}
+                    className="font-mono font-extrabold bg-amber-500/20 text-amber-600 dark:text-amber-300 border border-amber-500/50 hover:bg-amber-500/30 px-1.5 py-0.5 rounded shadow-2xs hover:underline cursor-pointer tracking-tight transition-colors inline-flex items-center gap-1"
+                    prefetch={false}
+                  >
+                    <span>{job.ordinePF || 'N/A'}</span>
+                  </Link>
+                </TooltipTrigger>
+                <TooltipContent
+                  side="top"
+                  align="start"
+                  className="max-w-xs bg-amber-950 text-amber-100 border border-amber-500/50 text-xs whitespace-pre-wrap break-words shadow-xl z-50"
+                >
+                  <div className="font-bold text-amber-400 text-[10px] uppercase tracking-wider mb-0.5">
+                    Nota Commessa {job.ordinePF}
+                  </div>
+                  <div>{jobNote}</div>
+                </TooltipContent>
+              </Tooltip>
+              {ncBadge}
+            </div>
           );
         })()}
       </td>

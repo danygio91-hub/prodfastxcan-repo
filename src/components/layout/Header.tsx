@@ -11,6 +11,7 @@ import { useAuth } from '@/components/auth/AuthProvider';
 import { useActiveJob } from '@/contexts/ActiveJobProvider';
 import { useToast } from '@/hooks/use-toast';
 import { getReorderAlerts } from '@/app/admin/raw-material-management/actions';
+import { getOpenNcCount } from '@/app/admin/non-conformity-reports/actions';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -65,7 +66,7 @@ const supervisorNavItems = [
 ];
 
 export default function Header() {
-  const { operator, logout } = useAuth();
+  const { operator, user, logout } = useAuth();
   const { activeJob } = useActiveJob();
   const pathname = usePathname();
   const router = useRouter();
@@ -108,6 +109,7 @@ export default function Header() {
   const isSupervisor = operator?.role === 'supervisor';
   const isManagement = isAdmin || isSupervisor;
   const [hasAlerts, setHasAlerts] = React.useState(false);
+  const [openNcCount, setOpenNcCount] = React.useState(0);
 
   const isAdminPage = pathname.startsWith('/admin') || pathname.startsWith('/supervisor');
 
@@ -119,6 +121,32 @@ export default function Header() {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isAdminPage]);
+
+  React.useEffect(() => {
+    if (!isAdminPage || !isAdmin || !user?.uid) {
+      setOpenNcCount(0);
+      return;
+    }
+    let active = true;
+    const fetchNcCount = () => {
+      getOpenNcCount(user.uid)
+        .then((res) => {
+          if (active) setOpenNcCount(res.total || 0);
+        })
+        .catch(() => {
+          // silenzioso
+        });
+    };
+    fetchNcCount();
+    const handleRefreshEvent = () => fetchNcCount();
+    window.addEventListener('nc:updated', handleRefreshEvent);
+    window.addEventListener('app:refresh', handleRefreshEvent);
+    return () => {
+      active = false;
+      window.removeEventListener('nc:updated', handleRefreshEvent);
+      window.removeEventListener('app:refresh', handleRefreshEvent);
+    };
+  }, [isAdminPage, isAdmin, user?.uid, pathname]);
 
   const avatarName = operator ? operator.nome : 'Operatore';
   const displayInitials = getInitials(avatarName);
@@ -146,6 +174,7 @@ export default function Header() {
                   const isActive = pathname.startsWith(item.href) ||
                     (item.href === '/admin/article-management' && pathname.startsWith('/admin/anagrafica-articoli'));
                   const showDot = item.icon === Bell && hasAlerts;
+                  const showNcBadge = item.icon === ShieldAlert && openNcCount > 0;
                   return (
                     <Tooltip key={item.href}>
                       <TooltipTrigger asChild>
@@ -166,11 +195,16 @@ export default function Header() {
                                 <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-destructive"></span>
                               </span>
                             )}
+                            {showNcBadge && (
+                              <span className="absolute -top-0.5 -right-0.5 min-w-[18px] h-[18px] px-1 rounded-full bg-destructive text-destructive-foreground text-[10px] font-bold leading-none flex items-center justify-center shadow-sm">
+                                {openNcCount > 99 ? '99+' : openNcCount}
+                              </span>
+                            )}
                           </Button>
                         </Link>
                       </TooltipTrigger>
                       <TooltipContent>
-                        <p>{item.label}</p>
+                        <p>{showNcBadge ? `${item.label} (${openNcCount} aperte)` : item.label}</p>
                       </TooltipContent>
                     </Tooltip>
                   );
