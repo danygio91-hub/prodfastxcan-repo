@@ -3,7 +3,7 @@
 
 import React, { useState, useEffect } from 'react';
 import * as z from 'zod';
-import { useForm, useFieldArray } from 'react-hook-form';
+import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { useToast } from '@/hooks/use-toast';
 import * as XLSX from 'xlsx';
@@ -42,11 +42,6 @@ const operatorFormSchema = z.object({
   canManageMaterialSessions: z.boolean().optional(),
   canManagePackingList: z.boolean().optional(),
   isReal: z.boolean().optional(),
-  skills: z.array(z.object({
-    phaseId: z.string().min(1, "Seleziona fase di lavorazione"),
-    isHardSkill: z.boolean(),
-    efficiencyPercent: z.number().min(1).max(100)
-  })).optional(),
 }).refine(data => {
   if (data.role === 'operator') {
     return data.reparto && data.reparto.length > 0;
@@ -101,13 +96,7 @@ export default function OperatorManagementClientPage({ initialOperators, initial
       canManageMaterialSessions: false,
       canManagePackingList: false,
       isReal: true,
-      skills: [],
     },
-  });
-
-  const { fields: skillFields, append: appendSkill, remove: removeSkill } = useFieldArray({
-    control: form.control,
-    name: "skills",
   });
 
   const watchedRole = form.watch('role');
@@ -142,10 +131,9 @@ export default function OperatorManagementClientPage({ initialOperators, initial
         canManageMaterialSessions: operator.canManageMaterialSessions || false,
         canManagePackingList: operator.canManagePackingList || false,
         isReal: operator.isReal !== undefined ? operator.isReal : true,
-        skills: operator.skills || [],
       });
     } else {
-      form.reset({ id: undefined, nome: "", email: "", reparto: [], role: 'operator', canAccessInventory: false, canAccessMaterialWithdrawal: false, canManageMaterialSessions: false, canManagePackingList: false, isReal: true, skills: [] });
+      form.reset({ id: undefined, nome: "", email: "", reparto: [], role: 'operator', canAccessInventory: false, canAccessMaterialWithdrawal: false, canManageMaterialSessions: false, canManagePackingList: false, isReal: true });
     }
     setIsDialogOpen(true);
   };
@@ -190,7 +178,7 @@ export default function OperatorManagementClientPage({ initialOperators, initial
       'Reparto': (op.reparto || []).map(r => departments.find(d => d.code === r)?.name || r).join(', '),
       'Ruolo': op.role,
       'Stato': op.stato,
-      'Operatore Reale': op.isReal ? 'Sì' : 'No',
+      'Operatore Reale': op.isReal !== false ? 'Sì' : 'No',
       'Privacy Firmata': op.privacySigned ? 'Sì' : 'No',
       'Accesso Inventario': op.canAccessInventory ? 'Sì' : 'No',
       'Accesso Scarico Materiale': op.canAccessMaterialWithdrawal ? 'Sì' : 'No',
@@ -613,93 +601,6 @@ export default function OperatorManagementClientPage({ initialOperators, initial
                   </FormItem>
                 )}
               />
-
-              {(watchedRole === 'operator' || watchedRole === 'supervisor') && (
-                <div className="space-y-4 rounded-lg border p-4 bg-muted/20">
-                  <div className="flex justify-between items-center mb-2">
-                    <div className="space-y-0.5">
-                      <FormLabel className="text-base font-semibold flex items-center gap-2">
-                        <CheckCircle2 className="h-5 w-5 text-primary" />
-                        Matrice Competenze (Skills)
-                      </FormLabel>
-                      <FormDescription className="text-xs">Assegna Microaree e % di Rendimento per i logaritmi del Gantt.</FormDescription>
-                    </div>
-                    <Button type="button" variant="outline" size="sm" onClick={() => appendSkill({ phaseId: '', isHardSkill: true, efficiencyPercent: 100 })}>
-                      <PlusCircle className="mr-2 h-4 w-4" /> Aggiungi Skill
-                    </Button>
-                  </div>
-                  {skillFields.map((field, index) => (
-                    <div key={field.id} className="grid grid-cols-12 gap-3 items-end border-b pb-4 last:border-0 last:pb-0">
-                      <div className="col-span-12 sm:col-span-5">
-                        <FormField
-                          control={form.control}
-                          name={`skills.${index}.phaseId`}
-                          render={({ field: selectField }) => {
-                            const watchedReparto = form.watch('reparto') || [];
-                            const filteredPhases = phases.filter(p => !watchedReparto || watchedReparto.length === 0 || (p.departmentCodes && p.departmentCodes.some(d => watchedReparto.includes(d))));
-                            return (
-                              <FormItem>
-                                <FormLabel className="text-xs">Fase Lavorazione</FormLabel>
-                                <Select onValueChange={selectField.onChange} value={selectField.value}>
-                                  <FormControl>
-                                    <SelectTrigger>
-                                      <SelectValue placeholder="Seleziona..." />
-                                    </SelectTrigger>
-                                  </FormControl>
-                                  <SelectContent>
-                                    {filteredPhases.map(ws => <SelectItem key={ws.id} value={ws.id}>{ws.name} ({departments.filter(d => ws.departmentCodes?.includes(d.code)).map(d => d.code).join(', ')})</SelectItem>)}
-                                  </SelectContent>
-                                </Select>
-                                <FormMessage />
-                              </FormItem>
-                            );
-                          }}
-                        />
-                      </div>
-                      <div className="col-span-5 sm:col-span-3">
-                        <FormField
-                          control={form.control}
-                          name={`skills.${index}.efficiencyPercent`}
-                          render={({ field: effField }) => (
-                            <FormItem>
-                              <FormLabel className="text-xs">Rendimento %</FormLabel>
-                              <FormControl>
-                                <Input type="number" min="1" max="100" {...effField} onChange={e => effField.onChange(parseInt(e.target.value) || 0)} />
-                              </FormControl>
-                              <FormMessage />
-                            </FormItem>
-                          )}
-                        />
-                      </div>
-                      <div className="col-span-5 sm:col-span-3">
-                        <FormField
-                            control={form.control}
-                            name={`skills.${index}.isHardSkill`}
-                            render={({ field: hardField }) => (
-                              <FormItem className="flex items-center space-x-2 space-y-0 h-10 border rounded px-2 bg-background mt-3 sm:mt-0">
-                                <FormControl>
-                                  <Checkbox
-                                    checked={hardField.value}
-                                    onCheckedChange={hardField.onChange}
-                                  />
-                                </FormControl>
-                                <FormLabel className="text-xs font-normal mb-0 pb-0">
-                                  Hard Skill
-                                </FormLabel>
-                              </FormItem>
-                            )}
-                          />
-                      </div>
-                      <div className="col-span-2 sm:col-span-1 text-right flex justify-end">
-                        <Button type="button" variant="ghost" size="icon" className="text-destructive h-10 w-10" onClick={() => removeSkill(index)}>
-                          <Trash2 className="h-4 w-4" />
-                        </Button>
-                      </div>
-                    </div>
-                  ))}
-                  {skillFields.length === 0 && <p className="text-center text-sm text-muted-foreground pt-4">Nessuna competenza inserita.</p>}
-                </div>
-              )}
 
               <DialogFooter className="pt-4">
                 <Button type="button" variant="outline" onClick={handleCloseDialog}>Annulla</Button>

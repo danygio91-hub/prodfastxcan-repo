@@ -15,6 +15,7 @@ import { Play, Pause, Check, Activity, Truck } from 'lucide-react';
 import type { JobOrder, JobPhase, WorkGroup } from '@/types';
 import { cn, areJobIdsEquivalent } from '@/lib/utils';
 import { getDerivedJobStatus } from '@/lib/job-status';
+import { isExternalPhase } from '@/lib/phase-utils';
 
 export default function ActiveJobStatusBar() {
   const { activeJob, isLoading, isStatusBarHighlighted } = useActiveJob();
@@ -151,7 +152,7 @@ export default function ActiveJobStatusBar() {
   }
 
   const isMyWorkActive = myRelevantPhase.status === 'in-progress' && (myRelevantPhase.workPeriods || []).some(wp => wp.operatorId === operator.id && wp.end === null);
-  const isExternal = globalSettings?.phaseTypes?.find(pt => pt.id === myRelevantPhase.type)?.isExternalRouting;
+  const isExternal = isExternalPhase(myRelevantPhase.type, globalSettings?.phaseTypes);
 
   return (
     <div className="fixed bottom-0 left-0 right-0 z-50 p-2 sm:p-4 pointer-events-none">

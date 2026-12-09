@@ -22,6 +22,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from '@/components/ui/switch';
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from '@/components/auth/AuthProvider';
+import { canAccessMaterialLoading } from '@/lib/permissions-utils';
 import { addBatchToRawMaterial, reportNonConformity, getPackagingItems, getOpenPurchaseOrdersForMaterial } from './actions';
 import { getRawMaterialByCode } from '@/app/scan-job/actions';
 import { getGlobalSettings } from '@/lib/settings-actions';
@@ -110,14 +111,7 @@ export default function MaterialLoadingPage() {
     
     useEffect(() => {
         if (!authLoading && operator) {
-            const allowedAccessReparti = ['MAG', 'Collaudo'];
-            const hasAccess = operator.role === 'admin' || 
-                              operator.role === 'supervisor' || 
-                              (Array.isArray(operator.reparto) 
-                                ? operator.reparto.some(r => allowedAccessReparti.includes(r)) 
-                                : allowedAccessReparti.includes(operator.reparto));
-            
-            if (!hasAccess) {
+            if (!canAccessMaterialLoading(operator)) {
                 toast({ variant: 'destructive', title: 'Accesso Negato', description: 'Non hai i permessi per accedere a questa pagina.' });
                 router.replace('/dashboard');
             }

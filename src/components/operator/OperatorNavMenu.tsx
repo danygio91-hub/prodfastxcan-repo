@@ -9,24 +9,21 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/comp
 import { LayoutDashboard, Users, ScanLine, AlertTriangle, Clock, PackagePlus, SearchCheck, Warehouse, MinusSquare, Truck } from 'lucide-react';
 import { useAuth } from '@/components/auth/AuthProvider';
 import { cn } from '@/lib/utils';
+import {
+  canAccessInventory,
+  canAccessManualWithdrawal,
+  canAccessMaterialLoading,
+  canManagePackingList,
+} from '@/lib/permissions-utils';
 
 function OperatorNavMenu() {
   const pathname = usePathname();
   const { operator } = useAuth();
 
-  const checkAccess = (keywords: string[]) => {
-    if (!operator) return false;
-    if (operator.role === 'supervisor' || operator.role === 'admin') return true;
-    
-    const reparti = Array.isArray(operator.reparto) ? (operator.reparto as string[]) : [String(operator.reparto || '')];
-    return reparti.some(r => {
-      const upperR = String(r || '').toUpperCase();
-      return keywords.some(k => upperR.includes(k.toUpperCase()));
-    });
-  };
-
-  const hasShippingAccess = checkAccess(['MAG', 'MAGAZZINO', 'COLLAUDO', 'QUALIT', 'QLTY', 'IMBALLO', 'PACK']);
-  const hasMagAccess = checkAccess(['MAG', 'MAGAZZINO', 'COLLAUDO']);
+  const hasMagAccess = canAccessMaterialLoading(operator);
+  const hasPackingAccess = canManagePackingList(operator);
+  const hasInventoryAccess = canAccessInventory(operator);
+  const hasWithdrawalAccess = canAccessManualWithdrawal(operator);
 
   const navItems = [
     { href: '/dashboard', label: 'Dashboard', icon: LayoutDashboard },
@@ -35,10 +32,13 @@ function OperatorNavMenu() {
       { href: '/material-loading', label: 'Carico Merce', icon: PackagePlus },
       { href: '/material-check', label: 'Verifica Materiale', icon: SearchCheck }
     ] : []),
-    ...(operator?.canManagePackingList ? [
+    ...(hasInventoryAccess ? [
+      { href: '/inventory', label: 'Inventario', icon: Warehouse }
+    ] : []),
+    ...(hasPackingAccess ? [
       { href: '/operator/packing', label: 'Packing List', icon: Truck }
     ] : []),
-    ...(operator?.canAccessMaterialWithdrawal ? [{ href: '/manual-withdrawal', label: 'Scarico Materiale', icon: MinusSquare }] : []),
+    ...(hasWithdrawalAccess ? [{ href: '/manual-withdrawal', label: 'Scarico Materiale', icon: MinusSquare }] : []),
     { href: '/operator', label: 'Dati Operatore', icon: Users },
     { href: '/report-problem', label: 'Segnala Problema', icon: AlertTriangle },
   ];

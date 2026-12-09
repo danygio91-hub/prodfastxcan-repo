@@ -7,11 +7,20 @@ import { adminDb } from '@/lib/firebase-admin';
 // @ts-ignore
 import admin from 'firebase-admin';
 import { ensureAdmin } from '@/lib/server-auth';
-import type { JobOrder, JobPhase, Operator, WorkGroup, MaterialWithdrawal, RawMaterial, WorkPhaseTemplate, Article } from '@/types';
+import type { JobOrder, JobPhase, Department, Operator, WorkGroup, MaterialWithdrawal, RawMaterial, WorkPhaseTemplate, Article } from '@/types';
 import { getProductionTimeAnalysisReport as fetchProductionTimeAnalysisReport } from '@/app/admin/reports/actions';
 import { pulseOperatorsForJob } from '@/lib/job-sync-server';
 import { convertTimestampsToDates, normalizeDateStr, parseRobustDate } from '@/lib/utils';
 import { getOverallStatus } from '@/lib/types';
+import { getGlobalSettings } from '@/lib/settings-actions';
+import { DEFAULT_GLOBAL_SETTINGS } from '@/lib/settings-types';
+import {
+    isPreparationPhase,
+    isProductionPhase,
+    resolveDepartmentDependsOnPreparation,
+    updatePhasesMaterialReadiness,
+    type PhaseTypeConfig,
+} from '@/lib/phase-utils';
 import { getItemRefAndSnap } from '@/lib/firestore-utils';
 import { updateArticleHistoricalTimes } from '@/lib/production-time-server-utils';
 import {
@@ -121,24 +130,24 @@ async function propagateGroupUpdatesToJobs(transaction: admin.firestore.Transact
     }
 }
 
-function updatePhasesMaterialReadiness(phases: JobPhase[]): JobPhase[] {
-    const sorted = [...phases].sort((a, b) => a.sequence - b.sequence);
-    const allPrepDone = sorted.filter(p => p.type === 'preparation' && !p.postponed).every(p => p.status === 'completed' || p.status === 'skipped');
-    for (let i = 0; i < sorted.length; i++) {
-        const curr = sorted[i];
-        if (curr.isIndependent || curr.type === 'preparation') { curr.materialReady = true; continue; }
-        if (!allPrepDone) { curr.materialReady = false; continue; }
-        let prev: JobPhase | null = null;
-        for (let j = i - 1; j >= 0; j--) { if (!sorted[j].isIndependent) { prev = sorted[j]; break; } }
-        if (!prev) curr.materialReady = true;
-        else curr.materialReady = ['in-progress', 'completed', 'skipped', 'paused'].includes(prev.status);
-    }
-    return sorted;
+async function loadConsolePhaseRuntimeContext(): Promise<{
+    phaseTypes: PhaseTypeConfig[];
+    departments: Department[];
+}> {
+    const [globalSettings, deptSnap] = await Promise.all([
+        getGlobalSettings(),
+        adminDb.collection('departments').get(),
+    ]);
+    return {
+        phaseTypes: globalSettings?.phaseTypes || DEFAULT_GLOBAL_SETTINGS.phaseTypes,
+        departments: deptSnap.docs.map((d) => ({ id: d.id, ...(d.data() as any) } as Department)),
+    };
 }
 
 export async function forceFinishProduction(jobId: string, uid: string | undefined | null): Promise<{ success: boolean; message: string }> {
   try {
     await ensureAdmin(uid);
+    const { phaseTypes, departments } = await loadConsolePhaseRuntimeContext();
     const isGroup = jobId.startsWith('group-');
     await adminDb.runTransaction(async (transaction: admin.firestore.Transaction) => {
         const { itemRef, itemSnap: snap } = await getItemRefAndSnap(adminDb, jobId, transaction);
@@ -154,8 +163,9 @@ export async function forceFinishProduction(jobId: string, uid: string | undefin
         const operatorIdsToPulse: Set<string> = new Set();
 
         const updatedPhases = item.phases.map(phase => {
-            const isProductionOrPrep = phase.type === 'production' || phase.type === 'preparation';
-            const isQualityOrPack = phase.type === 'quality' || phase.type === 'packaging';
+            const isProductionOrPrep =
+                isProductionPhase(phase.type, phaseTypes) ||
+                isPreparationPhase(phase.type, phaseTypes);
 
             if (isProductionOrPrep && phase.status !== 'completed' && phase.status !== 'skipped') {
                 // Close any active work periods for these phases
@@ -177,19 +187,28 @@ export async function forceFinishProduction(jobId: string, uid: string | undefin
             }
             
             // If it's quality/pack or already done, we check if it blocks "allPhasesDone"
-            if (phase.status !== 'completed' && phase.status !== 'skipped') {
+            if (!phase.postponed && phase.status !== 'completed' && phase.status !== 'skipped') {
                 allPhasesDone = false;
             }
             return phase;
         });
 
-
-        const finalPhases = updatePhasesMaterialReadiness(updatedPhases);
+        const dependsOnPreparation = resolveDepartmentDependsOnPreparation(item.department, departments);
+        const finalPhases = updatePhasesMaterialReadiness(updatedPhases, { dependsOnPreparation, phaseTypes });
         const updates: any = { phases: finalPhases };
-        
-        
-        const dummyJobForStatus = { ...item, phases: finalPhases };
-        let finalStatus = getOverallStatus(dummyJobForStatus);
+
+        const statusLower = String(item.status || '').toLowerCase().trim();
+        const isAlreadyClosed =
+            ['chiuso', 'completed', 'closed', 'spedita', 'spedito', 'shipped'].includes(statusLower) ||
+            Boolean(item.packingListId) ||
+            item.forcedCompletion === true;
+
+        const dummyJobForStatus = {
+            ...item,
+            status: isAlreadyClosed ? item.status : '',
+            phases: finalPhases,
+        };
+        let finalStatus = getOverallStatus(dummyJobForStatus, phaseTypes);
 
         // If everything is now finished, close the whole job order
         if (allPhasesDone) {
@@ -235,7 +254,8 @@ export async function forceFinishProduction(jobId: string, uid: string | undefin
 export async function revertForceFinish(jobId: string, uid: string | undefined | null): Promise<{ success: boolean; message: string }> {
   try {
     await ensureAdmin(uid);
-    const isGroup = jobId.startsWith('group-');
+    const { phaseTypes, departments } = await loadConsolePhaseRuntimeContext();
+    const isGroup = itemIdOrJobId(jobId);
     await adminDb.runTransaction(async (transaction: admin.firestore.Transaction) => {
         const { itemRef, itemSnap: snap } = await getItemRefAndSnap(adminDb, jobId, transaction);
       if (!snap.exists) throw new Error('Elemento non trovato.');
@@ -245,10 +265,11 @@ export async function revertForceFinish(jobId: string, uid: string | undefined |
       if (!isGroup && item.workGroupId) {
           throw new Error(`AZIONE BLOCCATA: La commessa ${item.ordinePF} appartiene al gruppo ${item.workGroupId}.`);
       }
+      const dependsOnPreparation = resolveDepartmentDependsOnPreparation(item.department, departments);
       let updatedPhases = item.phases.map(phase => { if (phase.forced) { const { forced, ...rest } = phase; return { ...rest, status: 'pending' as const }; } return phase; });
-      updatedPhases = updatePhasesMaterialReadiness(updatedPhases);
+      updatedPhases = updatePhasesMaterialReadiness(updatedPhases, { dependsOnPreparation, phaseTypes });
       const dummyJobForStatus = { ...item, phases: updatedPhases };
-      const newStatus = getOverallStatus(dummyJobForStatus);
+      const newStatus = getOverallStatus(dummyJobForStatus, phaseTypes);
       const upds = { phases: updatedPhases, status: newStatus };
       transaction.update(itemRef, upds);
       if (isGroup) await propagateGroupUpdatesToJobs(transaction, { ...item, ...upds } as any);
@@ -260,8 +281,13 @@ export async function revertForceFinish(jobId: string, uid: string | undefined |
   } catch (error) { return { success: false, message: error instanceof Error ? error.message : "Errore." }; }
 }
 
+function itemIdOrJobId(id: string): boolean {
+  return id.startsWith('group-');
+}
+
 export async function toggleGuainaPhasePosition(itemId: string, phaseId: string, currentState: 'default' | 'postponed'): Promise<{ success: boolean; message: string }> {
   try {
+    const { phaseTypes, departments } = await loadConsolePhaseRuntimeContext();
     const isGroup = itemId.startsWith('group-');
     const templateRef = adminDb.collection('workPhaseTemplates').doc(phaseId);
     await adminDb.runTransaction(async (transaction: admin.firestore.Transaction) => {
@@ -273,7 +299,7 @@ export async function toggleGuainaPhasePosition(itemId: string, phaseId: string,
         const phaseIndex = updatedPhases.findIndex(p => p.id === phaseId);
         if (phaseIndex === -1) throw new Error('Fase non trovata.');
         if (currentState === 'default') {
-          const lastProd = updatedPhases.filter(p => p.type === 'production').sort((a, b) => a.sequence - b.sequence).pop();
+          const lastProd = updatedPhases.filter(p => isProductionPhase(p.type, phaseTypes)).sort((a, b) => a.sequence - b.sequence).pop();
           updatedPhases[phaseIndex].sequence = lastProd ? lastProd.sequence + 0.1 : 99;
           updatedPhases[phaseIndex].postponed = true;
         } else {
@@ -282,9 +308,10 @@ export async function toggleGuainaPhasePosition(itemId: string, phaseId: string,
 
           delete updatedPhases[phaseIndex].postponed;
         }
-        const finalPhases = updatePhasesMaterialReadiness(updatedPhases);
+        const dependsOnPreparation = resolveDepartmentDependsOnPreparation((itemData as any).department, departments);
+        const finalPhases = updatePhasesMaterialReadiness(updatedPhases, { dependsOnPreparation, phaseTypes });
         const dummyJobForStatus = { ...(itemData as any), phases: finalPhases };
-        const newStatus = getOverallStatus(dummyJobForStatus);
+        const newStatus = getOverallStatus(dummyJobForStatus, phaseTypes);
         const upds = { phases: finalPhases, status: newStatus };
         transaction.update(itemRef, upds);
         if (isGroup) await propagateGroupUpdatesToJobs(transaction, { ...itemData, ...upds } as any);
@@ -299,6 +326,7 @@ export async function toggleGuainaPhasePosition(itemId: string, phaseId: string,
 export async function revertPhaseCompletion(jobId: string, phaseId: string, uid: string | undefined | null): Promise<{ success: boolean; message: string }> {
   try {
     await ensureAdmin(uid);
+    const { phaseTypes, departments } = await loadConsolePhaseRuntimeContext();
     await adminDb.runTransaction(async (transaction: admin.firestore.Transaction) => {
         const { itemRef: jobRef, itemSnap: jobSnap } = await getItemRefAndSnap(adminDb, jobId, transaction);
       if (!jobSnap.exists) throw new Error('Commessa non trovata.');
@@ -314,9 +342,10 @@ export async function revertPhaseCompletion(jobId: string, phaseId: string, uid:
       if (phases[idx].status !== 'completed') throw new Error('Fase non completata.');
       phases[idx].status = 'paused';
       phases[idx].qualityResult = null;
-      const revertedPhases = updatePhasesMaterialReadiness(phases);
+      const dependsOnPreparation = resolveDepartmentDependsOnPreparation(jobData.department, departments);
+      const revertedPhases = updatePhasesMaterialReadiness(phases, { dependsOnPreparation, phaseTypes });
       const dummyJobForStatus = { ...jobData, phases: revertedPhases };
-      const newStatus = getOverallStatus(dummyJobForStatus);
+      const newStatus = getOverallStatus(dummyJobForStatus, phaseTypes);
       transaction.update(jobRef, { phases: revertedPhases, status: newStatus, overallEndTime: admin.firestore.FieldValue.delete() });
     });
     revalidatePath('/admin/production-console');
@@ -549,14 +578,14 @@ export async function resetSingleCompletedJobOrder(jobId: string, uid: string): 
           getActiveOperators(gData.phases || []);
           for (const id of gData.jobOrderIds || []) {
               const { itemRef: jRef } = await getItemRefAndSnap(adminDb, id, transaction);
-              const updatedPhases: JobPhase[] = (gData.phases || []).map(p => ({ ...p, status: 'pending' as const, workPeriods: [], materialConsumptions: [], qualityResult: null, materialReady: p.isIndependent || p.type === 'preparation', }));
+              const updatedPhases: JobPhase[] = (gData.phases || []).map(p => ({ ...p, status: 'pending' as const, workPeriods: [], materialConsumptions: [], qualityResult: null, materialReady: Boolean(p.isIndependent || isPreparationPhase(p.type)), }));
               transaction.update(jRef, { status: 'In Pianificazione', overallStartTime: null, overallEndTime: null, isProblemReported: false, phases: updatedPhases, workGroupId: admin.firestore.FieldValue.delete() });
           }
           transaction.delete(itemRef);
       } else {
           const jData = itemData as JobOrder;
           getActiveOperators(jData.phases || []);
-          const updatedPhases: JobPhase[] = (jData.phases || []).map(p => ({ ...p, status: 'pending' as const, workPeriods: [], materialConsumptions: [], qualityResult: null, materialReady: p.isIndependent || p.type === 'preparation', }));
+          const updatedPhases: JobPhase[] = (jData.phases || []).map(p => ({ ...p, status: 'pending' as const, workPeriods: [], materialConsumptions: [], qualityResult: null, materialReady: Boolean(p.isIndependent || isPreparationPhase(p.type)), }));
           transaction.update(itemRef, { status: 'In Pianificazione', overallStartTime: null, overallEndTime: null, isProblemReported: false, phases: updatedPhases, workGroupId: admin.firestore.FieldValue.delete() });
       }
 
@@ -635,11 +664,17 @@ export async function revertCompletion(itemId: string, uid: string): Promise<{ s
 
 export async function updatePhasesForJob(jobId: string, phases: JobPhase[], uid: string): Promise<{ success: boolean, message: string }> {
   await ensureAdmin(uid);
+  const { phaseTypes, departments } = await loadConsolePhaseRuntimeContext();
   const isGroup = jobId.startsWith('group-');
-  const { itemRef } = await getItemRefAndSnap(adminDb, jobId);
-  const finalPhases = updatePhasesMaterialReadiness(phases.map((p, i) => ({ ...p, sequence: i + 1 })));
+  const { itemRef, itemSnap } = await getItemRefAndSnap(adminDb, jobId);
+  const deptCode = itemSnap.exists ? (itemSnap.data() as any)?.department : undefined;
+  const dependsOnPreparation = resolveDepartmentDependsOnPreparation(deptCode, departments);
+  const finalPhases = updatePhasesMaterialReadiness(
+    phases.map((p, i) => ({ ...p, sequence: i + 1 })),
+    { dependsOnPreparation, phaseTypes }
+  );
   const dummyJobForStatus = { phases: finalPhases, status: 'paused' }; // mock
-  const newStatus = getOverallStatus(dummyJobForStatus as any);
+  const newStatus = getOverallStatus(dummyJobForStatus as any, phaseTypes);
   
   try {
     await itemRef.update({ phases: finalPhases, status: newStatus });
@@ -726,6 +761,7 @@ export async function reportMaterialMissing(itemId: string, phaseId: string, uid
 
 export async function resolveMaterialMissing(itemId: string, phaseId: string, uid: string): Promise<{ success: boolean; message: string }> {
   await ensureAdmin(uid);
+  const { phaseTypes, departments } = await loadConsolePhaseRuntimeContext();
   const isGroup = itemId.startsWith('group-');
   try {
     await adminDb.runTransaction(async (t: admin.firestore.Transaction) => {
@@ -736,7 +772,8 @@ export async function resolveMaterialMissing(itemId: string, phaseId: string, ui
       const idx = phases.findIndex(p => p.id === phaseId);
       if (idx === -1) throw new Error("Fase non trovata.");
       phases[idx].materialStatus = 'available';
-      phases = updatePhasesMaterialReadiness(phases);
+      const dependsOnPreparation = resolveDepartmentDependsOnPreparation(itemData.department, departments);
+      phases = updatePhasesMaterialReadiness(phases, { dependsOnPreparation, phaseTypes });
       const anyLeft = phases.some(p => p.materialStatus === 'missing');
       const otherProb = itemData.problemType && itemData.problemType !== 'MANCA_MATERIALE';
       const up: any = { phases };

@@ -12,6 +12,7 @@ import { type WorkPhaseTemplate, type Department } from '@/types';
 import { getWorkPhaseTemplates, saveWorkPhaseTemplate, deleteWorkPhaseTemplate, getDepartments, deleteSelectedWorkPhaseTemplates } from './actions';
 import { getGlobalSettings } from '@/lib/settings-actions';
 import { DEFAULT_GLOBAL_SETTINGS, GlobalSettings } from '@/lib/settings-types';
+import { isPreparationPhase, resolvePhaseMacroArea } from '@/lib/phase-utils';
 
 
 import { Button } from '@/components/ui/button';
@@ -40,9 +41,6 @@ const workPhaseSchema = z.object({
   departmentCodes: z.array(z.string()).default([]),
   type: z.string({ required_error: 'Specificare il tipo di fase' }),
   tracksTime: z.boolean().default(true).optional(),
-  requiresMaterialScan: z.boolean().default(false).optional(),
-  requiresMaterialSearch: z.boolean().default(false).optional(),
-  requiresMaterialAssociation: z.boolean().default(false).optional(),
   allowedMaterialTypes: z.array(z.string()).optional(),
   isIndependent: z.boolean().default(false).optional(),
 });
@@ -79,7 +77,7 @@ export default function WorkPhaseManagementClientPage() {
 
   const form = useForm<WorkPhaseFormValues>({
     resolver: zodResolver(workPhaseSchema),
-    defaultValues: { id: undefined, name: "", description: "", departmentCodes: [], type: 'production', tracksTime: true, requiresMaterialScan: false, requiresMaterialSearch: false, requiresMaterialAssociation: false, allowedMaterialTypes: [], isIndependent: false },
+    defaultValues: { id: undefined, name: "", description: "", departmentCodes: [], type: 'production', tracksTime: true, allowedMaterialTypes: [], isIndependent: false },
   });
   
   const fetchAllData = async () => {
@@ -109,14 +107,11 @@ export default function WorkPhaseManagementClientPage() {
         departmentCodes: phase.departmentCodes || [],
         type: phase.type || 'production',
         tracksTime: phase.tracksTime !== false,
-        requiresMaterialScan: phase.requiresMaterialScan || false,
-        requiresMaterialSearch: phase.requiresMaterialSearch || false,
-        requiresMaterialAssociation: phase.requiresMaterialAssociation || false,
         allowedMaterialTypes: phase.allowedMaterialTypes || [],
         isIndependent: phase.isIndependent || false,
       });
     } else {
-      form.reset({ id: undefined, name: "", description: "", departmentCodes: [], type: 'production', tracksTime: true, requiresMaterialScan: false, requiresMaterialSearch: false, requiresMaterialAssociation: false, allowedMaterialTypes: [], isIndependent: false });
+      form.reset({ id: undefined, name: "", description: "", departmentCodes: [], type: 'production', tracksTime: true, allowedMaterialTypes: [], isIndependent: false });
     }
     setIsDialogOpen(true);
   };
@@ -128,8 +123,8 @@ export default function WorkPhaseManagementClientPage() {
   }
 
   const onSubmit = async (values: WorkPhaseFormValues) => {
-    const phaseTypeObj = settings?.phaseTypes.find(p => p.id === values.type);
-    if (phaseTypeObj?.macroArea !== 'ESTERNA' && values.departmentCodes.length === 0) {
+    const macroArea = resolvePhaseMacroArea(values.type, settings?.phaseTypes);
+    if (macroArea !== 'ESTERNA' && values.departmentCodes.length === 0) {
         toast({ title: 'Errore Validazione', description: 'Selezionare almeno un reparto di competenza.', variant: 'destructive' });
         return;
     }
@@ -141,13 +136,10 @@ export default function WorkPhaseManagementClientPage() {
     values.departmentCodes.forEach(code => formData.append('departmentCodes', code));
     formData.append('type', values.type);
     if (values.tracksTime) formData.append('tracksTime', 'on');
-    if (values.type !== 'quality') {
-        if (values.requiresMaterialScan) formData.append('requiresMaterialScan', 'on');
-        if (values.requiresMaterialSearch) formData.append('requiresMaterialSearch', 'on');
-        if (values.requiresMaterialAssociation) formData.append('requiresMaterialAssociation', 'on');
-    }
     if (values.isIndependent) formData.append('isIndependent', 'on');
-    (values.allowedMaterialTypes || []).forEach(type => formData.append('allowedMaterialTypes', type));
+    if (macroArea === 'PREPARAZIONE') {
+        (values.allowedMaterialTypes || []).forEach(type => formData.append('allowedMaterialTypes', type));
+    }
 
 
     setIsPending(true);
@@ -205,11 +197,9 @@ export default function WorkPhaseManagementClientPage() {
   const handleExport = () => {
     const departmentNameMap = new Map(departments.map(d => [d.code, d.name]));
     const dataToExport = phases.map(phase => ({
-        'Tipo': phase.type === 'production' ? 'Produzione' : 'Preparazione',
+        'Tipo': settings?.phaseTypes.find(p => p.id === phase.type)?.label || phase.type,
 
-        'Traccia Tempo': phase.tracksTime ? 'Sì' : 'No',
-        'Richiede Scansione Materiale': phase.requiresMaterialScan ? 'Sì' : 'No',
-        'Richiede Associazione Materiale': phase.requiresMaterialAssociation ? 'Sì' : 'No',
+        'Traccia Tempo': phase.tracksTime !== false ? 'Sì' : 'No',
         'Nome Fase': phase.name,
         'Descrizione': phase.description,
         'Reparti': (phase.departmentCodes || []).map(code => departmentNameMap.get(code) || code).join(', '),
@@ -222,7 +212,7 @@ export default function WorkPhaseManagementClientPage() {
   
   const renderLoading = () => (
       <TableRow>
-          <TableCell colSpan={10} className="h-24 text-center">
+          <TableCell colSpan={7} className="h-24 text-center">
               <div className="flex items-center justify-center gap-2 text-muted-foreground">
                   <Loader2 className="h-5 w-5 animate-spin" />
                   <span>Caricamento fasi...</span>
@@ -309,9 +299,6 @@ export default function WorkPhaseManagementClientPage() {
 
                         <TableHead>Tipo</TableHead>
                         <TableHead>Traccia Tempo</TableHead>
-                        <TableHead>Scansione Mat.</TableHead>
-                        <TableHead>Associa Mat.</TableHead>
-                        <TableHead>Ricerca Mat.</TableHead>
                         <TableHead>Descrizione</TableHead>
                         <TableHead>Reparti</TableHead>
                         <TableHead className="text-right">Azioni</TableHead>
@@ -337,15 +324,6 @@ export default function WorkPhaseManagementClientPage() {
                             </TableCell>
                             <TableCell className="text-center">
                                 {phase.tracksTime !== false ? <Check className="h-5 w-5 text-green-500" /> : <X className="h-5 w-5 text-muted-foreground" />}
-                            </TableCell>
-                             <TableCell className="text-center">
-                                {phase.requiresMaterialScan ? <Check className="h-5 w-5 text-green-500" /> : <X className="h-5 w-5 text-muted-foreground" />}
-                            </TableCell>
-                            <TableCell className="text-center">
-                                {phase.requiresMaterialAssociation ? <Check className="h-5 w-5 text-green-500" /> : <X className="h-5 w-5 text-muted-foreground" />}
-                            </TableCell>
-                             <TableCell className="text-center">
-                                {phase.requiresMaterialSearch ? <Check className="h-5 w-5 text-green-500" /> : <X className="h-5 w-5 text-muted-foreground" />}
                             </TableCell>
                             <TableCell className="max-w-sm truncate">{phase.description}</TableCell>
                             <TableCell>
@@ -383,7 +361,7 @@ export default function WorkPhaseManagementClientPage() {
                         ))
                         ) : (
                         <TableRow>
-                            <TableCell colSpan={10} className="text-center h-24">Nessuna fase definita.</TableCell>
+                            <TableCell colSpan={7} className="text-center h-24">Nessuna fase definita.</TableCell>
                         </TableRow>
                         )}
                     </TableBody>
@@ -427,11 +405,25 @@ export default function WorkPhaseManagementClientPage() {
                             <RadioGroup
                                 onValueChange={(value) => {
                                   field.onChange(value);
-                                  const phaseType = settings?.phaseTypes.find(p => p.id === value);
-                                  const isTimeTracked = phaseType ? phaseType.macroArea === 'PREPARAZIONE' || phaseType.macroArea === 'PRODUZIONE' : true;
+                                  const nextMacroArea = resolvePhaseMacroArea(value, settings?.phaseTypes);
+                                  const isTimeTracked = nextMacroArea === 'PREPARAZIONE' || nextMacroArea === 'PRODUZIONE';
                                   form.setValue('tracksTime', isTimeTracked);
+                                  if (nextMacroArea === 'ESTERNA') {
+                                    form.setValue('departmentCodes', []);
+                                  } else {
+                                    const currentDepts = form.getValues('departmentCodes') || [];
+                                    const compatibleCodes = new Set(
+                                      departments
+                                        .filter((d) => d.macroAreas?.includes(nextMacroArea))
+                                        .map((d) => d.code)
+                                    );
+                                    form.setValue(
+                                      'departmentCodes',
+                                      currentDepts.filter((code) => compatibleCodes.has(code))
+                                    );
+                                  }
                                 }}
-                                defaultValue={field.value}
+                                value={field.value}
                                 className="flex flex-col space-y-1"
                             >
                                 {settings?.phaseTypes.map(pt => (
@@ -491,88 +483,16 @@ export default function WorkPhaseManagementClientPage() {
                       </FormItem>
                       )}
                     />
-                    {(() => {
-                        const watchType = form.watch('type');
-                        const watchPhaseType = settings?.phaseTypes.find(p => p.id === watchType);
-                        return watchPhaseType?.macroArea === 'PREPARAZIONE';
-                    })() && (
-                    <div className="space-y-4">
-                        <FormField
-                        control={form.control}
-                        name="requiresMaterialScan"
-                        render={({ field }) => (
-                        <FormItem className="flex flex-row items-center justify-between rounded-lg border p-4">
-                            <div className="space-y-0.5">
-                            <FormLabel className="text-base">
-                                Richiede Scansione Materiale
-                            </FormLabel>
-                            <FormDescription>
-                                Se attiva, l'operatore dovrà scansionare un materiale per avviare questa fase.
-                            </FormDescription>
-                            </div>
-                            <FormControl>
-                            <Switch
-                                checked={field.value}
-                                onCheckedChange={field.onChange}
-                            />
-                            </FormControl>
-                        </FormItem>
-                        )}
-                        />
-                        <FormField
-                        control={form.control}
-                        name="requiresMaterialSearch"
-                        render={({ field }) => (
-                        <FormItem className="flex flex-row items-center justify-between rounded-lg border p-4">
-                            <div className="space-y-0.5">
-                            <FormLabel className="text-base">
-                                Richiede Ricerca Materiale
-                            </FormLabel>
-                            <FormDescription>
-                                Se attiva, l'operatore cercherà il materiale manualmente.
-                            </FormDescription>
-                            </div>
-                            <FormControl>
-                            <Switch
-                                checked={field.value}
-                                onCheckedChange={field.onChange}
-                            />
-                            </FormControl>
-                        </FormItem>
-                        )}
-                        />
-                         <FormField
-                        control={form.control}
-                        name="requiresMaterialAssociation"
-                        render={({ field }) => (
-                        <FormItem className="flex flex-row items-center justify-between rounded-lg border p-4">
-                            <div className="space-y-0.5">
-                            <FormLabel className="text-base">
-                                Associazione Materiale Facoltativa
-                            </FormLabel>
-                            <FormDescription>
-                                Se attiva, mostra il pulsante "Associa Materiale".
-                            </FormDescription>
-                            </div>
-                            <FormControl>
-                            <Switch
-                                checked={field.value}
-                                onCheckedChange={field.onChange}
-                            />
-                            </FormControl>
-                        </FormItem>
-                        )}
-                        />
-                    {(form.watch('requiresMaterialScan') || form.watch('requiresMaterialSearch')) && (
+                    {isPreparationPhase(form.watch('type'), settings?.phaseTypes) && (
                         <FormField
                             control={form.control}
                             name="allowedMaterialTypes"
-                            render={({ field }) => (
+                            render={() => (
                                 <FormItem>
                                     <div className="mb-4">
                                         <FormLabel>Tipi di Materiale Ammessi</FormLabel>
                                         <FormDescription>
-                                            Seleziona quali tipi di materiale sono permessi per questa fase.
+                                            Seleziona quali tipi di materiale sono permessi per questa fase di preparazione.
                                         </FormDescription>
                                     </div>
                                     <div className="grid grid-cols-2 gap-2 rounded-lg border p-4">
@@ -610,13 +530,7 @@ export default function WorkPhaseManagementClientPage() {
                             )}
                         />
                     )}
-                    </div>
-                    )}
-                    {(() => {
-                        const phaseTypeId = form.watch('type');
-                        const pt = settings?.phaseTypes.find(p => p.id === phaseTypeId);
-                        return pt?.macroArea !== 'ESTERNA';
-                    })() && (
+                    {resolvePhaseMacroArea(form.watch('type'), settings?.phaseTypes) !== 'ESTERNA' && (
                     <FormField
                       control={form.control}
                       name="departmentCodes"
@@ -631,10 +545,9 @@ export default function WorkPhaseManagementClientPage() {
                           <div className="grid grid-cols-2 gap-2 rounded-lg border p-4">
                             {departments
                               .filter((d: Department) => {
-                                const phaseTypeId = form.watch('type');
-                                const pt = settings?.phaseTypes.find(p => p.id === phaseTypeId);
-                                if (!pt || pt.macroArea === 'ESTERNA') return false;
-                                return d.macroAreas?.includes(pt.macroArea);
+                                const macroArea = resolvePhaseMacroArea(form.watch('type'), settings?.phaseTypes);
+                                if (macroArea === 'ESTERNA') return false;
+                                return d.macroAreas?.includes(macroArea);
                               })
                               .map((dept: Department) => (
                                 <FormField

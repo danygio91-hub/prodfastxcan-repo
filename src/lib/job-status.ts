@@ -1,10 +1,14 @@
 import type { JobOrder, WorkGroup, OverallStatus, JobPhase } from "@/types";
+import { isPreparationPhase, isProductionPhase, type PhaseTypeConfig } from "./phase-utils";
 
 /**
  * Single Source of Truth (SSoT) per il calcolo dello stato di una commessa o gruppo.
  * Implementa una gerarchia rigida per risolvere conflitti tra flag nel database.
  */
-export function getDerivedJobStatus(item: JobOrder | WorkGroup): OverallStatus {
+export function getDerivedJobStatus(
+    item: JobOrder | WorkGroup,
+    phaseTypes?: ReadonlyArray<PhaseTypeConfig> | null
+): OverallStatus {
     // 1. GERARCHIA MASSIMA: Chiusura esplicita
     // Se la commessa è marcata come CHIUSA, completed o shipped, o se c'è stata una chiusura forzata,
     // lo stato DEVE essere CHIUSO, ignorando qualsiasi altro flag (es. isPaused).
@@ -47,13 +51,13 @@ export function getDerivedJobStatus(item: JobOrder | WorkGroup): OverallStatus {
         return isActuallyPlanned ? 'DA_INIZIARE' : 'IN_PREPARAZIONE';
     }
 
-    // Separazione fasi per area
-    const preparationPhases = allPhases.filter(p => p.type === 'preparation');
-    const productionPhases = allPhases.filter(p => p.type === 'production');
+    // Separazione fasi per area (data-driven tramite GlobalSettings.phaseTypes con fallback standard)
+    const preparationPhases = allPhases.filter(p => isPreparationPhase(p.type, phaseTypes));
+    const productionPhases = allPhases.filter(p => isProductionPhase(p.type, phaseTypes));
 
-    // Controllo completamento Preparazione
+    // Controllo completamento Preparazione obbligatoria (le fasi isIndependent e postponed non bloccano l'avvio produzione)
     const allPrepDone = preparationPhases.length === 0 || preparationPhases
-      .filter(p => !p.postponed)
+      .filter(p => !p.postponed && !p.isIndependent)
       .every(p => p.status === 'completed' || p.status === 'skipped');
 
     if (allPrepDone) {
@@ -98,7 +102,16 @@ export function getDerivedJobStatus(item: JobOrder | WorkGroup): OverallStatus {
         return 'PRONTO_PROD';
     }
     
-    // La preparazione NON è finita.
+    // La preparazione obbligatoria NON è finita.
+    // Se però la produzione è già avviata (es. reparti con dependsOnPreparation === false come BF),
+    // la commessa è comunque in produzione.
+    const isAnyProductionStarted = productionPhases.some(
+      p => p.status === 'in-progress' || p.status === 'completed' || p.status === 'paused'
+    );
+    if (isAnyProductionStarted) {
+      return 'IN_PRODUZIONE';
+    }
+
     const isAnyPreparationStarted = preparationPhases.some(p => p.status !== 'pending');
     if (isAnyPreparationStarted) {
       return 'IN_PREPARAZIONE';

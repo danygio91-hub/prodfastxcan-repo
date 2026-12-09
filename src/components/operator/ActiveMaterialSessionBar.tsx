@@ -8,6 +8,7 @@ import * as z from 'zod';
 import { useActiveMaterialSession } from '@/contexts/ActiveMaterialSessionProvider';
 import type { IndependentMaterialSession } from '@/types';
 import { useAuth } from '@/components/auth/AuthProvider';
+import { canManageGlobalSessions } from '@/lib/permissions-utils';
 import { useToast } from '@/hooks/use-toast';
 import { Button } from '@/components/ui/button';
 import {
@@ -488,7 +489,7 @@ export default function ActiveMaterialSessionBar() {
         return null;
     }
 
-    const isAuthorized = operator?.canManageMaterialSessions || operator?.role === 'admin';
+    const isAuthorized = canManageGlobalSessions(operator);
 
     return (
         <>

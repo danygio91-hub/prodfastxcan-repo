@@ -326,45 +326,11 @@ export function commitDateInputMask(
     return { formatted: '', committedDate: null };
 }
 
-export const SUPPORT_EXPANDED_DEPARTMENTS = [
-    'SUPPORT',
-    'MAG',
-    'MAGAZZINO',
-    'QLTY',
-    'QUALITA',
-    'QUALITÀ',
-    'COLLAUDO',
-    'PACK',
-    'IMBALLO',
-    'QLTY_PACK',
-] as const;
-
-/**
- * FASE 76: Espande sempre il reparto 'SUPPORT' in
- * ['SUPPORT', 'MAG', 'MAGAZZINO', 'QLTY', 'QUALITA', 'QUALITÀ', 'COLLAUDO', 'PACK', 'IMBALLO', 'QLTY_PACK'].
- */
-export function expandOperatorDepartments(reparti?: string[] | string | null): string[] {
-    const rawList = Array.isArray(reparti)
-        ? reparti
-        : typeof reparti === 'string' && reparti.trim() !== ''
-          ? [reparti]
-          : [];
-
-    const expanded = new Set<string>();
-    for (const r of rawList) {
-        const clean = String(r ?? '').trim();
-        if (!clean) continue;
-        expanded.add(clean);
-        const upper = clean.toUpperCase();
-        expanded.add(upper);
-        if (upper === 'SUPPORT') {
-            for (const d of SUPPORT_EXPANDED_DEPARTMENTS) {
-                expanded.add(d);
-            }
-        }
-    }
-    return Array.from(expanded);
-}
+export {
+  MAG_CLUSTER_DEPARTMENTS,
+  SUPPORT_EXPANDED_DEPARTMENTS,
+  expandOperatorDepartments,
+} from './permissions-utils';
 
 /**
  * FASE 76: Normalizza gli ID commessa (jobId, doc.id, ordinePF) in modo case-insensitive

@@ -37,6 +37,7 @@ import {
 import { Badge } from '@/components/ui/badge';
 import { useToast } from '@/hooks/use-toast';
 import { useAuth } from '@/components/auth/AuthProvider';
+import { canAccessInventory } from '@/lib/permissions-utils';
 import { getRawMaterialByCode } from '@/app/scan-job/actions';
 import {
   getActiveInventoryCountingSession,
@@ -186,13 +187,7 @@ export default function InventoryPage() {
   ]);
 
   useEffect(() => {
-    if (
-      !authLoading &&
-      operator &&
-      !operator.canAccessInventory &&
-      operator.role !== 'admin' &&
-      operator.role !== 'supervisor'
-    ) {
+    if (!authLoading && operator && !canAccessInventory(operator)) {
       toast({
         variant: 'destructive',
         title: 'Accesso Negato',
@@ -203,12 +198,14 @@ export default function InventoryPage() {
   }, [operator, authLoading, router, toast]);
 
   useEffect(() => {
+    if (authLoading || !operator || !canAccessInventory(operator)) return;
     getPackagingItems().then(setPackagingItems);
     getActiveInventoryCountingSession().then(setActiveSession);
-  }, []);
+  }, [authLoading, operator]);
 
   // Debounced manual search for materials & lots
   useEffect(() => {
+    if (authLoading || !operator || !canAccessInventory(operator)) return;
     if (step !== 'scan_material') return;
     const timer = setTimeout(async () => {
       setIsSearchingMaterials(true);
@@ -222,7 +219,7 @@ export default function InventoryPage() {
       }
     }, 250);
     return () => clearTimeout(timer);
-  }, [searchQuery, step]);
+  }, [searchQuery, step, authLoading, operator]);
 
   const selectMaterialAndLot = useCallback(
     (material: RawMaterial, preselectedLotto?: string) => {

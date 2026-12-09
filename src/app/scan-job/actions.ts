@@ -11,9 +11,9 @@ import {
     type HydratedLotInfo,
 } from '@/lib/stock-logic';
 
-import type { JobOrder, JobPhase, RawMaterial, MaterialConsumption, WorkGroup, Operator, MaterialWithdrawal, ActiveMaterialSessionData, InventoryRecord, JobBillOfMaterialsItem, ProductionProblemReport } from '@/types';
+import type { JobOrder, JobPhase, Department, RawMaterial, MaterialConsumption, WorkGroup, Operator, MaterialWithdrawal, ActiveMaterialSessionData, InventoryRecord, JobBillOfMaterialsItem, ProductionProblemReport } from '@/types';
 import { getGlobalSettings } from '@/lib/settings-actions';
-import { findMaterialTypeConfig, resolveTabletWithdrawalMode } from '@/lib/settings-types';
+import { DEFAULT_GLOBAL_SETTINGS, findMaterialTypeConfig, resolveTabletWithdrawalMode, type GlobalSettings } from '@/lib/settings-types';
 import {
     prepareWithdrawalMovement,
     finalizePostWithdrawalMaterialState,
@@ -22,9 +22,20 @@ import { recalculateMaterialStock } from '@/lib/stock-sync';
 import { bumpMrpSyncVersion } from '@/lib/mrp-sync';
 import { dissolveWorkGroup } from '@/app/admin/work-group-management/actions';
 import { ensureAdmin } from '@/lib/server-auth';
+import { getDerivedJobStatus } from '@/lib/job-status';
 import { getOverallStatus } from '@/lib/types';
+import {
+    checkPhaseCompletionEligibility,
+    isPreparationPhase,
+    isProductionPhase,
+    resolveDepartmentDependsOnPreparation,
+    resolveFinishingSubKind,
+    updatePhasesMaterialReadiness,
+    type PhaseTypeConfig,
+} from '@/lib/phase-utils';
+import { canFastForwardToFinishing, canManagePackingList, hasLogisticsDepartment } from '@/lib/permissions-utils';
 import { updateArticleHistoricalTimes } from '@/lib/production-time-server-utils';
-import { areJobIdsEquivalent, expandOperatorDepartments } from '@/lib/utils';
+import { areJobIdsEquivalent } from '@/lib/utils';
 import { computeEarlyCompletionSchedulePatch } from '@/lib/early-completion-utils';
 
 export { dissolveWorkGroup };
@@ -109,65 +120,34 @@ export async function getTrueJobId(id: string): Promise<{ success: boolean; true
     }
 }
 
-function updatePhasesMaterialReadiness(phases: JobPhase[]): JobPhase[] {
-    const sorted = [...phases].sort((a, b) => a.sequence - b.sequence);
-
-    // 1. Idenpendent PREP: Always ready
-    // 2. PRODUCTION/QLTY: Ready if ALL mandatory PREP are done/skipped AND previous non-independent phase is at least in-progress.
-
-    const allPrepDone = sorted
-        .filter(p => p.type === 'preparation' && !p.postponed)
-        .every(p => ['completed', 'skipped'].includes(p.status));
-
-    for (let i = 0; i < sorted.length; i++) {
-        const curr = sorted[i];
-
-        // Preparation phases are always ready to start
-        if (curr.isIndependent || curr.type === 'preparation') {
-            curr.materialReady = true;
-            continue;
-        }
-
-        // Production phases need PREP to be finished
-        if (!allPrepDone) {
-            curr.materialReady = false;
-            continue;
-        }
-
-        // Check previous non-independent phase status for simultaneity (Start)
-        let prev: JobPhase | null = null;
-        for (let j = i - 1; j >= 0; j--) {
-            if (!sorted[j].isIndependent) {
-                prev = sorted[j];
-                break;
-            }
-        }
-
-        if (!prev) {
-            curr.materialReady = true;
-        } else {
-            // SIMULTANEITY: Can start if previous is at least 'in-progress'
-            curr.materialReady = ['in-progress', 'completed', 'skipped', 'paused'].includes(prev.status);
-        }
-    }
-    return sorted;
+async function loadPhaseRuntimeContext(): Promise<{
+    globalSettings: GlobalSettings;
+    phaseTypes: PhaseTypeConfig[];
+    departments: Department[];
+}> {
+    const [globalSettings, deptSnap] = await Promise.all([
+        getGlobalSettings(),
+        adminDb.collection('departments').get(),
+    ]);
+    const departments = deptSnap.docs.map((d) => ({ id: d.id, ...(d.data() as any) } as Department));
+    return {
+        globalSettings,
+        phaseTypes: globalSettings?.phaseTypes || DEFAULT_GLOBAL_SETTINGS.phaseTypes,
+        departments,
+    };
 }
 
 export async function fastForwardToPackaging(jobId: string, opId: string): Promise<{ success: boolean; message: string }> {
     try {
         const opSnap = await adminDb.collection('operators').doc(opId).get();
         if (!opSnap.exists) throw new Error("Operatore non trovato.");
-        const opData = opSnap.data();
+        const opData = opSnap.data() as Operator;
 
-        // Permission check: Magazzino, Quality, Packaging or Support (MAG + QLTY + PACK)
-        const allowedDepts = ['SUPPORT', 'MAG', 'MAGAZZINO', 'COLLAUDO', 'QUALITA', 'QUALITÀ', 'QLTY', 'IMBALLO', 'PACK', 'QLTY_PACK'];
-        const expandedReparti = expandOperatorDepartments(opData?.reparto);
-        const hasAccess = expandedReparti.some((r: string) => allowedDepts.includes(r.toUpperCase()));
-
-        if (!hasAccess && opData?.role !== 'admin') {
+        if (!canFastForwardToFinishing(opData)) {
             throw new Error("Permesso negato: Solo il magazzino o il collaudo possono saltare la produzione per il Phased Rollout.");
         }
 
+        const { phaseTypes, departments } = await loadPhaseRuntimeContext();
         const isGroup = jobId.startsWith('group-');
         await adminDb.runTransaction(async (transaction) => {
             let itemRef;
@@ -189,8 +169,8 @@ export async function fastForwardToPackaging(jobId: string, opId: string): Promi
             const operatorIdsToPulse: Set<string> = new Set();
 
             phs.forEach((p, idx) => {
-                // Saltiamo solo le fasi di produzione centrali
-                if (p.type === 'production' && p.status !== 'completed' && p.status !== 'skipped') {
+                // Saltiamo solo le fasi di produzione centrali (lasciando intatte PREPARAZIONE e QLTY_PACK)
+                if (isProductionPhase(p.type, phaseTypes) && p.status !== 'completed' && p.status !== 'skipped') {
                     // Chiudiamo eventuali workPeriods aperti
                     const updatedWPs = (p.workPeriods || []).map(wp => {
                         if (wp.end === null) {
@@ -214,12 +194,27 @@ export async function fastForwardToPackaging(jobId: string, opId: string): Promi
             if (!modified) throw new Error("Nessuna fase di produzione da saltare trovata.");
 
             // Aggiorniamo la material readiness per le fasi successive (Quality/Packaging)
-            const updatedPhases = updatePhasesMaterialReadiness(phs);
+            const dependsOnPreparation = resolveDepartmentDependsOnPreparation(data.department, departments);
+            const updatedPhases = updatePhasesMaterialReadiness(phs, { dependsOnPreparation, phaseTypes });
 
             const updates: any = { phases: updatedPhases };
-            // Forza lo stato a production se era in sospeso o altro, per permettere il collaudo
-            if (data.status !== 'completed' && data.status !== 'shipped') {
-                updates.status = 'production';
+            const currentStatusLower = String(data.status || '').toLowerCase().trim();
+            const isAlreadyShipped =
+                ['spedita', 'spedito', 'shipped'].includes(currentStatusLower) ||
+                Boolean(data.packingListId);
+
+            if (!isAlreadyShipped) {
+                const isExplicitlyClosed =
+                    ['chiuso', 'completed', 'closed'].includes(currentStatusLower) ||
+                    data.forcedCompletion === true;
+                const evalStatus = getDerivedJobStatus(
+                    { ...data, status: isExplicitlyClosed ? data.status : '', phases: updatedPhases },
+                    phaseTypes
+                );
+                updates.status = evalStatus;
+                if (evalStatus === 'CHIUSO' && !data.overallEndTime) {
+                    updates.overallEndTime = new Date();
+                }
             }
 
             const resolvedFastForwardChildRefs: admin.firestore.DocumentReference[] = [];
@@ -711,6 +706,7 @@ export async function abandonOperatorActiveJob(
 ): Promise<{ success: boolean; error?: string }> {
     try {
         if (!opId) return { success: false, error: "ID operatore mancante." };
+        const { phaseTypes, departments } = await loadPhaseRuntimeContext();
         const now = new Date();
         const statusesToCheck = [
             'DA_INIZIARE',
@@ -748,8 +744,9 @@ export async function abandonOperatorActiveJob(
             }
 
             if (modified) {
-                const updatedPhases = updatePhasesMaterialReadiness(phases);
-                const newStatus = getOverallStatus({ ...docData, phases: updatedPhases });
+                const dependsOnPreparation = resolveDepartmentDependsOnPreparation(docData.department, departments);
+                const updatedPhases = updatePhasesMaterialReadiness(phases, { dependsOnPreparation, phaseTypes });
+                const newStatus = getOverallStatus({ ...docData, phases: updatedPhases }, phaseTypes);
                 const payload: any = {
                     phases: updatedPhases,
                     status: newStatus,
@@ -837,6 +834,7 @@ export async function handlePhaseScanResult(
     packagingUpdates?: { jobId: string, actualQty: number }[]
 ): Promise<{ success: boolean; error?: string; message?: string }> {
     try {
+        const { globalSettings, phaseTypes, departments } = await loadPhaseRuntimeContext();
         if (!isCompletion) {
             // GLOBAL PRE-TRANSACTION CHECK & AUTO-HEALING OF ORPHAN WORKPERIODS
             const preOpSnap = await adminDb.collection('operators').doc(opId).get();
@@ -914,10 +912,11 @@ export async function handlePhaseScanResult(
                 }
 
                 if (docModified) {
-                    const updatedPhases = updatePhasesMaterialReadiness(healedPhases);
+                    const dependsOnPreparation = resolveDepartmentDependsOnPreparation(jobDoc.department, departments);
+                    const updatedPhases = updatePhasesMaterialReadiness(healedPhases, { dependsOnPreparation, phaseTypes });
                     await doc.ref.update({
                         phases: updatedPhases,
-                        status: getOverallStatus({ ...jobDoc, phases: updatedPhases }),
+                        status: getOverallStatus({ ...jobDoc, phases: updatedPhases }, phaseTypes),
                     });
                 }
             }
@@ -969,17 +968,17 @@ export async function handlePhaseScanResult(
                 }
 
                 if (groupModified) {
-                    const updatedPhases = updatePhasesMaterialReadiness(healedPhases);
+                    const dependsOnPreparation = resolveDepartmentDependsOnPreparation(groupDoc.department, departments);
+                    const updatedPhases = updatePhasesMaterialReadiness(healedPhases, { dependsOnPreparation, phaseTypes });
                     await doc.ref.update({
                         phases: updatedPhases,
-                        status: getOverallStatus({ ...(groupDoc as any), phases: updatedPhases }),
+                        status: getOverallStatus({ ...(groupDoc as any), phases: updatedPhases }, phaseTypes),
                     });
                 }
             }
         }
 
         const isGroup = jobId.startsWith('group-');
-        const globalSettings = isCompletion ? await getGlobalSettings() : null;
         await adminDb.runTransaction(async (transaction) => {
             let itemRef;
             let snap;
@@ -1002,18 +1001,17 @@ export async function handlePhaseScanResult(
 
             if (idx === -1) throw new Error("Fase non trovata.");
 
-            if (isCompletion) {
-                // Handle Completion
-                let prev: JobPhase | null = null;
-                for (let j = idx - 1; j >= 0; j--) {
-                    if (!phs[j].isIndependent) {
-                        prev = phs[j];
-                        break;
-                    }
-                }
+            const dependsOnPreparation = resolveDepartmentDependsOnPreparation(data.department, departments);
 
-                if (prev && !['completed', 'skipped'].includes(prev.status)) {
-                    throw new Error(`Impossibile completare "${phs[idx].name}": la fase precedente "${prev.name}" è ancora attiva.`);
+            if (isCompletion) {
+                // Handle Completion: ordina sempre per sequence e applica short-circuit su isIndependent
+                const { canComplete, blockingPhase } = checkPhaseCompletionEligibility(phs, phaseId, {
+                    dependsOnPreparation,
+                    phaseTypes,
+                });
+
+                if (!canComplete && blockingPhase) {
+                    throw new Error(`Impossibile completare "${phs[idx].name}": la fase precedente "${blockingPhase.name}" è ancora attiva.`);
                 }
 
                 if (!Array.isArray(phs[idx].workPeriods)) {
@@ -1034,7 +1032,7 @@ export async function handlePhaseScanResult(
 
                     // ADDED: DUAL-DYNAMIC B (PHASE EXTINGUISHMENT)
                     // FASE 99-BIS & FASE 104-BIS: estinzione data-driven su tutti i tipi in modalità 'direct'
-                    if (phs[idx].type === 'preparation' && phs[idx].allowedMaterialTypes && phs[idx].allowedMaterialTypes.length > 0) {
+                    if (isPreparationPhase(phs[idx].type, phaseTypes) && phs[idx].allowedMaterialTypes && phs[idx].allowedMaterialTypes.length > 0) {
                         const typesToExtinguish = phs[idx].allowedMaterialTypes.filter((t: string) => {
                             const cfg = findMaterialTypeConfig(t, globalSettings);
                             return resolveTabletWithdrawalMode(cfg, t) !== 'session';
@@ -1046,9 +1044,9 @@ export async function handlePhaseScanResult(
                     }
                 }
 
-                const updatedPhases = updatePhasesMaterialReadiness(phs);
+                const updatedPhases = updatePhasesMaterialReadiness(phs, { dependsOnPreparation, phaseTypes });
                 const dummyJob = { ...data, phases: updatedPhases };
-                const newStatus = getOverallStatus(dummyJob);
+                const newStatus = getOverallStatus(dummyJob, phaseTypes);
 
                 const updates: any = {
                     phases: updatedPhases,
@@ -1058,7 +1056,9 @@ export async function handlePhaseScanResult(
 
                 // === FASE 24 & FASE 76: AUTOMAZIONE PASSAGGIO "SPEDITO" ALLA CHIUSURA PACKAGING ===
                 const currentPhase = phs[idx];
-                const isPackagingType = currentPhase?.type === 'packaging' ||
+                const finishingKind = resolveFinishingSubKind(currentPhase, phaseTypes);
+                const isPackagingType =
+                    finishingKind === 'packaging' ||
                     currentPhase?.id === 'packaging' ||
                     (currentPhase?.name && /imball|pack/i.test(currentPhase.name));
                 const sortedPhases = [...phs].sort((a, b) => (a.sequence ?? 0) - (b.sequence ?? 0));
@@ -1071,15 +1071,10 @@ export async function handlePhaseScanResult(
                     String(newStatus).toLowerCase() === 'completed' ||
                     String(newStatus).toLowerCase() === 'closed';
 
-                // Condizione C (Permessi Magazzino/Packing con espansione SUPPORT)
-                const isSuper = opData?.role === 'admin' || opData?.role === 'supervisor';
-                const allowedPackingDepts = ['SUPPORT', 'MAG', 'MAGAZZINO', 'IMBALLO', 'PACK', 'MAGAZZINIERE', 'COLLAUDO', 'QLTY', 'QUALITA', 'QUALITÀ', 'QLTY_PACK'];
-                const repList = expandOperatorDepartments(opData?.reparto);
-                const hasPackingDept = repList.some((r: string) =>
-                    allowedPackingDepts.includes(String(r).toUpperCase().trim())
+                // Condizione C (Permessi Magazzino/Packing con cluster simmetrico MAG)
+                const isConditionC = Boolean(
+                    canManagePackingList(opData) || hasLogisticsDepartment(opData?.reparto)
                 );
-                const hasPackingFlag = Boolean(opData?.canManagePackingList);
-                const isConditionC = Boolean(isSuper || hasPackingDept || hasPackingFlag);
 
                 if (isConditionA && isConditionB && isConditionC) {
                     updates.status = 'SPEDITA';
@@ -1205,9 +1200,9 @@ export async function handlePhaseScanResult(
                     phs[idx].workPeriods.push({ start: new Date(), end: null, operatorId: opId });
                 }
 
-                const updatedPhases = updatePhasesMaterialReadiness(phs);
+                const updatedPhases = updatePhasesMaterialReadiness(phs, { dependsOnPreparation, phaseTypes });
                 const dummyJob = { ...data, phases: updatedPhases };
-                const newStatus = getOverallStatus(dummyJob);
+                const newStatus = getOverallStatus(dummyJob, phaseTypes);
 
                 const startUpdates: any = {
                     phases: updatedPhases,
@@ -1286,6 +1281,7 @@ export async function handlePhasePause(
     notes?: string
 ): Promise<{ success: boolean; error?: string; message?: string }> {
     try {
+        const { phaseTypes } = await loadPhaseRuntimeContext();
         const isGroup = jobId.startsWith('group-');
         let pauseProblemPayload: Omit<ProductionProblemReport, 'id'> | null = null;
         await adminDb.runTransaction(async (transaction) => {
@@ -1340,7 +1336,7 @@ export async function handlePhasePause(
             }
 
             const dummyJob = { ...data, phases: phs };
-            const updateData: any = { phases: phs, status: getOverallStatus(dummyJob) };
+            const updateData: any = { phases: phs, status: getOverallStatus(dummyJob, phaseTypes) };
             const operatorName = (opSnap.data() as any)?.nome || 'Operatore';
 
             if (reason === 'Manca Materiale') {

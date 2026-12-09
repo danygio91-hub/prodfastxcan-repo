@@ -89,8 +89,8 @@ export async function saveOperator(rawData: z.infer<typeof operatorFormSchema>):
       canAccessMaterialWithdrawal: validatedFields.data.canAccessMaterialWithdrawal || false,
       canManageMaterialSessions: validatedFields.data.canManageMaterialSessions || false,
       canManagePackingList: validatedFields.data.canManagePackingList || false,
-      isReal: validatedFields.data.isReal || false,
-      skills: validatedFields.data.skills || [],
+      isReal: validatedFields.data.isReal ?? true,
+      ...(validatedFields.data.skills !== undefined ? { skills: validatedFields.data.skills } : {}),
   };
 
   if (id) {

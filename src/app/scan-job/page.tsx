@@ -36,7 +36,21 @@ import { useActiveJob } from '@/contexts/ActiveJobProvider';
 import { useAuth } from '@/components/auth/AuthProvider';
 import { useActiveMaterialSession } from '@/contexts/ActiveMaterialSessionProvider';
 import { useMasterData } from '@/contexts/MasterDataProvider';
-import { cn, expandOperatorDepartments } from '@/lib/utils';
+import { cn } from '@/lib/utils';
+import {
+  canFastForwardToFinishing,
+  canWorkOnPhase,
+} from '@/lib/permissions-utils';
+import {
+  checkPhaseCompletionEligibility,
+  isExternalPhase,
+  isFinishingPhase,
+  isPreparationPhase,
+  isProductionPhase,
+  resolveDepartmentDependsOnPreparation,
+  resolveFinishingSubKind,
+  updatePhasesMaterialReadiness,
+} from '@/lib/phase-utils';
 import MaterialAssociationDialog from './MaterialAssociationDialog';
 import { useHardwareQrScanner, useScannerMode } from '@/hooks/useHardwareQrScanner';
 import { DualModeScannerPanel } from '@/components/scanner/DualModeScannerPanel';
@@ -76,35 +90,32 @@ function getPhaseIcon(status: JobPhase['status'], type?: string) {
 
 const PhaseCard = ({ phase, job, handlers, isGlobalProcessing }: { phase: JobPhase, job: JobOrder, handlers: any, isGlobalProcessing?: boolean }) => {
     const { operator } = useAuth();
-    const { globalSettings } = useMasterData();
+    const { globalSettings, departments } = useMasterData();
     if (!operator) return null;
-    const isSuper = operator.role === 'supervisor' || operator.role === 'admin';
-    const operatorReparti = expandOperatorDepartments(operator.reparto);
-    
-    const isExternal = globalSettings?.phaseTypes?.find(pt => pt.id === phase.type)?.isExternalRouting;
-    
-    const hasPerm = isSuper || isExternal || (phase.departmentCodes || []).some(dc => {
-      const upperDc = String(dc || '').toUpperCase().trim();
-      return operatorReparti.includes(dc) || operatorReparti.includes(upperDc);
-    });
+    const phaseTypes = globalSettings?.phaseTypes;
+    const dependsOnPreparation = resolveDepartmentDependsOnPreparation(job.department, departments);
+    const isExternal = isExternalPhase(phase.type, phaseTypes);
+    const hasPerm = canWorkOnPhase(operator, phase, phaseTypes);
     const isOwner = (phase.workPeriods || []).some(wp => wp.operatorId === operator.id && wp.end === null);
-    
-    // START POLICY: Can start if ready (N started) OR if it's a prep phase
-    const canStart = hasPerm && phase.status === 'pending' && phase.materialReady;
+
+    // Ricalcolo SSoT della prontezza materiale tenendo conto di dependsOnPreparation e fasi isIndependent
+    const computedPhases = updatePhasesMaterialReadiness(job.phases || [], { dependsOnPreparation, phaseTypes });
+    const computedPhase = computedPhases.find(p => p.id === phase.id) || phase;
+    const isReadyToStart = Boolean(computedPhase.materialReady);
+
+    // START POLICY: Can start if ready (respecting dependsOnPreparation & isIndependent)
+    const canStart = hasPerm && phase.status === 'pending' && isReadyToStart;
     
     const canPause = !job.isProblemReported && phase.status === 'in-progress' && isOwner;
     const canResume = hasPerm && !job.isProblemReported && (phase.status === 'paused' || (phase.status === 'in-progress' && !isOwner));
     const canJoin = hasPerm && !job.isProblemReported && phase.status === 'in-progress' && !isOwner;
 
-    // COMPLETE POLICY: Only if owner AND previous non-independent phase is completed/skipped
-    const phs = [...(job.phases || [])].sort((a,b) => a.sequence - b.sequence);
-    const idx = phs.findIndex(p => p.id === phase.id);
-    let prev: JobPhase | null = null;
-    for (let j = idx - 1; j >= 0; j--) { 
-      if (!phs[j].isIndependent) { prev = phs[j]; break; } 
-    }
-
-    const isPrevFinished = !prev || ['completed', 'skipped'].includes(prev.status);
+    // COMPLETE POLICY: short-circuit su isIndependent + seq crescente + dependsOnPreparation
+    const { canComplete: isPrevFinished, blockingPhase: prev } = checkPhaseCompletionEligibility(
+      job.phases || [],
+      phase.id,
+      { dependsOnPreparation, phaseTypes }
+    );
     const canComplete = (phase.status === 'in-progress' || phase.status === 'paused') && isOwner && isPrevFinished;
     const isCompleteBlockedByPrev = (phase.status === 'in-progress' || phase.status === 'paused') && isOwner && !isPrevFinished;
 
@@ -126,7 +137,7 @@ const PhaseCard = ({ phase, job, handlers, isGlobalProcessing }: { phase: JobPha
             </div>
             <div className="flex items-center space-x-2">
               <Label className="text-[10px] uppercase font-bold text-muted-foreground">Materiale:</Label>
-              {phase.materialReady ? <PackageCheck className="h-5 w-5 text-green-500" /> : <PackageX className="h-5 w-5 text-red-400" />}
+              {isReadyToStart ? <PackageCheck className="h-5 w-5 text-green-500" /> : <PackageX className="h-5 w-5 text-red-400" />}
             </div>
           </div>
           
@@ -166,7 +177,7 @@ const PhaseCard = ({ phase, job, handlers, isGlobalProcessing }: { phase: JobPha
                 </>
             ) : (
                 <>
-                    {hasPerm && phase.type === 'preparation' && phase.status !== 'completed' && phase.status !== 'skipped' && (
+                    {hasPerm && isPreparationPhase(phase.type, phaseTypes) && phase.status !== 'completed' && phase.status !== 'skipped' && (
                       <Button size="sm" variant="secondary" className="h-8 w-full sm:w-auto text-xs font-bold" onClick={() => handlers.handleOpenMaterialAssociationDialog(phase)} disabled={isGlobalProcessing}>Associa Materiale</Button>
                     )}
                     
@@ -193,10 +204,10 @@ const PhaseCard = ({ phase, job, handlers, isGlobalProcessing }: { phase: JobPha
                         onClick={() => handlers.handleRequestPhaseCompletion(phase.id)} 
                         className={cn(
                           "h-8 w-full sm:w-auto text-xs font-bold shadow-md",
-                          (phase.type === 'quality' || phase.type === 'packaging') ? "bg-amber-500 hover:bg-amber-600" : "bg-green-600 hover:bg-green-700"
+                          isFinishingPhase(phase.type, phaseTypes) ? "bg-amber-500 hover:bg-amber-600" : "bg-green-600 hover:bg-green-700"
                         )}
                       >
-                        {isGlobalProcessing ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : (phase.type === 'quality' || phase.type === 'packaging' ? 'Dichiara' : 'Completa')}
+                        {isGlobalProcessing ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : (isFinishingPhase(phase.type, phaseTypes) ? 'Dichiara' : 'Completa')}
                       </Button>
                     )}
         
@@ -227,6 +238,7 @@ const PhaseCard = ({ phase, job, handlers, isGlobalProcessing }: { phase: JobPha
 export default function ScanJobPage() {
   const { toast } = useToast();
   const { operator } = useAuth();
+  const { globalSettings: scanPageGlobalSettings } = useMasterData();
   const { 
     activeJob, 
     setActiveJob, 
@@ -496,21 +508,22 @@ export default function ScanJobPage() {
 
   const handleOpenDeclarationDialog = useCallback((phase: JobPhase) => {
     setPhaseForDeclaration(phase);
-    if (phase.type === 'quality') setIsQualityDialogOpen(true);
-    else if (phase.type === 'packaging') setIsPackagingDialogOpen(true);
-  }, []);
+    const kind = resolveFinishingSubKind(phase, scanPageGlobalSettings?.phaseTypes);
+    if (kind === 'quality') setIsQualityDialogOpen(true);
+    else if (kind === 'packaging') setIsPackagingDialogOpen(true);
+  }, [scanPageGlobalSettings?.phaseTypes]);
 
   // FUNZIONE CENTRALIZZATA: Gestisce il bivio tra Chiusura Diretta e Apertura Modal Dichiarazione
   const handleRequestPhaseCompletion = useCallback((phaseId: string) => {
     const phase = activeJob?.phases.find(p => p.id === phaseId);
     if (!phase) return;
     
-    if (phase.type === 'quality' || phase.type === 'packaging') {
+    if (isFinishingPhase(phase.type, scanPageGlobalSettings?.phaseTypes)) {
         handleOpenDeclarationDialog(phase);
     } else {
         handleCompletePhase(phase.id);
     }
-  }, [activeJob, handleOpenDeclarationDialog]);
+  }, [activeJob, handleOpenDeclarationDialog, scanPageGlobalSettings?.phaseTypes]);
 
   // Listener globale per intercettare la richiesta di completamento dal banner (ActiveJobStatusBar)
   useEffect(() => {
@@ -724,18 +737,19 @@ export default function ScanJobPage() {
                       {/* FAST FORWARD TO PACKAGING (Phased Rollout ONLY) */}
                       {(() => {
                         if (!activeJob || !operator) return null;
-                        
-                        const expandedReparti = expandOperatorDepartments(operator.reparto);
-                        const isMagOrQuality = expandedReparti.some(r => 
-                          ['SUPPORT', 'MAG', 'MAGAZZINO', 'COLLAUDO', 'QUALITA', 'QUALITÀ', 'QLTY', 'IMBALLO', 'PACK', 'QLTY_PACK'].includes(r.toUpperCase())
-                        );
-                        
-                        if (!isMagOrQuality && operator.role !== 'admin') return null;
+                        if (!canFastForwardToFinishing(operator)) return null;
 
+                        const pagePhaseTypes = scanPageGlobalSettings?.phaseTypes;
                         const phases = activeJob.phases || [];
-                        const prepDone = phases.filter(p => p.type === 'preparation').every(p => p.status === 'completed' || p.status === 'skipped');
-                        const hasProdToSkip = phases.some(p => p.type === 'production' && p.status !== 'completed' && p.status !== 'skipped');
-                        const qualNotStarted = phases.filter(p => p.type === 'quality' || p.type === 'packaging').every(p => p.status === 'pending');
+                        const prepDone = phases
+                          .filter(p => isPreparationPhase(p.type, pagePhaseTypes) && !p.isIndependent && !p.postponed)
+                          .every(p => p.status === 'completed' || p.status === 'skipped');
+                        const hasProdToSkip = phases.some(
+                          p => isProductionPhase(p.type, pagePhaseTypes) && p.status !== 'completed' && p.status !== 'skipped'
+                        );
+                        const qualNotStarted = phases
+                          .filter(p => isFinishingPhase(p.type, pagePhaseTypes))
+                          .every(p => p.status === 'pending');
 
                         if (prepDone && hasProdToSkip && qualNotStarted) {
                           return (

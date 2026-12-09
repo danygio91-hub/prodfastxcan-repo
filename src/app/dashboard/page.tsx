@@ -9,25 +9,21 @@ import DashboardItem from '@/components/dashboard/DashboardItem';
 import { useAuth } from '@/components/auth/AuthProvider';
 import { Button } from '@/components/ui/button';
 import Link from 'next/link';
-import { expandOperatorDepartments } from '@/lib/utils';
+import {
+  canAccessInventory,
+  canAccessManualWithdrawal,
+  canAccessMaterialLoading,
+  canManagePackingList,
+} from '@/lib/permissions-utils';
 
 
 export default function DashboardPage() {
   const { operator } = useAuth();
 
-  const checkAccess = (keywords: string[]) => {
-    if (!operator) return false;
-    if (operator.role === 'supervisor' || operator.role === 'admin') return true;
-    
-    const reparti = expandOperatorDepartments(operator.reparto);
-    return reparti.some(r => {
-      const upperR = String(r || '').toUpperCase();
-      return keywords.some(k => upperR.includes(k.toUpperCase()));
-    });
-  };
-
-  const hasMagAccess = checkAccess(['MAG', 'MAGAZZINO', 'COLLAUDO']);
-  const hasPackingAccess = checkAccess(['MAG', 'MAGAZZINO', 'COLLAUDO', 'QUALIT', 'QLTY', 'IMBALLO', 'PACK']);
+  const hasMagAccess = canAccessMaterialLoading(operator);
+  const hasInventoryAccess = canAccessInventory(operator);
+  const hasWithdrawalAccess = canAccessManualWithdrawal(operator);
+  const hasPackingAccess = canManagePackingList(operator);
 
 
   return (
@@ -75,7 +71,7 @@ export default function DashboardPage() {
                 />
               </>
             )}
-             {(operator?.canAccessInventory || operator?.role === 'admin' || operator?.role === 'supervisor') && (
+             {hasInventoryAccess && (
                 <DashboardItem
                   title="Inventario"
                   description="Gestisci l'inventario delle materie prime."
@@ -83,7 +79,7 @@ export default function DashboardPage() {
                   href="/inventory"
                 />
             )}
-             {(operator?.canAccessMaterialWithdrawal || operator?.role === 'admin' || operator?.role === 'supervisor') && (
+             {hasWithdrawalAccess && (
                 <DashboardItem
                   title="Scarico Materiale"
                   description="Registra uno scarico manuale di materiale per la produzione"

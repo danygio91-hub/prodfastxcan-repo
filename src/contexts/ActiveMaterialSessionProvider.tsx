@@ -4,6 +4,7 @@
 import React, { createContext, useContext, useCallback, ReactNode, useState, useEffect } from 'react';
 import type { ActiveMaterialSessionData, RawMaterialType, IndependentMaterialSession } from '@/types';
 import { useAuth } from '@/components/auth/AuthProvider';
+import { canManageGlobalSessions } from '@/lib/permissions-utils';
 import { collection, query, where, onSnapshot, Timestamp } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { startIndependentSession, addJobsToSession, closeIndependentSession } from '@/app/actions/material-sessions';
@@ -41,7 +42,7 @@ export const ActiveMaterialSessionProvider = ({ children }: { children: ReactNod
     const sessionsRef = collection(db, "materialSessions");
     let q;
 
-    if (operator?.canManageMaterialSessions) {
+    if (canManageGlobalSessions(operator)) {
       // Global View: All open sessions
       q = query(
         sessionsRef,

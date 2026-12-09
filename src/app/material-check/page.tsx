@@ -19,6 +19,7 @@ import { Badge as UiBadge } from '@/components/ui/badge';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from '@/components/auth/AuthProvider';
+import { canAccessMaterialCheck } from '@/lib/permissions-utils';
 
 import { getRawMaterialByCode, findLastWeightForLotto, getLotInfoForMaterial } from '@/app/scan-job/actions';
 import { getMaterialWithdrawalsForMaterial } from '@/app/admin/raw-material-management/actions';
@@ -62,18 +63,9 @@ export default function MaterialCheckPage() {
     const [materialMovements, setMaterialMovements] = useState<Movement[]>([]);
 
     useEffect(() => {
-        if (!authLoading && operator) {
-            const allowedAccessReparti = ['MAG', 'Collaudo'];
-            const hasAccess = operator.role === 'admin' || 
-                              operator.role === 'supervisor' || 
-                              (Array.isArray(operator.reparto) 
-                                ? operator.reparto.some(r => allowedAccessReparti.includes(r))
-                                : allowedAccessReparti.includes(operator.reparto));
-            
-            if (!hasAccess) {
-                toast({ variant: 'destructive', title: 'Accesso Negato', description: 'Non hai i permessi per accedere a questa pagina.' });
-                router.replace('/dashboard');
-            }
+        if (!authLoading && operator && !canAccessMaterialCheck(operator)) {
+            toast({ variant: 'destructive', title: 'Accesso Negato', description: 'Non hai i permessi per accedere a questa pagina.' });
+            router.replace('/dashboard');
         }
     }, [operator, authLoading, router, toast]);
 

@@ -18,6 +18,7 @@ import { Label } from '@/components/ui/label';
 import { Form, FormControl, FormField, FormItem, FormLabel, FormMessage } from "@/components/ui/form";
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from '@/components/auth/AuthProvider';
+import { canAccessManualWithdrawal } from '@/lib/permissions-utils';
 import { logManualWithdrawal } from './actions';
 import { useActiveMaterialSession } from '@/contexts/ActiveMaterialSessionProvider';
 import { closeMaterialSessionAndUpdateStock, getRawMaterialByCode, findLastWeightForLotto, getLotInfoForMaterial } from '@/app/scan-job/actions';
@@ -140,7 +141,7 @@ export default function ManualWithdrawalPage() {
 
 
   useEffect(() => {
-    if (!authLoading && operator && !operator.canAccessMaterialWithdrawal && operator.role !== 'admin' && operator.role !== 'supervisor') {
+    if (!authLoading && operator && !canAccessManualWithdrawal(operator)) {
       toast({
         variant: "destructive",
         title: "Accesso Negato",

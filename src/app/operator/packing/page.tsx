@@ -2,6 +2,7 @@ import { getAvailableJobsForPacking } from './actions';
 import PackingClientPage from './PackingClientPage';
 import AuthGuard from '@/components/AuthGuard';
 import AppShell from '@/components/layout/AppShell';
+import PackingAccessGuard from '@/components/operator/PackingAccessGuard';
 
 export const metadata = {
     title: 'Packing List & Spedizioni | MES',
@@ -16,7 +17,9 @@ export default async function PackingPage() {
     return (
         <AuthGuard>
             <AppShell>
-                <PackingClientPage initialJobs={serializedJobs} />
+                <PackingAccessGuard>
+                    <PackingClientPage initialJobs={serializedJobs} />
+                </PackingAccessGuard>
             </AppShell>
         </AuthGuard>
     );
