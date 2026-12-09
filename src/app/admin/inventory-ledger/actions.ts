@@ -8,27 +8,38 @@ import { hydrateMaterialWithWithdrawals } from '@/lib/stock-logic';
 import { recalculateMaterialStock } from '@/lib/stock-sync';
 import { bumpMrpSyncVersion } from '@/lib/mrp-sync';
 import {
-  VIRTUAL_SESSION_2025_ID,
-  VIRTUAL_SESSION_FREE_2026_ID,
   computeInventoryMetrics,
   convertUnitsToWeightKg,
-  doesRecordBelongToSession,
   evaluateLotsForInventorySession,
   getAggregatedLotsForMaterial,
   getAllowedInventoryInputUnits,
   normInventoryLot,
-  resolveRecordCountedUnits,
   resolveRecordMetrics,
-  resolveRecordSessionId,
   toSafeFiniteNumber,
   toSafeUom,
   type AggregatedMaterialLot,
   type LotSessionScanStatus,
   type LotTemporalStatus,
 } from '@/lib/inventory-ledger-logic';
+import {
+  LEGACY_ARCHIVE_SESSION_ID,
+  canArchiveInventorySession,
+  canFinishCountingSession,
+  canOpenNewInventorySession,
+  canReopenCountingSession,
+  computeLastInventoryByLot,
+  createLegacyArchiveSession,
+  normalizeInventorySession,
+  normalizeInventorySessionScope,
+  normalizeInventorySessionStatus,
+  resolveStrictRecordSessionId,
+  selectDefaultAdminSessionId,
+  type LastLotInventoryInfo,
+} from '@/lib/inventory-session-utils';
 import type {
   InventoryCountingSession,
   InventoryRecord,
+  InventorySessionScope,
   MaterialWithdrawal,
   Packaging,
   RawMaterial,
@@ -92,11 +103,12 @@ export interface LedgerLotCheckoffItem extends AggregatedMaterialLot {
 
 export interface InventoryLedgerPageData {
   sessions: InventoryCountingSession[];
-  defaultSessionId: string;
+  defaultSessionId: string | null;
   baseLots: AggregatedMaterialLot[];
   allActiveLots: LedgerLotCheckoffItem[];
   unscannedLots: LedgerLotCheckoffItem[];
   records: EnrichedLedgerInventoryRecord[];
+  lastInventoryByLot: Record<string, LastLotInventoryInfo>;
   packagingItems?: Packaging[];
 }
 
@@ -211,7 +223,7 @@ export async function getInventoryLedgerData(): Promise<InventoryLedgerPageData>
           resolvedMetrics.anomalyReason ||
           (missingMaterialAnomaly ? 'Materia prima non presente in anagrafica' : undefined);
 
-        const resolvedSessionId = resolveRecordSessionId(rawRec);
+        const resolvedSessionId = resolveStrictRecordSessionId(rawRec);
 
         const enriched: EnrichedLedgerInventoryRecord = {
           ...rawRec,
@@ -278,7 +290,7 @@ export async function getInventoryLedgerData(): Promise<InventoryLedgerPageData>
           countedUnits: 0,
           liveTheoreticalUnits: 0,
           liveDeltaUnits: 0,
-          resolvedSessionId: VIRTUAL_SESSION_2025_ID,
+          resolvedSessionId: LEGACY_ARCHIVE_SESSION_ID,
           isDirectCount: false,
           hasWeightEstimate: true,
           missingConversionFactor: false,
@@ -304,25 +316,13 @@ export async function getInventoryLedgerData(): Promise<InventoryLedgerPageData>
       return (a.lotto || '').localeCompare(b.lotto || '');
     });
 
-    // Build sessions list (real Firestore sessions + virtual 2025 & free 2026 sessions)
+    // Build sessions list (real Firestore sessions normalized + __LEGACY_ARCHIVE__ at bottom)
     const realSessions: InventoryCountingSession[] = [];
     if (sessionsSnap && !sessionsSnap.empty) {
       for (const sDoc of sessionsSnap.docs) {
         try {
           const rawS = convertTimestamps({ ...sDoc.data(), id: sDoc.id }) as InventoryCountingSession;
-          realSessions.push({
-            id: sDoc.id,
-            name: String(rawS.name || 'Sessione Inventario'),
-            year: Number(rawS.year) || new Date().getFullYear(),
-            status: rawS.status === 'closed' ? 'closed' : 'open',
-            openedAt: String(rawS.openedAt || new Date().toISOString()),
-            closedAt: rawS.closedAt ? String(rawS.closedAt) : null,
-            notes: rawS.notes ? String(rawS.notes) : '',
-            createdBy: rawS.createdBy ? String(rawS.createdBy) : undefined,
-            closedBy: rawS.closedBy ? String(rawS.closedBy) : undefined,
-            isVirtual: false,
-            recordCount: 0,
-          });
+          realSessions.push(normalizeInventorySession({ ...rawS, id: sDoc.id }));
         } catch {
           // Ignore malformed session doc
         }
@@ -331,107 +331,56 @@ export async function getInventoryLedgerData(): Promise<InventoryLedgerPageData>
 
     realSessions.sort((a, b) => (b.openedAt || '').localeCompare(a.openedAt || ''));
 
-    const virtual2025Session: InventoryCountingSession = {
-      id: VIRTUAL_SESSION_2025_ID,
-      name: 'Storico Inventario 2025',
-      year: 2025,
-      status: 'closed',
-      openedAt: '2025-01-01T00:00:00.000Z',
-      closedAt: '2025-12-31T23:59:59.999Z',
-      notes: 'Sessione storica automatica per tutte le rilevazioni registrate fino al 31/12/2025.',
-      isVirtual: true,
-      recordCount: 0,
-    };
-
-    const virtualFree2026Session: InventoryCountingSession = {
-      id: VIRTUAL_SESSION_FREE_2026_ID,
-      name: 'Rilevazioni Libere 2026 (Senza Campagna)',
-      year: 2026,
-      status: 'open',
-      openedAt: '2026-01-01T00:00:00.000Z',
-      closedAt: null,
-      notes: 'Rilevazioni 2026 effettuate fuori da una sessione ufficiale.',
-      isVirtual: true,
-      recordCount: 0,
-    };
-
-    const sessions: InventoryCountingSession[] = [...realSessions];
-
-    const free2026Count = enrichedRecords.filter((r) =>
-      doesRecordBelongToSession(r, virtualFree2026Session)
-    ).length;
-    virtualFree2026Session.recordCount = free2026Count;
-
-    if (free2026Count > 0 || realSessions.length === 0) {
-      sessions.push(virtualFree2026Session);
-    }
-
-    virtual2025Session.recordCount = enrichedRecords.filter((r) =>
-      doesRecordBelongToSession(r, virtual2025Session)
-    ).length;
-    sessions.push(virtual2025Session);
-
     for (const s of realSessions) {
-      s.recordCount = enrichedRecords.filter((r) => doesRecordBelongToSession(r, s)).length;
+      s.recordCount = enrichedRecords.filter((r) => r.resolvedSessionId === s.id).length;
     }
 
-    // Determine default session:
-    // 1. First real open session
-    // 2. Newest real closed session
-    // 3. VIRTUAL_FREE_2026 if it has records, otherwise VIRTUAL_2025 if it has records, otherwise VIRTUAL_FREE_2026
-    const openRealSession = realSessions.find((s) => s.status === 'open');
-    let defaultSessionId = VIRTUAL_SESSION_2025_ID;
-    if (openRealSession) {
-      defaultSessionId = openRealSession.id;
-    } else if (realSessions.length > 0) {
-      defaultSessionId = realSessions[0].id;
-    } else if (free2026Count > 0) {
-      defaultSessionId = VIRTUAL_SESSION_FREE_2026_ID;
-    } else {
-      defaultSessionId = VIRTUAL_SESSION_2025_ID;
-    }
+    const legacyCount = enrichedRecords.filter(
+      (r) => r.resolvedSessionId === LEGACY_ARCHIVE_SESSION_ID
+    ).length;
+    const legacyArchiveSession = createLegacyArchiveSession(legacyCount);
 
-    const defaultSession =
-      sessions.find((s) => s.id === defaultSessionId) || virtual2025Session;
+    const sessions: InventoryCountingSession[] = [...realSessions, legacyArchiveSession];
+    const sessionsById = new Map(sessions.map((s) => [s.id, s]));
+    const lastInventoryByLot = computeLastInventoryByLot(enrichedRecords, sessionsById);
 
-    const evaluated = evaluateLotsForInventorySession({
-      baseLots,
-      records: enrichedRecords,
-      session: defaultSession,
-      includePreviousPending: false,
-    });
+    // Default selection: OPEN -> REVIEW -> null (A Riposo — mai Archivio Storico)
+    const defaultSessionId = selectDefaultAdminSessionId(realSessions);
+    const defaultSession = defaultSessionId
+      ? sessions.find((s) => s.id === defaultSessionId) || null
+      : null;
+
+    const evaluated = defaultSession
+      ? evaluateLotsForInventorySession({
+          baseLots,
+          records: enrichedRecords,
+          session: defaultSession,
+          includePreviousPending: false,
+        })
+      : { allActiveLots: [], unscannedLots: [], sessionRecords: [], recordsForTab2: [] };
 
     return JSON.parse(
       JSON.stringify({
         sessions,
-        defaultSessionId: defaultSession.id,
+        defaultSessionId,
         baseLots,
         allActiveLots: evaluated.allActiveLots,
         unscannedLots: evaluated.unscannedLots,
         records: enrichedRecords,
+        lastInventoryByLot,
         packagingItems,
       })
     );
   } catch (err) {
     console.error('Errore in getInventoryLedgerData:', err);
     return {
-      sessions: [
-        {
-          id: VIRTUAL_SESSION_2025_ID,
-          name: 'Storico Inventario 2025',
-          year: 2025,
-          status: 'closed',
-          openedAt: '2025-01-01T00:00:00.000Z',
-          closedAt: '2025-12-31T23:59:59.999Z',
-          isVirtual: true,
-          recordCount: 0,
-        },
-      ],
-      defaultSessionId: VIRTUAL_SESSION_2025_ID,
+      sessions: [createLegacyArchiveSession(0)],
+      defaultSessionId: null,
       baseLots: [],
       allActiveLots: [],
       unscannedLots: [],
       records: [],
+      lastInventoryByLot: {},
       packagingItems: [],
     };
   }
@@ -469,15 +418,29 @@ export async function approveLedgerInventoryRecord(
         throw new Error(`Questa rilevazione è già stata ${record.status === 'approved' ? 'approvata' : 'rifiutata'}.`);
       }
 
+      const explicitSessionId = String(record.sessionId ?? '').trim();
+      if (!explicitSessionId || explicitSessionId === LEGACY_ARCHIVE_SESSION_ID) {
+        throw new Error('Archivio Storico Pre-Sessioni è in sola lettura: impossibile approvare rilevazioni pre-sessione.');
+      }
+
+      const sessionRef = adminDb.collection('inventoryCountingSessions').doc(explicitSessionId);
       const materialRef = adminDb.collection('rawMaterials').doc(record.materialId);
       const withdrawalsQuery = adminDb
         .collection('materialWithdrawals')
         .where('materialId', '==', record.materialId);
 
-      const [materialDoc, withdrawalsSnap] = await Promise.all([
+      const [sessionDoc, materialDoc, withdrawalsSnap] = await Promise.all([
+        transaction.get(sessionRef),
         transaction.get(materialRef),
         transaction.get(withdrawalsQuery),
       ]);
+
+      if (
+        sessionDoc.exists &&
+        normalizeInventorySessionStatus(sessionDoc.data()?.status) === 'CLOSED'
+      ) {
+        throw new Error('Campagna chiusa e archiviata (sola lettura): impossibile approvare rilevazioni.');
+      }
 
       if (!materialDoc.exists) {
         throw new Error('Materia prima associata non trovata.');
@@ -732,11 +695,34 @@ export async function writeOffUnscannedLots(
 
     const validSessionId =
       sessionContext?.sessionId &&
-      sessionContext.sessionId !== VIRTUAL_SESSION_2025_ID &&
-      sessionContext.sessionId !== VIRTUAL_SESSION_FREE_2026_ID
-        ? sessionContext.sessionId
+      sessionContext.sessionId !== LEGACY_ARCHIVE_SESSION_ID
+        ? String(sessionContext.sessionId).trim()
         : null;
-    const validSessionName = validSessionId ? (sessionContext?.sessionName || null) : null;
+
+    if (!validSessionId) {
+      return {
+        success: false,
+        message: 'Seleziona una campagna attiva (Aperta o In Revisione) prima di scaricare lotti non presenti.',
+      };
+    }
+
+    const sessionSnap = await adminDb
+      .collection('inventoryCountingSessions')
+      .doc(validSessionId)
+      .get();
+
+    if (!sessionSnap.exists) {
+      return { success: false, message: 'Campagna inventario selezionata non trovata.' };
+    }
+
+    if (normalizeInventorySessionStatus(sessionSnap.data()?.status) === 'CLOSED') {
+      return {
+        success: false,
+        message: 'Campagna chiusa e archiviata (sola lettura): impossibile scaricare lotti non presenti.',
+      };
+    }
+
+    const validSessionName = String(sessionSnap.data()?.name || sessionContext?.sessionName || '').trim() || null;
 
     for (const target of lotsToZero) {
       try {
@@ -909,15 +895,29 @@ export async function revertLedgerInventoryRecord(
         throw new Error('Solo i record approvati possono essere stornati.');
       }
 
+      const explicitSessionId = String(record.sessionId ?? '').trim();
+      if (!explicitSessionId || explicitSessionId === LEGACY_ARCHIVE_SESSION_ID) {
+        throw new Error('Archivio Storico Pre-Sessioni è in sola lettura: impossibile stornare rilevazioni pre-sessione.');
+      }
+
+      const sessionRef = adminDb.collection('inventoryCountingSessions').doc(explicitSessionId);
       const materialRef = adminDb.collection('rawMaterials').doc(record.materialId);
       const withdrawalsQuery = adminDb
         .collection('materialWithdrawals')
         .where('materialId', '==', record.materialId);
 
-      const [materialDoc, withdrawalsSnap] = await Promise.all([
+      const [sessionDoc, materialDoc, withdrawalsSnap] = await Promise.all([
+        transaction.get(sessionRef),
         transaction.get(materialRef),
         transaction.get(withdrawalsQuery),
       ]);
+
+      if (
+        sessionDoc.exists &&
+        normalizeInventorySessionStatus(sessionDoc.data()?.status) === 'CLOSED'
+      ) {
+        throw new Error('Campagna chiusa e archiviata (sola lettura): impossibile stornare rilevazioni.');
+      }
 
       if (!materialDoc.exists) {
         throw new Error('Materia prima associata non trovata.');
@@ -1019,6 +1019,26 @@ export async function rejectLedgerInventoryRecord(
     if (!snap.exists) {
       return { success: false, message: 'Rilevazione non trovata.' };
     }
+    const recSessionId = String(snap.data()?.sessionId ?? '').trim();
+    if (!recSessionId || recSessionId === LEGACY_ARCHIVE_SESSION_ID) {
+      return {
+        success: false,
+        message: 'Archivio Storico Pre-Sessioni è in sola lettura: impossibile rifiutare rilevazioni pre-sessione.',
+      };
+    }
+    const sessionSnap = await adminDb
+      .collection('inventoryCountingSessions')
+      .doc(recSessionId)
+      .get();
+    if (
+      sessionSnap.exists &&
+      normalizeInventorySessionStatus(sessionSnap.data()?.status) === 'CLOSED'
+    ) {
+      return {
+        success: false,
+        message: 'Campagna chiusa e archiviata (sola lettura): impossibile rifiutare rilevazioni.',
+      };
+    }
     if (snap.data()?.status === 'approved') {
       return {
         success: false,
@@ -1060,6 +1080,15 @@ export async function rejectMultipleLedgerInventoryRecords(
 
     const refsToReject: FirebaseFirestore.DocumentReference[] = [];
     let skippedApprovedCount = 0;
+    let skippedReadOnlyCount = 0;
+
+    const allSessionDocs = await adminDb.collection('inventoryCountingSessions').get();
+    const closedSessionIds = new Set<string>();
+    allSessionDocs.docs.forEach((d) => {
+      if (normalizeInventorySessionStatus(d.data()?.status) === 'CLOSED') {
+        closedSessionIds.add(d.id);
+      }
+    });
 
     for (let i = 0; i < cleanIds.length; i += 200) {
       const refChunk = cleanIds
@@ -1068,7 +1097,17 @@ export async function rejectMultipleLedgerInventoryRecords(
       const snaps = await adminDb.getAll(...refChunk);
       for (const snap of snaps) {
         if (!snap.exists) continue;
-        const status = snap.data()?.status;
+        const data = snap.data() || {};
+        const recSessionId = String(data.sessionId ?? '').trim();
+        if (
+          !recSessionId ||
+          recSessionId === LEGACY_ARCHIVE_SESSION_ID ||
+          closedSessionIds.has(recSessionId)
+        ) {
+          skippedReadOnlyCount++;
+          continue;
+        }
+        const status = data.status;
         if (status === 'approved') {
           skippedApprovedCount++;
           continue;
@@ -1077,6 +1116,13 @@ export async function rejectMultipleLedgerInventoryRecords(
           refsToReject.push(snap.ref);
         }
       }
+    }
+
+    if (refsToReject.length === 0 && skippedReadOnlyCount > 0) {
+      return {
+        success: false,
+        message: 'Le rilevazioni selezionate appartengono a una campagna archiviata o pre-sessione (sola lettura).',
+      };
     }
 
     const FIRESTORE_BATCH_LIMIT = 400;
@@ -1156,6 +1202,12 @@ export async function updatePendingLedgerInventoryRecord(
         throw new Error('Solo le rilevazioni in stato "In Attesa" possono essere modificate.');
       }
 
+      const explicitSessionId = String(existingRecord.sessionId ?? '').trim();
+      if (!explicitSessionId || explicitSessionId === LEGACY_ARCHIVE_SESSION_ID) {
+        throw new Error('Archivio Storico Pre-Sessioni è in sola lettura: impossibile modificare rilevazioni pre-sessione.');
+      }
+
+      const sessionRef = adminDb.collection('inventoryCountingSessions').doc(explicitSessionId);
       const materialRef = adminDb.collection('rawMaterials').doc(existingRecord.materialId);
       const withdrawalsQuery = adminDb
         .collection('materialWithdrawals')
@@ -1170,11 +1222,19 @@ export async function updatePendingLedgerInventoryRecord(
         ? adminDb.collection('packaging').doc(cleanPackagingId)
         : null;
 
-      const [materialDoc, withdrawalsSnap, packagingDoc] = await Promise.all([
+      const [sessionDoc, materialDoc, withdrawalsSnap, packagingDoc] = await Promise.all([
+        transaction.get(sessionRef),
         transaction.get(materialRef),
         transaction.get(withdrawalsQuery),
         packagingRef ? transaction.get(packagingRef) : Promise.resolve(null),
       ]);
+
+      if (
+        sessionDoc.exists &&
+        normalizeInventorySessionStatus(sessionDoc.data()?.status) === 'CLOSED'
+      ) {
+        throw new Error('Campagna chiusa e archiviata (sola lettura): impossibile modificare rilevazioni.');
+      }
 
       if (!materialDoc.exists) {
         throw new Error('Materia prima associata non trovata.');
@@ -1315,52 +1375,57 @@ export async function updatePendingLedgerInventoryRecord(
 }
 
 /**
- * ZERO-DAMAGE SESSION MANAGEMENT:
- * Opens a new InventoryCountingSession in `inventoryCountingSessions`.
+ * ZERO-DAMAGE SESSION MANAGEMENT (FASE 132):
+ * Creates a new InventoryCountingSession in `inventoryCountingSessions` (`status: 'OPEN'`).
  * NEVER modifies, zeroes out, or touches `rawMaterials`, `batches`, or `materialWithdrawals`.
  */
-export async function openInventoryCountingSession(
-  params: { name: string; year?: number; notes?: string },
-  adminUid: string
+export async function createInventorySession(
+  params: { name: string; scope?: InventorySessionScope; year?: number; notes?: string },
+  adminUid?: string
 ): Promise<{ success: boolean; message: string; session?: InventoryCountingSession }> {
   try {
-    await ensureAdmin(adminUid);
+    const actor = await ensureAdmin(adminUid);
 
     const cleanName = String(params.name ?? '').trim();
     if (!cleanName) {
-      return { success: false, message: 'Inserisci un nome valido per la sessione di inventario.' };
+      return { success: false, message: 'Inserisci un nome valido per la campagna di inventario.' };
     }
 
+    const scope = normalizeInventorySessionScope(params.scope);
     const sessionYear =
       typeof params.year === 'number' && params.year >= 2020 && params.year <= 2099
         ? params.year
         : new Date().getFullYear();
 
-    // Check if there is already an open session
-    const openSnap = await adminDb
-      .collection('inventoryCountingSessions')
-      .where('status', '==', 'open')
-      .get();
+    const allSnap = await adminDb.collection('inventoryCountingSessions').get();
+    const existingSessions = allSnap.docs.map((d) =>
+      normalizeInventorySession({ ...(d.data() || {}), id: d.id })
+    );
 
-    if (!openSnap.empty) {
-      const existingName = openSnap.docs[0].data()?.name || openSnap.docs[0].id;
+    const openCheck = canOpenNewInventorySession(existingSessions);
+    if (!openCheck.allowed) {
       return {
         success: false,
-        message: `Esiste già una sessione aperta ("${existingName}"). Chiudila o eliminala prima di aprirne una nuova.`,
+        message: openCheck.reason || 'Esiste già una campagna di inventario aperta.',
       };
     }
 
     const nowIso = new Date().toISOString();
     const docRef = adminDb.collection('inventoryCountingSessions').doc();
+    const openedBy = actor.nome || actor.id || actor.uid || 'Admin';
 
     const newSessionData = {
       name: cleanName,
       year: sessionYear,
-      status: 'open' as const,
+      status: 'OPEN' as const,
+      scope,
       openedAt: nowIso,
+      openedBy,
+      countingClosedAt: null,
+      reopenedAt: null,
       closedAt: null,
       notes: String(params.notes ?? '').trim(),
-      createdBy: adminUid,
+      createdBy: actor.id || actor.uid || adminUid || '',
     };
 
     await docRef.set(newSessionData);
@@ -1375,55 +1440,54 @@ export async function openInventoryCountingSession(
       recordCount: 0,
     };
 
+    const reviewSuffix = openCheck.reviewSession
+      ? ` (Nota: "${openCheck.reviewSession.name}" è ancora in stato In Revisione).`
+      : '';
+
     return {
       success: true,
-      message: `Sessione "${cleanName}" (${sessionYear}) aperta con successo. Nessuna giacenza è stata toccata; tutti i lotti attivi sono ora pronti per la battitura.`,
+      message: `Campagna "${cleanName}" (${scope === 'FULL' ? 'Totale' : 'Parziale'}) aperta agli operatori con zero rilevazioni.${reviewSuffix}`,
       session: createdSession,
     };
   } catch (error) {
     return {
       success: false,
-      message: error instanceof Error ? error.message : "Errore durante l'apertura della sessione.",
+      message: error instanceof Error ? error.message : "Errore durante l'apertura della campagna.",
     };
   }
 }
 
+export const openInventoryCountingSession = createInventorySession;
+
 /**
- * ZERO-DAMAGE SESSION MANAGEMENT:
- * Closes an open InventoryCountingSession (`status: 'closed'`, `closedAt: now`).
- * NEVER modifies `rawMaterials`, `batches`, or `materialWithdrawals`.
+ * Transitions a campaign from `'OPEN'` -> `'REVIEW'` (Fine Conteggio — Blocca Operatori).
  */
-export async function closeInventoryCountingSession(
+export async function finishInventoryCounting(
   sessionId: string,
-  adminUid: string
+  adminUid?: string
 ): Promise<{ success: boolean; message: string }> {
   try {
     await ensureAdmin(adminUid);
 
-    if (
-      !sessionId ||
-      sessionId === VIRTUAL_SESSION_2025_ID ||
-      sessionId === VIRTUAL_SESSION_FREE_2026_ID
-    ) {
-      return { success: false, message: 'Impossibile chiudere una sessione virtuale di sistema.' };
+    if (!sessionId || sessionId === LEGACY_ARCHIVE_SESSION_ID) {
+      return { success: false, message: 'Operazione non valida su una sessione virtuale.' };
     }
 
     const docRef = adminDb.collection('inventoryCountingSessions').doc(sessionId);
     const snap = await docRef.get();
     if (!snap.exists) {
-      return { success: false, message: 'Sessione di inventario non trovata.' };
+      return { success: false, message: 'Campagna di inventario non trovata.' };
     }
 
-    const data = snap.data() || {};
-    if (data.status === 'closed') {
-      return { success: false, message: 'Questa sessione è già chiusa.' };
+    const session = normalizeInventorySession({ ...(snap.data() || {}), id: snap.id });
+    const check = canFinishCountingSession(session);
+    if (!check.allowed) {
+      return { success: false, message: check.reason || 'Transizione non consentita.' };
     }
 
-    const nowIso = new Date().toISOString();
     await docRef.update({
-      status: 'closed',
-      closedAt: nowIso,
-      closedBy: adminUid,
+      status: 'REVIEW',
+      countingClosedAt: new Date().toISOString(),
     });
 
     revalidatePath('/admin/inventory-ledger');
@@ -1431,33 +1495,152 @@ export async function closeInventoryCountingSession(
 
     return {
       success: true,
-      message: `Sessione "${data.name || sessionId}" chiusa con successo.`,
+      message: `Conteggio concluso per "${session.name}". Gli operatori sono bloccati; la campagna è ora In Revisione Admin.`,
     };
   } catch (error) {
     return {
       success: false,
-      message: error instanceof Error ? error.message : 'Errore durante la chiusura della sessione.',
+      message: error instanceof Error ? error.message : 'Errore durante la chiusura del conteggio.',
     };
   }
 }
 
 /**
- * ZERO-DAMAGE SESSION MANAGEMENT:
- * Deletes/cancels an InventoryCountingSession opened by mistake (only if it has 0 non-rejected records).
- * NEVER modifies `rawMaterials`, `batches`, or `materialWithdrawals`.
+ * Transitions a campaign from `'REVIEW'` -> `'OPEN'` (Riapri agli Operatori).
  */
-export async function deleteInventoryCountingSession(
+export async function reopenInventoryCounting(
   sessionId: string,
-  adminUid: string
+  adminUid?: string
 ): Promise<{ success: boolean; message: string }> {
   try {
     await ensureAdmin(adminUid);
 
-    if (
-      !sessionId ||
-      sessionId === VIRTUAL_SESSION_2025_ID ||
-      sessionId === VIRTUAL_SESSION_FREE_2026_ID
-    ) {
+    if (!sessionId || sessionId === LEGACY_ARCHIVE_SESSION_ID) {
+      return { success: false, message: 'Operazione non valida su una sessione virtuale.' };
+    }
+
+    const allSnap = await adminDb.collection('inventoryCountingSessions').get();
+    const allSessions = allSnap.docs.map((d) =>
+      normalizeInventorySession({ ...(d.data() || {}), id: d.id })
+    );
+    const target = allSessions.find((s) => s.id === sessionId);
+    if (!target) {
+      return { success: false, message: 'Campagna di inventario non trovata.' };
+    }
+
+    const check = canReopenCountingSession(target, allSessions);
+    if (!check.allowed) {
+      return { success: false, message: check.reason || 'Impossibile riaprire la campagna.' };
+    }
+
+    await adminDb.collection('inventoryCountingSessions').doc(sessionId).update({
+      status: 'OPEN',
+      reopenedAt: new Date().toISOString(),
+    });
+
+    revalidatePath('/admin/inventory-ledger');
+    revalidatePath('/inventory');
+
+    return {
+      success: true,
+      message: `Campagna "${target.name}" riaperta agli operatori.`,
+    };
+  } catch (error) {
+    return {
+      success: false,
+      message: error instanceof Error ? error.message : 'Errore durante la riapertura della campagna.',
+    };
+  }
+}
+
+/**
+ * Transitions a campaign from `'REVIEW'` (or `'OPEN'`) -> `'CLOSED'` (Chiudi & Archivia Inventario — Sola Lettura).
+ */
+export async function archiveInventorySession(
+  sessionId: string,
+  options?: { forceWithPending?: boolean },
+  adminUid?: string
+): Promise<{ success: boolean; message: string; pendingCount?: number }> {
+  try {
+    const actor = await ensureAdmin(adminUid);
+
+    if (!sessionId || sessionId === LEGACY_ARCHIVE_SESSION_ID) {
+      return { success: false, message: 'Impossibile archiviare una sessione virtuale di sistema.' };
+    }
+
+    const docRef = adminDb.collection('inventoryCountingSessions').doc(sessionId);
+    const [snap, linkedRecordsSnap] = await Promise.all([
+      docRef.get(),
+      adminDb.collection('inventoryRecords').where('sessionId', '==', sessionId).get(),
+    ]);
+
+    if (!snap.exists) {
+      return { success: false, message: 'Campagna di inventario non trovata.' };
+    }
+
+    const session = normalizeInventorySession({ ...(snap.data() || {}), id: snap.id });
+    const pendingCount = linkedRecordsSnap.docs.filter(
+      (d) => d.data()?.status === 'pending'
+    ).length;
+
+    const check = canArchiveInventorySession(
+      session,
+      pendingCount,
+      Boolean(options?.forceWithPending)
+    );
+    if (!check.allowed) {
+      return {
+        success: false,
+        pendingCount,
+        message: check.reason || 'Impossibile archiviare la campagna.',
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    await docRef.update({
+      status: 'CLOSED',
+      closedAt: nowIso,
+      closedBy: actor.nome || actor.id || actor.uid || adminUid || 'Admin',
+      ...(!session.countingClosedAt ? { countingClosedAt: nowIso } : {}),
+    });
+
+    revalidatePath('/admin/inventory-ledger');
+    revalidatePath('/inventory');
+
+    return {
+      success: true,
+      pendingCount,
+      message: `Campagna "${session.name}" chiusa e archiviata in sola lettura.`,
+    };
+  } catch (error) {
+    return {
+      success: false,
+      pendingCount: 0,
+      message: error instanceof Error ? error.message : "Errore durante l'archiviazione della campagna.",
+    };
+  }
+}
+
+export async function closeInventoryCountingSession(
+  sessionId: string,
+  adminUid?: string
+): Promise<{ success: boolean; message: string }> {
+  return archiveInventorySession(sessionId, { forceWithPending: false }, adminUid);
+}
+
+/**
+ * ZERO-DAMAGE SESSION MANAGEMENT:
+ * Deletes/cancels an InventoryCountingSession opened by mistake (only if it has 0 non-rejected records and is not CLOSED).
+ * NEVER modifies `rawMaterials`, `batches`, or `materialWithdrawals`.
+ */
+export async function deleteInventoryCountingSession(
+  sessionId: string,
+  adminUid?: string
+): Promise<{ success: boolean; message: string }> {
+  try {
+    await ensureAdmin(adminUid);
+
+    if (!sessionId || sessionId === LEGACY_ARCHIVE_SESSION_ID) {
       return { success: false, message: 'Impossibile eliminare una sessione storica o virtuale.' };
     }
 
@@ -1465,6 +1648,13 @@ export async function deleteInventoryCountingSession(
     const snap = await docRef.get();
     if (!snap.exists) {
       return { success: false, message: 'Sessione non trovata.' };
+    }
+
+    if (normalizeInventorySessionStatus(snap.data()?.status) === 'CLOSED') {
+      return {
+        success: false,
+        message: 'Impossibile eliminare una campagna già archiviata in sola lettura.',
+      };
     }
 
     const linkedRecordsSnap = await adminDb
@@ -1479,7 +1669,7 @@ export async function deleteInventoryCountingSession(
     if (activeRecordsCount > 0) {
       return {
         success: false,
-        message: `Impossibile eliminare la sessione: contiene già ${activeRecordsCount} rilevazioni associate. Usa "Chiudi Sessione" invece di eliminarla.`,
+        message: `Impossibile eliminare la sessione: contiene già ${activeRecordsCount} rilevazioni associate. Usa "Chiudi & Archivia" invece di eliminarla.`,
       };
     }
 
@@ -1491,7 +1681,7 @@ export async function deleteInventoryCountingSession(
 
     return {
       success: true,
-      message: `Sessione "${sessionName}" annullata ed eliminata con zero effetti sul magazzino.`,
+      message: `Campagna "${sessionName}" annullata ed eliminata con zero effetti sul magazzino.`,
     };
   } catch (error) {
     return {

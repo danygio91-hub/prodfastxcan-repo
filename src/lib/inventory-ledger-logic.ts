@@ -11,6 +11,7 @@ import { parseRobustDate } from './utils';
 
 export const VIRTUAL_SESSION_2025_ID = 'VIRTUAL_2025';
 export const VIRTUAL_SESSION_FREE_2026_ID = 'VIRTUAL_FREE_2026';
+export const STRICT_LEGACY_ARCHIVE_SESSION_ID = '__LEGACY_ARCHIVE__';
 
 export const normInventoryLot = (lotto?: string | null): string => {
   const trimmed = String(lotto ?? '').trim().toUpperCase();
@@ -623,30 +624,20 @@ export function doesRecordBelongToSession(
   session: InventoryCountingSession
 ): boolean {
   if (!record || !session) return false;
+  const explicitId = String(record.sessionId ?? '').trim();
+
+  if (session.id === STRICT_LEGACY_ARCHIVE_SESSION_ID) {
+    return !explicitId;
+  }
+
   const resolvedId = resolveRecordSessionId(record);
 
   if (session.id === VIRTUAL_SESSION_2025_ID || session.id === VIRTUAL_SESSION_FREE_2026_ID) {
     return resolvedId === session.id;
   }
 
-  if (resolvedId === session.id) {
-    return true;
-  }
-
-  // Fallback for records without an explicit sessionId that fall strictly inside the real session's time window
-  const hasExplicitSession = Boolean(String(record.sessionId ?? '').trim());
-  if (!hasExplicitSession && session.openedAt) {
-    const recDate = parseRobustDate(record.recordedAt);
-    const openDate = parseRobustDate(session.openedAt);
-    const closeDate = session.closedAt ? parseRobustDate(session.closedAt) : null;
-    if (recDate && openDate && recDate.getTime() >= openDate.getTime()) {
-      if (!closeDate || recDate.getTime() <= closeDate.getTime()) {
-        return true;
-      }
-    }
-  }
-
-  return false;
+  // Isolamento rigoroso per campagne reali: esclusivamente record con sessionId === session.id
+  return explicitId === session.id;
 }
 
 /**
@@ -726,7 +717,8 @@ export function evaluateLotsForInventorySession<
 
     let lotTemporalStatus: LotTemporalStatus = 'PRE_EXISTING';
 
-    if (session.status === 'closed') {
+    const normalizedSessionStatus = String(session.status ?? '').trim().toUpperCase();
+    if (normalizedSessionStatus === 'CLOSED') {
       const isAfterSessionYear = lotYear > session.year;
       const isAfterClosedTimestamp =
         lotDateMs !== null && sessionClosedMs !== null && lotDateMs > sessionClosedMs;

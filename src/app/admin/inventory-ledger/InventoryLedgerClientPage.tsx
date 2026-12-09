@@ -68,28 +68,47 @@ import {
   Lock,
   FolderOpen,
   Pencil,
+  Unlock,
+  Archive,
+  PauseCircle,
 } from 'lucide-react';
 import { useAuth } from '@/components/auth/AuthProvider';
 import { useToast } from '@/hooks/use-toast';
 import { cn, formatDisplayStock } from '@/lib/utils';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import {
-  VIRTUAL_SESSION_2025_ID,
   computeInventoryMetrics,
   evaluateLotsForInventorySession,
   getAllowedInventoryInputUnits,
   normInventoryLot,
 } from '@/lib/inventory-ledger-logic';
-import type { InventoryCountingSession, Packaging, UnitOfMeasure } from '@/types';
+import {
+  LEGACY_ARCHIVE_SESSION_ID,
+  buildMaterialLotKey,
+  canOpenNewInventorySession,
+  countPendingRecordsInSession,
+  createLegacyArchiveSession,
+  isSessionReadOnly,
+  normalizeInventorySessionScope,
+  normalizeInventorySessionStatus,
+} from '@/lib/inventory-session-utils';
+import type {
+  InventoryCountingSession,
+  InventorySessionScope,
+  Packaging,
+  UnitOfMeasure,
+} from '@/types';
 import {
   approveLedgerInventoryRecord,
   approveMultipleLedgerInventoryRecords,
-  closeInventoryCountingSession,
+  archiveInventorySession,
+  createInventorySession,
   deleteInventoryCountingSession,
+  finishInventoryCounting,
   getInventoryLedgerData,
-  openInventoryCountingSession,
   rejectLedgerInventoryRecord,
   rejectMultipleLedgerInventoryRecords,
+  reopenInventoryCounting,
   revertLedgerInventoryRecord,
   updatePendingLedgerInventoryRecord,
   writeOffUnscannedLots,
@@ -136,6 +155,19 @@ function formatLotLoadDateShort(isoDate?: string, year?: number): string {
   return '---';
 }
 
+const REST_STATE_VALUE = '__REST_STATE__';
+
+function formatShortDateOnly(iso?: string | null): string {
+  if (!iso) return '---';
+  try {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '---';
+    return format(d, 'dd/MM/yyyy', { locale: it });
+  } catch {
+    return '---';
+  }
+}
+
 export default function InventoryLedgerClientPage({
   initialData,
 }: InventoryLedgerClientPageProps) {
@@ -143,8 +175,8 @@ export default function InventoryLedgerClientPage({
   const { toast } = useToast();
 
   const [data, setData] = useState<InventoryLedgerPageData>(initialData);
-  const [selectedSessionId, setSelectedSessionId] = useState<string>(
-    initialData?.defaultSessionId || VIRTUAL_SESSION_2025_ID
+  const [selectedSessionId, setSelectedSessionId] = useState<string | null>(
+    initialData?.defaultSessionId ?? null
   );
   const [includePreviousPending, setIncludePreviousPending] = useState<boolean>(false);
   const [ghostSubFilter, setGhostSubFilter] = useState<
@@ -159,10 +191,15 @@ export default function InventoryLedgerClientPage({
   // Dialog state for "+ Apri Nuova Sessione Inventario"
   const [isOpenSessionModalOpen, setIsOpenSessionModalOpen] = useState(false);
   const [newSessionName, setNewSessionName] = useState(
-    `Inventario ${new Date().getFullYear()} - Sessione 1`
+    `Inventario ${new Date().getFullYear()} - Campagna 1`
   );
+  const [newSessionScope, setNewSessionScope] = useState<InventorySessionScope>('FULL');
   const [newSessionYear, setNewSessionYear] = useState<number>(new Date().getFullYear());
   const [newSessionNotes, setNewSessionNotes] = useState('');
+
+  // Dialog state for "Chiudi & Archivia Inventario"
+  const [isArchiveModalOpen, setIsArchiveModalOpen] = useState(false);
+  const [forceArchiveWithPending, setForceArchiveWithPending] = useState(false);
 
   // Selections for Tab 2 (Pending Records) and Tab 3 (Unscanned Lots)
   const [selectedRecordIds, setSelectedRecordIds] = useState<string[]>([]);
@@ -189,58 +226,67 @@ export default function InventoryLedgerClientPage({
   const sessionsList = useMemo<InventoryCountingSession[]>(() => {
     const raw = Array.isArray(data?.sessions) ? data.sessions : [];
     if (raw.length > 0) return raw;
-    return [
-      {
-        id: VIRTUAL_SESSION_2025_ID,
-        name: 'Storico Inventario 2025',
-        year: 2025,
-        status: 'closed',
-        openedAt: '2025-01-01T00:00:00.000Z',
-        closedAt: '2025-12-31T23:59:59.999Z',
-        isVirtual: true,
-        recordCount: 0,
-      },
-    ];
+    return [createLegacyArchiveSession(0)];
   }, [data?.sessions]);
 
-  const selectedSession = useMemo<InventoryCountingSession>(() => {
-    return (
-      sessionsList.find((s) => s.id === selectedSessionId) ||
-      sessionsList.find((s) => s.id === data?.defaultSessionId) ||
-      sessionsList[0]
-    );
-  }, [sessionsList, selectedSessionId, data?.defaultSessionId]);
+  const selectedSession = useMemo<InventoryCountingSession | null>(() => {
+    if (!selectedSessionId) return null;
+    return sessionsList.find((s) => s.id === selectedSessionId) || null;
+  }, [sessionsList, selectedSessionId]);
 
-  const hasOpenRealSession = useMemo(
-    () => sessionsList.some((s) => !s.isVirtual && s.status === 'open'),
+  const selectedSessionStatus = selectedSession
+    ? normalizeInventorySessionStatus(selectedSession.status)
+    : null;
+  const selectedSessionScope = selectedSession
+    ? normalizeInventorySessionScope(selectedSession.scope)
+    : 'FULL';
+  const isReadOnlySelected = isSessionReadOnly(selectedSession);
+
+  const openSessionCheck = useMemo(
+    () => canOpenNewInventorySession(sessionsList),
     [sessionsList]
   );
+  const hasOpenRealSession = !openSessionCheck.allowed;
+  const reviewSessionWarning = openSessionCheck.reviewSession || null;
 
-  // Dynamic evaluation of lots & records for the currently selected session
+  const pendingCountInSelectedSession = useMemo(() => {
+    if (!selectedSession) return 0;
+    return countPendingRecordsInSession(data?.records || [], selectedSession.id);
+  }, [data?.records, selectedSession]);
+
+  // Dynamic evaluation of lots & records for the currently selected session (0 records when a riposo)
   const sessionEvaluated = useMemo(() => {
+    if (!selectedSession) {
+      return {
+        allActiveLots: [] as LedgerLotCheckoffItem[],
+        unscannedLots: [] as LedgerLotCheckoffItem[],
+        sessionRecords: [] as EnrichedLedgerInventoryRecord[],
+        recordsForTab2: [] as EnrichedLedgerInventoryRecord[],
+      };
+    }
     const baseLots = Array.isArray(data?.baseLots) ? data.baseLots : [];
     const records = Array.isArray(data?.records) ? data.records : [];
     return evaluateLotsForInventorySession({
       baseLots,
       records,
       session: selectedSession,
-      includePreviousPending,
+      includePreviousPending: isReadOnlySelected ? false : includePreviousPending,
     });
-  }, [data?.baseLots, data?.records, selectedSession, includePreviousPending]);
+  }, [data?.baseLots, data?.records, selectedSession, includePreviousPending, isReadOnlySelected]);
 
   const refreshData = useCallback(
-    async (preferredSessionId?: string) => {
+    async (preferredSessionId?: string | null) => {
       setIsRefreshing(true);
       try {
         const fresh = await getInventoryLedgerData();
         setData(fresh);
-        if (preferredSessionId) {
+        if (preferredSessionId !== undefined) {
           setSelectedSessionId(preferredSessionId);
         } else if (
-          !fresh.sessions.some((s) => s.id === selectedSessionId) &&
-          fresh.defaultSessionId
+          selectedSessionId !== null &&
+          !fresh.sessions.some((s) => s.id === selectedSessionId)
         ) {
-          setSelectedSessionId(fresh.defaultSessionId);
+          setSelectedSessionId(fresh.defaultSessionId ?? null);
         }
         setSelectedRecordIds([]);
         setSelectedUnscannedKeys([]);
@@ -337,20 +383,40 @@ export default function InventoryLedgerClientPage({
     };
   }, [sessionEvaluated]);
 
+  const handleOpenNewSessionModal = () => {
+    const now = new Date();
+    const year = now.getFullYear();
+    const realCountThisYear = sessionsList.filter(
+      (s) => !s.isVirtual && s.id !== LEGACY_ARCHIVE_SESSION_ID && s.year === year
+    ).length;
+    const monthName = format(now, 'MMMM yyyy', { locale: it });
+    const capitalizedMonth = monthName.charAt(0).toUpperCase() + monthName.slice(1);
+    setNewSessionYear(year);
+    setNewSessionName(
+      realCountThisYear === 0
+        ? `Inventario ${capitalizedMonth}`
+        : `Inventario ${capitalizedMonth} (${realCountThisYear + 1})`
+    );
+    setNewSessionScope('FULL');
+    setNewSessionNotes('');
+    setIsOpenSessionModalOpen(true);
+  };
+
   const handleOpenNewSession = async () => {
     if (!adminUid) return;
     setIsMutating(true);
     try {
-      const res = await openInventoryCountingSession(
+      const res = await createInventorySession(
         {
           name: newSessionName,
+          scope: newSessionScope,
           year: Number(newSessionYear) || new Date().getFullYear(),
           notes: newSessionNotes,
         },
         adminUid
       );
       toast({
-        title: res.success ? 'Sessione Inventario Aperta' : 'Impossibile Aprire Sessione',
+        title: res.success ? 'Campagna Inventario Aperta' : 'Impossibile Aprire Campagna',
         description: res.message,
         variant: res.success ? 'default' : 'destructive',
       });
@@ -363,17 +429,57 @@ export default function InventoryLedgerClientPage({
     }
   };
 
-  const handleCloseCurrentSession = async () => {
+  const handleFinishCounting = async () => {
     if (!adminUid || !selectedSession || selectedSession.isVirtual) return;
     setIsMutating(true);
     try {
-      const res = await closeInventoryCountingSession(selectedSession.id, adminUid);
+      const res = await finishInventoryCounting(selectedSession.id, adminUid);
       toast({
-        title: res.success ? 'Sessione Chiusa' : 'Errore',
+        title: res.success ? 'Conteggio Concluso (In Revisione)' : 'Errore',
         description: res.message,
         variant: res.success ? 'default' : 'destructive',
       });
       if (res.success) await refreshData(selectedSession.id);
+    } finally {
+      setIsMutating(false);
+    }
+  };
+
+  const handleReopenCounting = async () => {
+    if (!adminUid || !selectedSession || selectedSession.isVirtual) return;
+    setIsMutating(true);
+    try {
+      const res = await reopenInventoryCounting(selectedSession.id, adminUid);
+      toast({
+        title: res.success ? 'Campagna Riaperta agli Operatori' : 'Impossibile Riaprire',
+        description: res.message,
+        variant: res.success ? 'default' : 'destructive',
+      });
+      if (res.success) await refreshData(selectedSession.id);
+    } finally {
+      setIsMutating(false);
+    }
+  };
+
+  const handleArchiveCurrentSession = async () => {
+    if (!adminUid || !selectedSession || selectedSession.isVirtual) return;
+    setIsMutating(true);
+    try {
+      const res = await archiveInventorySession(
+        selectedSession.id,
+        { forceWithPending: forceArchiveWithPending },
+        adminUid
+      );
+      toast({
+        title: res.success ? 'Campagna Archiviata (Sola Lettura)' : 'Archiviazione Bloccata',
+        description: res.message,
+        variant: res.success ? 'default' : 'destructive',
+      });
+      if (res.success) {
+        setIsArchiveModalOpen(false);
+        setForceArchiveWithPending(false);
+        await refreshData(selectedSession.id);
+      }
     } finally {
       setIsMutating(false);
     }
@@ -385,11 +491,11 @@ export default function InventoryLedgerClientPage({
     try {
       const res = await deleteInventoryCountingSession(selectedSession.id, adminUid);
       toast({
-        title: res.success ? 'Sessione Eliminata' : 'Impossibile Eliminare Sessione',
+        title: res.success ? 'Campagna Eliminata' : 'Impossibile Eliminare Campagna',
         description: res.message,
         variant: res.success ? 'default' : 'destructive',
       });
-      if (res.success) await refreshData();
+      if (res.success) await refreshData(null);
     } finally {
       setIsMutating(false);
     }
@@ -728,151 +834,262 @@ export default function InventoryLedgerClientPage({
         </div>
       </div>
 
-      {/* BARRA DI CONTROLLO SESSIONE / CAMPAGNA DI INVENTARIO (FASE 77) */}
+      {/* BARRA DI CONTROLLO SESSIONE / CAMPAGNA DI INVENTARIO (FASE 132) */}
       <Card className="border-primary/30 bg-primary/5">
         <CardContent className="p-4 space-y-3">
           <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
             <div className="flex flex-col sm:flex-row sm:items-center gap-3 flex-1">
               <div className="flex items-center gap-2 shrink-0">
                 <FolderOpen className="h-5 w-5 text-primary" />
-                <span className="font-semibold text-sm">Sessione / Campagna:</span>
+                <span className="font-semibold text-sm">Campagna:</span>
               </div>
 
-              <div className="w-full sm:w-[360px]">
+              <div className="w-full sm:w-[390px]">
                 <Select
-                  value={selectedSession?.id || VIRTUAL_SESSION_2025_ID}
+                  value={selectedSession?.id ?? REST_STATE_VALUE}
                   onValueChange={(val) => {
-                    setSelectedSessionId(val);
+                    setSelectedSessionId(val === REST_STATE_VALUE ? null : val);
                     setSelectedRecordIds([]);
                     setSelectedUnscannedKeys([]);
                   }}
                 >
                   <SelectTrigger className="bg-background font-medium">
-                    <SelectValue placeholder="Seleziona sessione inventario" />
+                    <SelectValue placeholder="Seleziona campagna o archivio..." />
                   </SelectTrigger>
                   <SelectContent>
-                    {sessionsList.map((s) => (
-                      <SelectItem key={s.id} value={s.id}>
-                        <div className="flex items-center gap-2">
-                          <span>{s.name}</span>
-                          <Badge
-                            variant={s.status === 'open' ? 'default' : 'secondary'}
-                            className={cn(
-                              'text-[10px] px-1.5 py-0',
-                              s.status === 'open' && !s.isVirtual && 'bg-emerald-600 text-white'
+                    <SelectItem value={REST_STATE_VALUE}>
+                      <span className="text-muted-foreground">
+                        — Nessuna campagna attiva (Vista a Riposo) —
+                      </span>
+                    </SelectItem>
+                    {sessionsList.map((s) => {
+                      const st = normalizeInventorySessionStatus(s.status);
+                      const sc = normalizeInventorySessionScope(s.scope);
+                      const isLegacy = s.isVirtual || s.id === LEGACY_ARCHIVE_SESSION_ID;
+                      return (
+                        <SelectItem key={s.id} value={s.id}>
+                          <div className="flex items-center gap-2">
+                            <span>{s.name}</span>
+                            <Badge
+                              variant={st === 'OPEN' ? 'default' : 'secondary'}
+                              className={cn(
+                                'text-[10px] px-1.5 py-0',
+                                !isLegacy && st === 'OPEN' && 'bg-emerald-600 text-white',
+                                !isLegacy &&
+                                  st === 'REVIEW' &&
+                                  'bg-amber-500/20 text-amber-700 dark:text-amber-300 border border-amber-500/40',
+                                (isLegacy || st === 'CLOSED') && 'bg-muted text-muted-foreground'
+                              )}
+                            >
+                              {isLegacy
+                                ? 'SOLA LETTURA'
+                                : st === 'OPEN'
+                                  ? 'APERTA'
+                                  : st === 'REVIEW'
+                                    ? 'IN REVISIONE'
+                                    : 'ARCHIVIATA'}
+                            </Badge>
+                            {!isLegacy && (
+                              <span className="text-[10px] text-muted-foreground uppercase">
+                                {sc === 'PARTIAL' ? 'Parziale' : 'Totale'}
+                              </span>
                             )}
-                          >
-                            {s.isVirtual && s.year === 2025
-                              ? 'STORICO 2025'
-                              : s.status === 'open'
-                                ? 'APERTA'
-                                : 'CHIUSA'}
-                          </Badge>
-                          <span className="text-xs text-muted-foreground">
-                            ({s.recordCount || 0} rilev.)
-                          </span>
-                        </div>
-                      </SelectItem>
-                    ))}
+                            <span className="text-xs text-muted-foreground">
+                              ({s.recordCount || 0} rilev.)
+                            </span>
+                          </div>
+                        </SelectItem>
+                      );
+                    })}
                   </SelectContent>
                 </Select>
               </div>
 
-              <div className="flex items-center space-x-2 pl-1">
-                <Checkbox
-                  id="include-prev-pending"
-                  checked={includePreviousPending}
-                  onCheckedChange={(checked) => setIncludePreviousPending(Boolean(checked))}
-                />
-                <Label
-                  htmlFor="include-prev-pending"
-                  className="text-xs text-muted-foreground cursor-pointer"
-                >
-                  Mostra anche pendenti da sessioni precedenti
-                </Label>
-              </div>
+              {selectedSession && !isReadOnlySelected && (
+                <div className="flex items-center space-x-2 pl-1">
+                  <Checkbox
+                    id="include-prev-pending"
+                    checked={includePreviousPending}
+                    onCheckedChange={(checked) => setIncludePreviousPending(Boolean(checked))}
+                  />
+                  <Label
+                    htmlFor="include-prev-pending"
+                    className="text-xs text-muted-foreground cursor-pointer"
+                  >
+                    Mostra anche pendenti da campagne precedenti
+                  </Label>
+                </div>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
               <Button
                 size="sm"
-                onClick={() => {
-                  const year = new Date().getFullYear();
-                  const realCountThisYear = sessionsList.filter(
-                    (s) => !s.isVirtual && s.year === year
-                  ).length;
-                  setNewSessionYear(year);
-                  setNewSessionName(`Inventario ${year} - Sessione ${realCountThisYear + 1}`);
-                  setNewSessionNotes('');
-                  setIsOpenSessionModalOpen(true);
-                }}
+                onClick={handleOpenNewSessionModal}
                 disabled={isMutating || hasOpenRealSession}
                 title={
                   hasOpenRealSession
-                    ? 'Chiudi prima la sessione attualmente aperta per aprirne una nuova'
+                    ? 'Esiste già una campagna aperta agli operatori'
                     : 'Apri una nuova campagna di inventario (Zero Danni sulle giacenze)'
                 }
               >
                 <PlusCircle className="mr-1.5 h-4 w-4" />
-                + Apri Nuova Sessione Inventario
+                Apri Nuova Sessione Inventario
               </Button>
 
-              {!selectedSession?.isVirtual && selectedSession?.status === 'open' && (
+              {selectedSession && !selectedSession.isVirtual && selectedSessionStatus === 'OPEN' && (
                 <Button
                   size="sm"
                   variant="outline"
-                  onClick={handleCloseCurrentSession}
+                  onClick={handleFinishCounting}
                   disabled={isMutating}
-                  className="border-amber-500/50 text-amber-700 dark:text-amber-400 hover:bg-amber-500/10"
+                  className="border-amber-500/60 text-amber-700 dark:text-amber-400 hover:bg-amber-500/10"
                 >
                   <Lock className="mr-1.5 h-4 w-4" />
-                  Chiudi Sessione
+                  Fine Conteggio (Blocca Operatori)
                 </Button>
               )}
 
-              {!selectedSession?.isVirtual && (selectedSession?.recordCount || 0) === 0 && (
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={handleDeleteCurrentSession}
-                  disabled={isMutating}
-                  className="text-destructive hover:text-destructive hover:bg-destructive/10 text-xs"
-                >
-                  <Trash2 className="mr-1.5 h-3.5 w-3.5" />
-                  Elimina Sessione (0 rilev.)
-                </Button>
+              {selectedSession && !selectedSession.isVirtual && selectedSessionStatus === 'REVIEW' && (
+                <>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={handleReopenCounting}
+                    disabled={isMutating || hasOpenRealSession}
+                    title={
+                      hasOpenRealSession
+                        ? "Un'altra campagna è già aperta agli operatori"
+                        : 'Riapri il conteggio agli operatori'
+                    }
+                  >
+                    <Unlock className="mr-1.5 h-4 w-4" />
+                    Riapri agli Operatori
+                  </Button>
+                  <Button
+                    size="sm"
+                    onClick={() => {
+                      setForceArchiveWithPending(false);
+                      setIsArchiveModalOpen(true);
+                    }}
+                    disabled={isMutating}
+                    className="bg-slate-800 hover:bg-slate-900 text-white dark:bg-slate-200 dark:text-slate-900 dark:hover:bg-white"
+                  >
+                    <Archive className="mr-1.5 h-4 w-4" />
+                    Chiudi &amp; Archivia Inventario
+                  </Button>
+                </>
               )}
+
+              {selectedSession &&
+                !selectedSession.isVirtual &&
+                selectedSessionStatus !== 'CLOSED' &&
+                (selectedSession.recordCount || 0) === 0 && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={handleDeleteCurrentSession}
+                    disabled={isMutating}
+                    className="text-destructive hover:text-destructive hover:bg-destructive/10 text-xs"
+                  >
+                    <Trash2 className="mr-1.5 h-3.5 w-3.5" />
+                    Elimina (0 rilev.)
+                  </Button>
+                )}
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground border-t border-primary/10 pt-2">
-            <div className="flex flex-wrap items-center gap-3">
-              <span>
-                <strong>Stato Sessione:</strong>{' '}
-                {selectedSession?.status === 'open' ? (
-                  <span className="text-emerald-600 font-semibold">APERTA</span>
+          {selectedSession ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground border-t border-primary/10 pt-2">
+              <div className="flex flex-wrap items-center gap-3">
+                {selectedSessionStatus === 'OPEN' && !isReadOnlySelected ? (
+                  <Badge className="bg-emerald-600 text-white text-[11px]">
+                    APERTA (Operatori Attivi)
+                  </Badge>
+                ) : selectedSessionStatus === 'REVIEW' && !isReadOnlySelected ? (
+                  <Badge className="bg-amber-500/20 text-amber-700 dark:text-amber-300 border border-amber-500/40 text-[11px]">
+                    IN REVISIONE (Operatori Bloccati)
+                  </Badge>
                 ) : (
-                  <span className="font-semibold">CHIUSA / STORICA</span>
+                  <Badge variant="secondary" className="text-[11px]">
+                    ARCHIVIATA (Sola Lettura)
+                  </Badge>
                 )}
-              </span>
-              <span>
-                <strong>Apertura:</strong> {formatSafeDate(selectedSession?.openedAt)}
-              </span>
-              {selectedSession?.closedAt && (
+
+                {!selectedSession.isVirtual && (
+                  <Badge variant="outline" className="text-[11px]">
+                    {selectedSessionScope === 'PARTIAL'
+                      ? 'Inventario Parziale / Secondario'
+                      : 'Inventario Totale'}
+                  </Badge>
+                )}
+
                 <span>
-                  <strong>Chiusura:</strong> {formatSafeDate(selectedSession?.closedAt)}
+                  <strong>Apertura:</strong> {formatSafeDate(selectedSession.openedAt)}
+                </span>
+                {selectedSession.countingClosedAt && (
+                  <span>
+                    <strong>Fine conteggio:</strong>{' '}
+                    {formatSafeDate(selectedSession.countingClosedAt)}
+                  </span>
+                )}
+                {selectedSession.closedAt && (
+                  <span>
+                    <strong>Archiviazione:</strong> {formatSafeDate(selectedSession.closedAt)}
+                  </span>
+                )}
+                {selectedSession.notes && (
+                  <span className="italic">&ldquo;{selectedSession.notes}&rdquo;</span>
+                )}
+              </div>
+              <span className="text-[11px] text-emerald-700 dark:text-emerald-400 font-medium">
+                Regola Zero Danni: aprire/chiudere campagne isola i conteggi senza toccare le giacenze SSoT.
+              </span>
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground border-t border-primary/10 pt-2">
+              <span>
+                Nessuna campagna aperta o in revisione selezionata. Gli operatori vedono la scheda inventario a riposo.
+              </span>
+              {reviewSessionWarning && (
+                <span className="text-amber-600 dark:text-amber-400 font-medium">
+                  Campagna in revisione: {reviewSessionWarning.name}
                 </span>
               )}
-              {selectedSession?.notes && (
-                <span className="italic">&ldquo;{selectedSession.notes}&rdquo;</span>
-              )}
             </div>
-            <span className="text-[11px] text-emerald-700 dark:text-emerald-400 font-medium">
-              Regola Zero Danni: aprire/chiudere sessioni filtra solo la vista e non altera mai le giacenze SSoT.
-            </span>
-          </div>
+          )}
         </CardContent>
       </Card>
+
+      {!selectedSession ? (
+        <Card className="border-2 border-dashed">
+          <CardContent className="flex flex-col items-center justify-center text-center py-16 px-6 space-y-4">
+            <div className="p-4 rounded-full bg-muted text-muted-foreground">
+              <PauseCircle className="h-10 w-10" />
+            </div>
+            <div className="space-y-1.5 max-w-lg">
+              <h2 className="text-xl font-bold">A Riposo — Nessun Inventario Attivo</h2>
+              <p className="text-sm text-muted-foreground">
+                Non ci sono campagne aperte né in revisione in questo momento. Le vecchie rilevazioni restano isolate nell&apos;archivio storico in sola lettura.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
+              <Button onClick={handleOpenNewSessionModal} disabled={isMutating || hasOpenRealSession}>
+                <PlusCircle className="mr-2 h-4 w-4" />
+                Apri Nuova Sessione Inventario
+              </Button>
+              <Button
+                variant="outline"
+                onClick={() => setSelectedSessionId(LEGACY_ARCHIVE_SESSION_ID)}
+              >
+                <Archive className="mr-2 h-4 w-4" />
+                Consulta Archivio Storico Pre-Sessioni
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
+      ) : (
+        <>
 
       {/* KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -927,7 +1144,7 @@ export default function InventoryLedgerClientPage({
                 Non Battuti nella Sessione
               </p>
               <p className="text-2xl font-bold text-red-600">{kpiStats.unscannedCount}</p>
-              {selectedSession?.status === 'closed' && (
+              {selectedSessionStatus === 'CLOSED' && (
                 <p className="text-[11px] text-muted-foreground">
                   Esclusi i lotti caricati dopo il {selectedSession.year}
                 </p>
@@ -1128,7 +1345,7 @@ export default function InventoryLedgerClientPage({
                     </Button>
                   </div>
 
-                  {selectedRecordIds.length > 0 && (
+                  {selectedRecordIds.length > 0 && !isReadOnlySelected && (
                     <div className="flex items-center gap-2 flex-wrap">
                       <Button
                         size="sm"
@@ -1170,19 +1387,21 @@ export default function InventoryLedgerClientPage({
                   <TableHeader>
                     <TableRow>
                       <TableHead className="w-10">
-                        <Checkbox
-                          checked={
-                            pendingRecordsInView.length > 0 &&
-                            selectedRecordIds.length === pendingRecordsInView.length
-                          }
-                          onCheckedChange={(checked) => {
-                            if (checked) {
-                              setSelectedRecordIds(pendingRecordsInView.map((r) => r.id));
-                            } else {
-                              setSelectedRecordIds([]);
+                        {!isReadOnlySelected && (
+                          <Checkbox
+                            checked={
+                              pendingRecordsInView.length > 0 &&
+                              selectedRecordIds.length === pendingRecordsInView.length
                             }
-                          }}
-                        />
+                            onCheckedChange={(checked) => {
+                              if (checked) {
+                                setSelectedRecordIds(pendingRecordsInView.map((r) => r.id));
+                              } else {
+                                setSelectedRecordIds([]);
+                              }
+                            }}
+                          />
+                        )}
                       </TableHead>
                       <TableHead>Data Rilevazione / Operatore</TableHead>
                       <TableHead>Codice Materiale</TableHead>
@@ -1227,7 +1446,7 @@ export default function InventoryLedgerClientPage({
                           <TableRow key={rec.id} className={rowHighlight}>
                             <TableCell>
                               <Checkbox
-                                disabled={!isPending}
+                                disabled={!isPending || isReadOnlySelected}
                                 checked={selectedRecordIds.includes(rec.id)}
                                 onCheckedChange={(checked) => {
                                   setSelectedRecordIds((prev) =>
@@ -1361,57 +1580,63 @@ export default function InventoryLedgerClientPage({
                               )}
                             </TableCell>
                             <TableCell className="text-right">
-                              <div className="flex items-center justify-end gap-1.5">
-                                {isPending && (
-                                  <>
+                              {isReadOnlySelected ? (
+                                <span className="text-xs text-muted-foreground italic">
+                                  Sola lettura
+                                </span>
+                              ) : (
+                                <div className="flex items-center justify-end gap-1.5">
+                                  {isPending && (
+                                    <>
+                                      <Button
+                                        size="sm"
+                                        variant="outline"
+                                        onClick={() => openEditPendingDialog(rec)}
+                                        disabled={isMutating}
+                                        title="Modifica rilevazione o inserisci fattore mancante"
+                                        className="h-8 px-2"
+                                      >
+                                        <Pencil className="h-3.5 w-3.5" />
+                                      </Button>
+                                      <Button
+                                        size="sm"
+                                        onClick={() => handleApproveSingle(rec.id)}
+                                        disabled={isMutating || Boolean(rec.missingConversionFactor)}
+                                        title={
+                                          rec.missingConversionFactor
+                                            ? `Impossibile approvare senza fattore ${factorLabel}. Clicca Modifica per inserirlo.`
+                                            : 'Approva e consolida nel Ledger SSoT'
+                                        }
+                                        className="bg-emerald-600 hover:bg-emerald-700 text-white h-8 disabled:opacity-40"
+                                      >
+                                        <Check className="mr-1 h-3.5 w-3.5" />
+                                        Approva
+                                      </Button>
+                                      <Button
+                                        size="sm"
+                                        variant="outline"
+                                        onClick={() => handleRejectRecord(rec.id)}
+                                        disabled={isMutating}
+                                        className="text-destructive hover:text-destructive h-8"
+                                      >
+                                        <X className="h-3.5 w-3.5" />
+                                      </Button>
+                                    </>
+                                  )}
+                                  {isApproved && (
                                     <Button
                                       size="sm"
                                       variant="outline"
-                                      onClick={() => openEditPendingDialog(rec)}
+                                      onClick={() => handleRevertRecord(rec.id)}
                                       disabled={isMutating}
-                                      title="Modifica rilevazione o inserisci fattore mancante"
-                                      className="h-8 px-2"
+                                      className="h-8 text-amber-600 border-amber-500/40 hover:bg-amber-500/10"
                                     >
-                                      <Pencil className="h-3.5 w-3.5" />
+                                      <RotateCcw className="mr-1 h-3.5 w-3.5" />
+                                      Storna SSoT
                                     </Button>
-                                    <Button
-                                      size="sm"
-                                      onClick={() => handleApproveSingle(rec.id)}
-                                      disabled={isMutating || Boolean(rec.missingConversionFactor)}
-                                      title={
-                                        rec.missingConversionFactor
-                                          ? `Impossibile approvare senza fattore ${factorLabel}. Clicca Modifica per inserirlo.`
-                                          : 'Approva e consolida nel Ledger SSoT'
-                                      }
-                                      className="bg-emerald-600 hover:bg-emerald-700 text-white h-8 disabled:opacity-40"
-                                    >
-                                      <Check className="mr-1 h-3.5 w-3.5" />
-                                      Approva
-                                    </Button>
-                                    <Button
-                                      size="sm"
-                                      variant="outline"
-                                      onClick={() => handleRejectRecord(rec.id)}
-                                      disabled={isMutating}
-                                      className="text-destructive hover:text-destructive h-8"
-                                    >
-                                      <X className="h-3.5 w-3.5" />
-                                    </Button>
-                                  </>
-                                )}
-                                {isApproved && (
-                                  <Button
-                                    size="sm"
-                                    variant="outline"
-                                    onClick={() => handleRevertRecord(rec.id)}
-                                    disabled={isMutating}
-                                    className="h-8 text-amber-600 border-amber-500/40 hover:bg-amber-500/10"
-                                  >
-                                    <RotateCcw className="mr-1 h-3.5 w-3.5" />
-                                    Storna SSoT
-                                  </Button>
-                                )}
-                              </div>
+                                  )}
+                                </div>
+                              )}
                             </TableCell>
                           </TableRow>
                         );
@@ -1440,7 +1665,7 @@ export default function InventoryLedgerClientPage({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
-                  {selectedSession?.status === 'open' && !selectedSession?.isVirtual && (
+                  {!selectedSession?.isVirtual && selectedSessionStatus !== 'CLOSED' && (
                     <div className="flex rounded-lg border p-1 bg-muted/40">
                       <Button
                         size="sm"
@@ -1469,7 +1694,7 @@ export default function InventoryLedgerClientPage({
                     </div>
                   )}
 
-                  {selectedUnscannedKeys.length > 0 && (
+                  {selectedUnscannedKeys.length > 0 && !isReadOnlySelected && (
                     <Button
                       variant="destructive"
                       size="sm"
@@ -1498,35 +1723,47 @@ export default function InventoryLedgerClientPage({
                 </div>
               </div>
             </CardHeader>
-            <CardContent>
+            <CardContent className="space-y-4">
+              {selectedSessionScope === 'PARTIAL' && !selectedSession.isVirtual && (
+                <Alert className="border-amber-500/60 bg-amber-500/10 text-amber-900 dark:text-amber-200">
+                  <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400" />
+                  <AlertTitle>Inventario Parziale / Secondario</AlertTitle>
+                  <AlertDescription>
+                    È normale che gli altri lotti risultino non battuti. Usa l&apos;azzeramento solo sui lotti effettivamente verificati.
+                  </AlertDescription>
+                </Alert>
+              )}
               <div className="overflow-x-auto">
                 <Table>
                   <TableHeader>
                     <TableRow>
                       <TableHead className="w-10">
-                        <Checkbox
-                          checked={
-                            filteredUnscannedLots.length > 0 &&
-                            selectedUnscannedKeys.length === filteredUnscannedLots.length
-                          }
-                          onCheckedChange={(checked) => {
-                            if (checked) {
-                              setSelectedUnscannedKeys(
-                                filteredUnscannedLots.map(
-                                  (l) => `${l.materialId}::${l.normLotto}`
-                                )
-                              );
-                            } else {
-                              setSelectedUnscannedKeys([]);
+                        {!isReadOnlySelected && (
+                          <Checkbox
+                            checked={
+                              filteredUnscannedLots.length > 0 &&
+                              selectedUnscannedKeys.length === filteredUnscannedLots.length
                             }
-                          }}
-                        />
+                            onCheckedChange={(checked) => {
+                              if (checked) {
+                                setSelectedUnscannedKeys(
+                                  filteredUnscannedLots.map(
+                                    (l) => `${l.materialId}::${l.normLotto}`
+                                  )
+                                );
+                              } else {
+                                setSelectedUnscannedKeys([]);
+                              }
+                            }}
+                          />
+                        )}
                       </TableHead>
                       <TableHead>Codice Materiale</TableHead>
                       <TableHead>Descrizione</TableHead>
                       <TableHead>Lotto Non Battuto</TableHead>
                       <TableHead>Data Carico Lotto</TableHead>
                       <TableHead>Origine Temporale</TableHead>
+                      <TableHead>Ultimo Inventario</TableHead>
                       <TableHead>UdM</TableHead>
                       <TableHead className="text-right">Giacenza Teorica a Sistema</TableHead>
                       <TableHead className="text-right">Peso Teorico (KG)</TableHead>
@@ -1536,17 +1773,22 @@ export default function InventoryLedgerClientPage({
                   <TableBody>
                     {filteredUnscannedLots.length === 0 ? (
                       <TableRow>
-                        <TableCell colSpan={10} className="text-center py-10 text-muted-foreground">
-                          Ottimo! Nessun lotto non battuto per la sessione e il filtro selezionati.
+                        <TableCell colSpan={11} className="text-center py-10 text-muted-foreground">
+                          Ottimo! Nessun lotto non battuto per la campagna e il filtro selezionati.
                         </TableCell>
                       </TableRow>
                     ) : (
                       filteredUnscannedLots.map((lot) => {
                         const key = `${lot.materialId}::${lot.normLotto}`;
+                        const lastInv =
+                          data?.lastInventoryByLot?.[
+                            buildMaterialLotKey(lot.materialCode, lot.lotto)
+                          ] || null;
                         return (
                           <TableRow key={key}>
                             <TableCell>
                               <Checkbox
+                                disabled={isReadOnlySelected}
                                 checked={selectedUnscannedKeys.includes(key)}
                                 onCheckedChange={(checked) => {
                                   setSelectedUnscannedKeys((prev) =>
@@ -1596,6 +1838,22 @@ export default function InventoryLedgerClientPage({
                                 </Badge>
                               )}
                             </TableCell>
+                            <TableCell className="text-xs">
+                              {lastInv ? (
+                                <div className="space-y-0.5">
+                                  <div className="font-medium text-foreground">
+                                    {formatShortDateOnly(lastInv.date)} · {lastInv.sessionName}
+                                  </div>
+                                  <div className="text-[11px] text-muted-foreground font-mono">
+                                    Q.tà: {formatDisplayStock(lastInv.quantity, (lastInv.uom || lot.uom) as any)}
+                                  </div>
+                                </div>
+                              ) : (
+                                <span className="text-muted-foreground/70 italic">
+                                  Mai inventariato
+                                </span>
+                              )}
+                            </TableCell>
                             <TableCell className="uppercase text-xs font-bold">
                               {lot.uom}
                             </TableCell>
@@ -1606,24 +1864,30 @@ export default function InventoryLedgerClientPage({
                               {formatDisplayStock(lot.theoreticalWeightKg, 'kg')}
                             </TableCell>
                             <TableCell className="text-right">
-                              <Button
-                                size="sm"
-                                variant="destructive"
-                                disabled={isMutating}
-                                onClick={() =>
-                                  setLotsPendingWriteOff([
-                                    {
-                                      materialId: lot.materialId,
-                                      materialCode: lot.materialCode,
-                                      lotto: lot.lotto,
-                                      theoreticalUnits: lot.theoreticalUnits,
-                                      uom: lot.uom,
-                                    },
-                                  ])
-                                }
-                              >
-                                Scarica Lotto Non Presente (Porta a 0)
-                              </Button>
+                              {isReadOnlySelected ? (
+                                <span className="text-xs text-muted-foreground italic">
+                                  Sola lettura
+                                </span>
+                              ) : (
+                                <Button
+                                  size="sm"
+                                  variant="destructive"
+                                  disabled={isMutating}
+                                  onClick={() =>
+                                    setLotsPendingWriteOff([
+                                      {
+                                        materialId: lot.materialId,
+                                        materialCode: lot.materialCode,
+                                        lotto: lot.lotto,
+                                        theoreticalUnits: lot.theoreticalUnits,
+                                        uom: lot.uom,
+                                      },
+                                    ])
+                                  }
+                                >
+                                  Scarica Lotto Non Presente (Porta a 0)
+                                </Button>
+                              )}
                             </TableCell>
                           </TableRow>
                         );
@@ -1636,39 +1900,64 @@ export default function InventoryLedgerClientPage({
           </Card>
         </TabsContent>
       </Tabs>
+        </>
+      )}
 
       {/* Dialog "+ Apri Nuova Sessione Inventario" (Zero Danni) */}
       <Dialog open={isOpenSessionModalOpen} onOpenChange={setIsOpenSessionModalOpen}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Apri Nuova Sessione / Campagna di Inventario</DialogTitle>
+            <DialogTitle>Apri Nuova Campagna di Inventario</DialogTitle>
             <DialogDescription>
-              Crea una nuova sessione di conteggio per separare le nuove rilevazioni dallo storico precedente.
+              Apre la scheda inventario agli operatori con conteggi a 0 e isolamento completo dallo storico precedente.
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-4 py-2">
             <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs text-emerald-800 dark:text-emerald-300">
-              <strong>Garanzia Zero Danni SSoT:</strong> L&apos;apertura di una nuova sessione non modifica, non azzera e non tocca alcuna giacenza o lotto a magazzino. Tutti i lotti attivi partiranno semplicemente nello stato &ldquo;Da Battere&rdquo; per questa nuova campagna. Se aperta per errore, potrai eliminarla con un clic.
+              <strong>Garanzia Zero Danni SSoT:</strong> La nuova campagna parte sempre da 0 rilevazioni senza toccare alcuna giacenza o lotto a magazzino.
             </div>
 
+            {reviewSessionWarning && (
+              <Alert className="border-amber-500/50 bg-amber-500/10 text-amber-900 dark:text-amber-200">
+                <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400" />
+                <AlertTitle className="text-xs font-bold">Campagna in Revisione ancora aperta</AlertTitle>
+                <AlertDescription className="text-xs">
+                  La campagna precedente &ldquo;{reviewSessionWarning.name}&rdquo; è ancora in stato <strong>In Revisione</strong>. Ricorda di chiuderla &amp; archiviarla una volta approvate le rilevazioni.
+                </AlertDescription>
+              </Alert>
+            )}
+
             <div className="space-y-2">
-              <Label htmlFor="session-name">Nome Sessione / Campagna</Label>
+              <Label htmlFor="session-name">Nome Campagna</Label>
               <Input
                 id="session-name"
                 value={newSessionName}
                 onChange={(e) => setNewSessionName(e.target.value)}
-                placeholder="Es. Inventario 2026 - Sessione 1"
+                placeholder="Es. Inventario Dicembre 2026"
               />
             </div>
 
             <div className="space-y-2">
-              <Label htmlFor="session-year">Anno di Riferimento</Label>
-              <Input
-                id="session-year"
-                type="number"
-                value={newSessionYear}
-                onChange={(e) => setNewSessionYear(Number(e.target.value) || new Date().getFullYear())}
-              />
+              <Label htmlFor="session-scope">Tipo Campagna</Label>
+              <Select
+                value={newSessionScope}
+                onValueChange={(val) =>
+                  setNewSessionScope(val === 'PARTIAL' ? 'PARTIAL' : 'FULL')
+                }
+              >
+                <SelectTrigger id="session-scope">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="FULL">Inventario Totale</SelectItem>
+                  <SelectItem value="PARTIAL">Inventario Parziale / Secondario</SelectItem>
+                </SelectContent>
+              </Select>
+              <p className="text-[11px] text-muted-foreground">
+                {newSessionScope === 'FULL'
+                  ? 'Totale: verifica completa del magazzino; i lotti non battuti vengono evidenziati in Tab 3.'
+                  : 'Parziale / Secondario: conteggio mirato su famiglie o reparti specifici; la Tab 3 mostra un avviso per evitare azzeramenti impropri.'}
+              </p>
             </div>
 
             <div className="space-y-2">
@@ -1677,7 +1966,7 @@ export default function InventoryLedgerClientPage({
                 id="session-notes"
                 value={newSessionNotes}
                 onChange={(e) => setNewSessionNotes(e.target.value)}
-                placeholder="Es. Inventario generale materie prime"
+                placeholder="Es. Verifica fine anno o controllo cavi rame"
               />
             </div>
           </div>
@@ -1694,11 +1983,68 @@ export default function InventoryLedgerClientPage({
               disabled={isMutating || !newSessionName.trim()}
             >
               {isMutating && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-              Apri Sessione Inventario
+              Apri Campagna agli Operatori
             </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {/* Dialog Conferma "Chiudi & Archivia Inventario" */}
+      <AlertDialog
+        open={isArchiveModalOpen}
+        onOpenChange={(open) => {
+          setIsArchiveModalOpen(open);
+          if (!open) setForceArchiveWithPending(false);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              Chiudere e archiviare &ldquo;{selectedSession?.name}&rdquo;?
+            </AlertDialogTitle>
+            <AlertDialogDescription asChild>
+              <div className="space-y-3 text-sm">
+                <p>
+                  Una volta archiviata, la campagna passerà in <strong>Sola Lettura definitiva</strong> (nessuna modifica, approvazione o storno consentiti).
+                </p>
+                {pendingCountInSelectedSession > 0 && (
+                  <div className="rounded-lg border border-amber-500/60 bg-amber-500/10 p-3 space-y-2 text-amber-900 dark:text-amber-200 text-xs">
+                    <p className="font-bold flex items-center gap-1.5">
+                      <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0" />
+                      Attenzione: ci sono ancora {pendingCountInSelectedSession} rilevazioni &ldquo;Da Approvare&rdquo;!
+                    </p>
+                    <p>
+                      Ti consigliamo di approvare o rifiutare tutte le righe pendenti in Tab 2 prima di archiviare la campagna.
+                    </p>
+                    <label className="flex items-start gap-2 pt-1 cursor-pointer select-none">
+                      <Checkbox
+                        checked={forceArchiveWithPending}
+                        onCheckedChange={(checked) => setForceArchiveWithPending(Boolean(checked))}
+                        className="mt-0.5"
+                      />
+                      <span>
+                        Archivia comunque lasciando {pendingCountInSelectedSession} rilevazioni pendenti non consolidate
+                      </span>
+                    </label>
+                  </div>
+                )}
+              </div>
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={isMutating}>Annulla</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={handleArchiveCurrentSession}
+              disabled={
+                isMutating || (pendingCountInSelectedSession > 0 && !forceArchiveWithPending)
+              }
+            >
+              {isMutating && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+              Chiudi &amp; Archivia Inventario
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       {/* Dialog di Conferma Scarico Lotti Non Battuti */}
       <AlertDialog

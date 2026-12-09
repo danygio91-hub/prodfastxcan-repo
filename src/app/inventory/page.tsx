@@ -40,12 +40,13 @@ import { useAuth } from '@/components/auth/AuthProvider';
 import { canAccessInventory } from '@/lib/permissions-utils';
 import { getRawMaterialByCode } from '@/app/scan-job/actions';
 import {
-  getActiveInventoryCountingSession,
+  getActiveOperatorInventorySession,
   getPackagingItems,
   registerInventoryBatch,
   searchInventoryMaterials,
+  type ActiveOperatorInventorySessionInfo,
 } from './actions';
-import type { RawMaterial, Packaging, UnitOfMeasure, InventoryCountingSession } from '@/types';
+import type { RawMaterial, Packaging, UnitOfMeasure } from '@/types';
 import {
   Warehouse,
   QrCode,
@@ -60,6 +61,8 @@ import {
   Package,
   Info,
   XCircle,
+  RefreshCw,
+  Lock,
 } from 'lucide-react';
 import { cn, formatDisplayStock } from '@/lib/utils';
 import { Alert, AlertTitle, AlertDescription } from '@/components/ui/alert';
@@ -104,7 +107,9 @@ export default function InventoryPage() {
   const [step, setStep] = useState<Step>('scan_material');
   const [scannedMaterial, setScannedMaterial] = useState<RawMaterial | null>(null);
   const [packagingItems, setPackagingItems] = useState<Packaging[]>([]);
-  const [activeSession, setActiveSession] = useState<InventoryCountingSession | null>(null);
+  const [sessionInfo, setSessionInfo] = useState<ActiveOperatorInventorySessionInfo | null>(null);
+  const [isLoadingSession, setIsLoadingSession] = useState(true);
+  const [isRefreshingSession, setIsRefreshingSession] = useState(false);
   const [isLottoScanOpen, setIsLottoScanOpen] = useState(false);
   const [showAllPackaging, setShowAllPackaging] = useState(false);
 
@@ -197,15 +202,29 @@ export default function InventoryPage() {
     }
   }, [operator, authLoading, router, toast]);
 
+  const refreshSessionStatus = useCallback(async () => {
+    setIsRefreshingSession(true);
+    try {
+      const info = await getActiveOperatorInventorySession();
+      setSessionInfo(info);
+    } catch {
+      setSessionInfo({ activeSession: null, reviewSessionName: null });
+    } finally {
+      setIsLoadingSession(false);
+      setIsRefreshingSession(false);
+    }
+  }, []);
+
   useEffect(() => {
     if (authLoading || !operator || !canAccessInventory(operator)) return;
     getPackagingItems().then(setPackagingItems);
-    getActiveInventoryCountingSession().then(setActiveSession);
-  }, [authLoading, operator]);
+    void refreshSessionStatus();
+  }, [authLoading, operator, refreshSessionStatus]);
 
-  // Debounced manual search for materials & lots
+  // Debounced manual search for materials & lots (solo a campagna OPEN attiva)
   useEffect(() => {
     if (authLoading || !operator || !canAccessInventory(operator)) return;
+    if (!sessionInfo?.activeSession) return;
     if (step !== 'scan_material') return;
     const timer = setTimeout(async () => {
       setIsSearchingMaterials(true);
@@ -349,6 +368,7 @@ export default function InventoryPage() {
     if (result.success) {
       setStep('success');
     } else {
+      void refreshSessionStatus();
       setStep('form');
     }
   };
@@ -434,27 +454,104 @@ export default function InventoryPage() {
     <AuthGuard>
       <AppShell>
         <div className="space-y-6 max-w-3xl mx-auto">
-          <header className="space-y-2">
+          <header className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h1 className="text-3xl font-bold font-headline tracking-tight flex items-center gap-3">
                 <Warehouse className="h-8 w-8 text-primary" />
                 Registrazione Inventario
               </h1>
-              {activeSession ? (
-                <Badge className="bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1 text-xs font-semibold">
-                  Campagna Attiva: {activeSession.name} ({activeSession.year})
-                </Badge>
-              ) : (
-                <Badge variant="outline" className="text-xs px-3 py-1">
-                  Modalità: Rilevazione Libera
-                </Badge>
-              )}
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => void refreshSessionStatus()}
+                disabled={isRefreshingSession}
+              >
+                <RefreshCw className={cn('mr-1.5 h-4 w-4', isRefreshingSession && 'animate-spin')} />
+                Aggiorna stato
+              </Button>
             </div>
-            <p className="text-muted-foreground">
-              Scansiona il QR/Barcode oppure cerca manualmente il materiale e il lotto per registrare la giacenza fisica rilevata.
-            </p>
+
+            {sessionInfo?.activeSession && (
+              <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/15 px-4 py-3 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5 flex-wrap">
+                  <span className="h-2.5 w-2.5 rounded-full bg-emerald-500 animate-pulse" />
+                  <span className="font-bold text-sm text-emerald-800 dark:text-emerald-200">
+                    Campagna attiva: {sessionInfo.activeSession.name}
+                  </span>
+                  <Badge
+                    className={cn(
+                      'text-xs font-semibold',
+                      sessionInfo.activeSession.scope === 'PARTIAL'
+                        ? 'bg-amber-600 hover:bg-amber-700 text-white'
+                        : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                    )}
+                  >
+                    {sessionInfo.activeSession.scope === 'PARTIAL' ? 'Parziale' : 'Totale'}
+                  </Badge>
+                </div>
+                <span className="text-xs text-emerald-800/80 dark:text-emerald-300/90">
+                  Operatori abilitati alla battitura
+                </span>
+              </div>
+            )}
+
+            {sessionInfo?.activeSession && (
+              <p className="text-muted-foreground">
+                Scansiona il QR/Barcode oppure cerca manualmente il materiale e il lotto per registrare la giacenza fisica rilevata.
+              </p>
+            )}
           </header>
 
+          {isLoadingSession ? (
+            <Card>
+              <CardContent className="flex flex-col items-center justify-center py-16 gap-3">
+                <Loader2 className="h-10 w-10 animate-spin text-primary" />
+                <p className="text-sm text-muted-foreground">Verifica stato campagna inventario...</p>
+              </CardContent>
+            </Card>
+          ) : !sessionInfo?.activeSession ? (
+            <Card className="border-2 border-dashed">
+              <CardContent className="flex flex-col items-center justify-center text-center py-14 px-6 space-y-4">
+                <div
+                  className={cn(
+                    'p-4 rounded-full',
+                    sessionInfo?.reviewSessionName
+                      ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                      : 'bg-muted text-muted-foreground'
+                  )}
+                >
+                  {sessionInfo?.reviewSessionName ? (
+                    <Lock className="h-10 w-10" />
+                  ) : (
+                    <Warehouse className="h-10 w-10" />
+                  )}
+                </div>
+                <div className="space-y-1.5 max-w-md">
+                  <h2 className="text-xl font-bold">
+                    {sessionInfo?.reviewSessionName
+                      ? 'Conteggio concluso — Inventario in revisione'
+                      : 'Nessun inventario aperto al momento'}
+                  </h2>
+                  <p className="text-sm text-muted-foreground">
+                    {sessionInfo?.reviewSessionName
+                      ? `La campagna «${sessionInfo.reviewSessionName}» è in fase di verifica amministrativa. Se devi registrare altri colli contatta il responsabile.`
+                      : "La scheda inventario viene attivata dall'Amministrazione quando parte una campagna di conteggio."}
+                  </p>
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => void refreshSessionStatus()}
+                  disabled={isRefreshingSession}
+                >
+                  <RefreshCw className={cn('mr-2 h-4 w-4', isRefreshingSession && 'animate-spin')} />
+                  Aggiorna stato
+                </Button>
+              </CardContent>
+            </Card>
+          ) : (
+            <>
           {step === 'scan_material' && (
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
               {/* Colonna 1: Scanner QR/Barcode Dual-Mode */}
@@ -1024,6 +1121,8 @@ export default function InventoryPage() {
                 </Button>
               </CardContent>
             </Card>
+          )}
+            </>
           )}
         </div>
 

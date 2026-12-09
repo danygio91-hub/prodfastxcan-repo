@@ -18,35 +18,79 @@ import {
   getAllowedInventoryInputUnits,
   normInventoryLot,
 } from '@/lib/inventory-ledger-logic';
+import {
+  normalizeInventorySession,
+  normalizeInventorySessionScope,
+  normalizeInventorySessionStatus,
+} from '@/lib/inventory-session-utils';
 import { requireInventoryOperator } from '@/lib/server-auth';
 
 function serializeFirestoreData<T>(obj: T): T {
   return JSON.parse(JSON.stringify(obj));
 }
 
+export interface ActiveOperatorInventorySessionInfo {
+  activeSession: {
+    id: string;
+    name: string;
+    scope: 'FULL' | 'PARTIAL';
+    openedAt: string;
+  } | null;
+  reviewSessionName: string | null;
+}
+
+async function resolveCurrentInventorySessionStates(): Promise<ActiveOperatorInventorySessionInfo> {
+  const snap = await adminDb.collection('inventoryCountingSessions').get();
+  if (snap.empty) {
+    return { activeSession: null, reviewSessionName: null };
+  }
+
+  const sessions = snap.docs
+    .map((d) => normalizeInventorySession({ ...(d.data() || {}), id: d.id }))
+    .sort((a, b) => (b.openedAt || '').localeCompare(a.openedAt || ''));
+
+  const openSession = sessions.find(
+    (s) => normalizeInventorySessionStatus(s.status) === 'OPEN'
+  );
+  const reviewSession = sessions.find(
+    (s) => normalizeInventorySessionStatus(s.status) === 'REVIEW'
+  );
+
+  return {
+    activeSession: openSession
+      ? {
+          id: openSession.id,
+          name: openSession.name,
+          scope: normalizeInventorySessionScope(openSession.scope),
+          openedAt: openSession.openedAt,
+        }
+      : null,
+    reviewSessionName: reviewSession ? reviewSession.name : null,
+  };
+}
+
+export async function getActiveOperatorInventorySession(): Promise<ActiveOperatorInventorySessionInfo> {
+  await requireInventoryOperator();
+  try {
+    return await resolveCurrentInventorySessionStates();
+  } catch {
+    return { activeSession: null, reviewSessionName: null };
+  }
+}
+
 export async function getActiveInventoryCountingSession(): Promise<InventoryCountingSession | null> {
   try {
-    const snap = await adminDb
-      .collection('inventoryCountingSessions')
-      .where('status', '==', 'open')
-      .get();
-    if (snap.empty) return null;
-
-    const docs = snap.docs.map((d) => {
-      const data = d.data() || {};
-      return {
-        id: d.id,
-        name: String(data.name || 'Sessione Attiva'),
-        year: Number(data.year) || new Date().getFullYear(),
-        status: 'open' as const,
-        openedAt: String(data.openedAt || new Date().toISOString()),
-        closedAt: null,
-        notes: data.notes ? String(data.notes) : '',
-      } satisfies InventoryCountingSession;
-    });
-
-    docs.sort((a, b) => (b.openedAt || '').localeCompare(a.openedAt || ''));
-    return docs[0] || null;
+    const { activeSession } = await resolveCurrentInventorySessionStates();
+    if (!activeSession) return null;
+    return {
+      id: activeSession.id,
+      name: activeSession.name,
+      year: new Date(activeSession.openedAt).getFullYear() || new Date().getFullYear(),
+      status: 'OPEN',
+      scope: activeSession.scope,
+      openedAt: activeSession.openedAt,
+      closedAt: null,
+    };
   } catch {
     return null;
   }
@@ -147,10 +191,17 @@ export async function registerInventoryBatch(
   const inventoryRef = adminDb.collection('inventoryRecords');
 
   try {
-    const [materialSnap, withdrawalsSnap, activeSession] = await Promise.all([
+    const { activeSession } = await resolveCurrentInventorySessionStates();
+    if (!activeSession) {
+      return {
+        success: false,
+        message: "Nessuna sessione di inventario aperta al momento. Contatta l'Amministrazione.",
+      };
+    }
+
+    const [materialSnap, withdrawalsSnap] = await Promise.all([
       materialRef.get(),
       adminDb.collection('materialWithdrawals').where('materialId', '==', materialId).get(),
-      getActiveInventoryCountingSession(),
     ]);
 
     if (!materialSnap.exists) {
@@ -235,12 +286,8 @@ export async function registerInventoryBatch(
       missingConversionFactor: metrics.missingConversionFactor,
       isDirectCount: metrics.isDirectCount,
       hasWeightEstimate: metrics.hasWeightEstimate,
-      ...(activeSession
-        ? {
-            sessionId: activeSession.id,
-            sessionName: activeSession.name,
-          }
-        : {}),
+      sessionId: activeSession.id,
+      sessionName: activeSession.name,
       ...(hydratedMaterial.conversionFactor
         ? { conversionFactor: hydratedMaterial.conversionFactor }
         : {}),

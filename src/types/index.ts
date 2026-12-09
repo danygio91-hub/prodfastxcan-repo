@@ -602,12 +602,20 @@ export interface InventoryRecord {
   sessionName?: string | null;
 }
 
+export type InventorySessionCanonicalStatus = 'OPEN' | 'REVIEW' | 'CLOSED';
+export type InventorySessionStatus = InventorySessionCanonicalStatus | 'open' | 'closed';
+export type InventorySessionScope = 'FULL' | 'PARTIAL';
+
 export interface InventoryCountingSession {
   id: string;
   name: string;
   year: number;
-  status: 'open' | 'closed';
+  status: InventorySessionStatus;
+  scope?: InventorySessionScope;
   openedAt: string;
+  openedBy?: string;
+  countingClosedAt?: string | null;
+  reopenedAt?: string | null;
   closedAt: string | null;
   notes?: string;
   createdBy?: string;
