@@ -29,6 +29,7 @@ import {
     checkPhaseCompletionEligibility,
     isPreparationPhase,
     isProductionPhase,
+    phaseSupportsMaterialAssociation,
     resolveDepartmentDependsOnPreparation,
     resolveFinishingSubKind,
     updatePhasesMaterialReadiness,
@@ -1032,8 +1033,8 @@ export async function handlePhaseScanResult(
                     phs[idx].status = 'completed';
 
                     // ADDED: DUAL-DYNAMIC B (PHASE EXTINGUISHMENT)
-                    // FASE 99-BIS & FASE 104-BIS: estinzione data-driven su tutti i tipi in modalità 'direct'
-                    if (isPreparationPhase(phs[idx].type, phaseTypes) && phs[idx].allowedMaterialTypes && phs[idx].allowedMaterialTypes.length > 0) {
+                    // FASE 99-BIS, 104-BIS & 127-BIS: estinzione data-driven su fasi PREPARAZIONE e fasi PRODUZIONE con allowedMaterialTypes
+                    if (phaseSupportsMaterialAssociation(phs[idx], phaseTypes) && phs[idx].allowedMaterialTypes && phs[idx].allowedMaterialTypes.length > 0) {
                         const typesToExtinguish = phs[idx].allowedMaterialTypes.filter((t: string) => {
                             const cfg = findMaterialTypeConfig(t, globalSettings);
                             return resolveTabletWithdrawalMode(cfg, t) !== 'session';

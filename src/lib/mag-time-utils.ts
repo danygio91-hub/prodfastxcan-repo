@@ -1,6 +1,7 @@
 import type { Article, ArticlePhaseTime, JobOrder, JobPhase } from '@/types';
 import {
   isFinishingPhase,
+  isPhaseAssignedToMag,
   isPreparationPhase,
   type PhaseTypeConfig,
 } from './phase-utils';
@@ -131,6 +132,7 @@ export function computeMagAreaHours(
       if (!phase) return false;
       if (phase.tracksTime === false) return false;
       if (phase.status === 'skipped') return false;
+      if (!isPhaseAssignedToMag(phase)) return false;
       return area === 'PREPARAZIONE'
         ? isPreparationPhase(phase.type, phaseTypes)
         : isFinishingPhase(phase.type, phaseTypes);

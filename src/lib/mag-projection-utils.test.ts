@@ -269,4 +269,56 @@ describe('mag-projection-utils (FASE 126)', () => {
     expect(summary.readyForFinishingCount).toBe(1);
     expect(summary.finishingCounts.COMPLETATA_SPEDITA).toBe(1);
   });
+
+  it('7) Cintura MAG (FASE 127-BIS): Taglio Barra BF/CG esclusa da MAG Prep; Isolamento misto MAG+CP+CG+BF inclusa in MAG Finitura', () => {
+    const nowWeek49 = new Date('2026-11-30T10:00:00Z');
+    const jobWithTaglioBarraAndIsolamento = makeJob({
+      id: 'bf-taglio-1',
+      department: 'BF',
+      dataFinePreparazione: '2026-12-04',
+      dataConsegnaFinale: '2026-12-18',
+      phases: [
+        makePhase({
+          id: 'taglio-barra',
+          name: 'Taglio Barra',
+          type: 'production',
+          sequence: 1,
+          departmentCodes: ['BF', 'CG'],
+          allowedMaterialTypes: ['BARRA'],
+          status: 'pending',
+        }),
+        makePhase({
+          id: 'prep-solo-bf',
+          name: 'Prep Solo BF',
+          type: 'preparation',
+          sequence: 2,
+          departmentCodes: ['BF'],
+          status: 'pending',
+        }),
+        makePhase({
+          id: 'isolamento',
+          name: 'Isolamento',
+          type: 'packaging',
+          sequence: 3,
+          departmentCodes: ['MAG', 'CP', 'CG', 'BF'],
+          status: 'pending',
+        }),
+      ],
+    });
+
+    const prepInfo = getMagPrepStageInfo(jobWithTaglioBarraAndIsolamento, PHASE_TYPES, nowWeek49);
+    const finInfo = getMagFinishingStageInfo(jobWithTaglioBarraAndIsolamento, PHASE_TYPES, nowWeek49);
+    const badge = getProductionHandoffBadge(jobWithTaglioBarraAndIsolamento, DEPARTMENTS, PHASE_TYPES);
+
+    // Taglio Barra (production) + fase prep solo BF -> nessuna fase entra in MAG Preparazione
+    expect(prepInfo.hasPrepPhases).toBe(false);
+    expect(prepInfo.includedInMagPrep).toBe(false);
+    expect(badge).toBeNull();
+
+    // Isolamento (MAG + CP + CG + BF) resta regolarmente inclusa in MAG Finitura & Imballo
+    expect(finInfo.hasFinishingPhases).toBe(true);
+    expect(finInfo.includedInMagFinishing).toBe(true);
+    expect(finInfo.totalFinishing).toBe(1);
+    expect(finInfo.finishingStatus).toBe('IN_ATTESA_PROD');
+  });
 });

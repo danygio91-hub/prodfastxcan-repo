@@ -288,5 +288,64 @@ describe('mag-time-utils (FASE 126-TER)', () => {
     expect(summary.finishingOpenHours).toBe(0); // nessuna fase QLTY_PACK ha tempo
     expect(summary.finishingMissingCount).toBe(2); // entrambe le commesse aperte in finitura senza tempo QLTY_PACK
   });
+
+  it('7) Cintura MAG ore (FASE 127-BIS): fase assegnata solo a BF/CG esclusa dalle ore MAG; Isolamento misto (MAG+CP+CG+BF) incluso', () => {
+    const job = makeJob({
+      id: 'job-cintura',
+      qta: 60,
+      department: 'BF',
+      phases: [
+        makePhase({
+          id: 'taglio-barra',
+          name: 'Taglio Barra',
+          type: 'production',
+          sequence: 1,
+          departmentCodes: ['BF', 'CG'],
+          allowedMaterialTypes: ['BARRA'],
+        }),
+        makePhase({
+          id: 'prep-bf-only',
+          name: 'Taglio Cavo',
+          type: 'preparation',
+          sequence: 2,
+          departmentCodes: ['BF', 'CG'], // assegnata solo a reparti produttivi
+        }),
+        makePhase({
+          id: 'isolamento',
+          name: 'Isolamento',
+          type: 'packaging',
+          sequence: 3,
+          departmentCodes: ['MAG', 'CP', 'CG', 'BF'],
+        }),
+      ],
+    });
+
+    const article: Partial<Article> = {
+      code: 'ART-001',
+      historicalTimes: {
+        averageMinutesPerPiece: 10,
+        lastUpdate: null,
+        averagePhaseTimes: [
+          { name: 'Taglio Barra', averageMinutesPerPiece: 5.0, type: 'production' },
+          { name: 'Taglio Cavo', averageMinutesPerPiece: 3.0, type: 'preparation' },
+          { name: 'Isolamento', averageMinutesPerPiece: 2.0, type: 'packaging' },
+        ],
+      },
+    };
+
+    const prepRes = computeMagAreaHours(job, article, 'PREPARAZIONE', PHASE_TYPES);
+    const finRes = computeMagAreaHours(job, article, 'QLTY_PACK', PHASE_TYPES);
+
+    // Taglio Barra (production) e Prep BF/CG only NON entrano nei calcoli ore MAG
+    expect(prepRes.totalTrackableCount).toBe(0);
+    expect(prepRes.totalHours).toBe(0);
+    expect(prepRes.status).toBe('MISSING');
+
+    // Isolamento (MAG + CP + CG + BF) entra regolarmente nelle ore Finitura MAG (2.0 * 60 / 60 = 2.0h)
+    expect(finRes.totalTrackableCount).toBe(1);
+    expect(finRes.status).toBe('HISTORICAL');
+    expect(finRes.totalHours).toBe(2.0);
+    expect(finRes.phasesBreakdown[0].phaseName).toBe('Isolamento');
+  });
 });
 

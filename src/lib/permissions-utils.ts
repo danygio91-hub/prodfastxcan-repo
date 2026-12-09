@@ -1,71 +1,19 @@
 import type { JobPhase, Operator } from '@/types';
-import { isExternalPhase, type PhaseTypeConfig } from './phase-utils';
+import {
+  MAG_CLUSTER_DEPARTMENTS,
+  expandOperatorDepartments,
+  hasLogisticsDepartment,
+  isExternalPhase,
+  type PhaseTypeConfig,
+} from './phase-utils';
 
-/**
- * Cluster unico logistico MAG (bidirezionale / simmetrico).
- * Tutti i codici storici e le etichette equivalenti convergono nello stesso cluster operativo.
- */
-export const MAG_CLUSTER_DEPARTMENTS = [
-  'MAG',
-  'MAGAZZINO',
-  'QLTY',
-  'QUALITA',
-  'QUALITÀ',
-  'COLLAUDO',
-  'SUPPORT',
-  'PACK',
-  'IMBALLO',
-  'QLTY_PACK',
-] as const;
+export {
+  MAG_CLUSTER_DEPARTMENTS,
+  expandOperatorDepartments,
+  hasLogisticsDepartment,
+};
 
 export const SUPPORT_EXPANDED_DEPARTMENTS = MAG_CLUSTER_DEPARTMENTS;
-
-const MAG_CLUSTER_TRIGGER_SET = new Set<string>([
-  ...MAG_CLUSTER_DEPARTMENTS,
-  'MAGAZZINIERE',
-]);
-
-function normalizeRepartiInput(reparti?: string[] | string | null): string[] {
-  if (Array.isArray(reparti)) return reparti;
-  if (typeof reparti === 'string' && reparti.trim() !== '') return [reparti];
-  return [];
-}
-
-/**
- * Espande i reparti di un operatore in modo simmetrico e case-insensitive:
- * qualsiasi token appartenente al cluster logistico MAG (`MAG`, `MAGAZZINO`, `QLTY`,
- * `QUALITA`, `QUALITÀ`, `COLLAUDO`, `SUPPORT`, `PACK`, `IMBALLO`, `QLTY_PACK`)
- * espande all'intero cluster `MAG_CLUSTER_DEPARTMENTS`.
- */
-export function expandOperatorDepartments(reparti?: string[] | string | null): string[] {
-  const rawList = normalizeRepartiInput(reparti);
-  const expanded = new Set<string>();
-
-  for (const r of rawList) {
-    const clean = String(r ?? '').trim();
-    if (!clean) continue;
-
-    expanded.add(clean);
-    const upper = clean.toUpperCase();
-    expanded.add(upper);
-
-    if (MAG_CLUSTER_TRIGGER_SET.has(upper)) {
-      for (const token of MAG_CLUSTER_DEPARTMENTS) {
-        expanded.add(token);
-      }
-    }
-  }
-
-  return Array.from(expanded);
-}
-
-/**
- * Verifica se l'operatore (o la lista reparti) appartiene al cluster logistico MAG.
- */
-export function hasLogisticsDepartment(reparti?: string[] | string | null): boolean {
-  const expanded = expandOperatorDepartments(reparti);
-  return expanded.some((r) => MAG_CLUSTER_TRIGGER_SET.has(String(r ?? '').trim().toUpperCase()));
-}
 
 export type OperatorPermissionSubject = Partial<Operator> | null | undefined;
 
@@ -161,3 +109,4 @@ export function canWorkOnPhase(
     return operatorReparti.includes(clean) || operatorRepartiUpper.has(clean.toUpperCase());
   });
 }
+

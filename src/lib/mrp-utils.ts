@@ -292,14 +292,17 @@ export function isBOMItemPhaseCompleted(
         if (rawType === 'BARRA' && phaseNameUpper.includes('BARR')) return true;
         return typeTokens.some((tok) => phaseNameUpper.includes(tok));
     };
+    const hasExplicitAllowedClaimOnJob = Boolean(
+        rawType &&
+        job.phases.some((p) => {
+            const pAllowed = resolveAllowedTypesForPhase(p);
+            return Array.isArray(pAllowed) && pAllowed.some((at) => (at || '').trim().toUpperCase() === rawType);
+        })
+    );
     const hasDedicatedPhaseForType = Boolean(
         rawType &&
-        (job.phases.some((p) => {
-            const pAllowed = resolveAllowedTypesForPhase(p);
-            const hasInAllowed = Array.isArray(pAllowed) && pAllowed.some((t) => (t || '').trim().toUpperCase() === rawType);
-            const hasInName = matchesPhaseExplicitlyForDistinctType((p?.name || '').trim().toUpperCase());
-            return hasInAllowed || hasInName;
-        }) ||
+        (hasExplicitAllowedClaimOnJob ||
+            job.phases.some((p) => matchesPhaseExplicitlyForDistinctType((p?.name || '').trim().toUpperCase())) ||
             (Array.isArray(phaseTemplates) &&
                 phaseTemplates.some(
                     (t) =>
@@ -360,6 +363,12 @@ export function isBOMItemPhaseCompleted(
             }
             // Se la fase definisce esplicitamente allowedMaterialTypes e questo tipo NON vi è incluso,
             // non ricadere nel fallback semantico generico (es. Taglio Treccia non deve estinguere BARRA/PIATTO-CU)
+            continue;
+        }
+
+        // FASE 127-BIS: Se un'altra fase della commessa dichiara esplicitamente questo tipo in allowedMaterialTypes
+        // (es. Taglio Barra -> ['BARRA']), non lasciare che una fase generica priva di allowedMaterialTypes estingua per omonimia.
+        if (hasExplicitAllowedClaimOnJob) {
             continue;
         }
 
@@ -538,6 +547,25 @@ export function calculateMRPTimelines(
                 const isPrepFinished = PREP_FINISHED_STATUSES.includes(derivedStatus) || 
                                      ['PRONTO', 'PRONTO PROD', 'IN PROD', 'FINE PROD'].includes(status);
 
+                const rawTypeUpper = (mat.type || '').trim().toUpperCase();
+                const isJobTerminatedOrFinishing =
+                    derivedStatus === 'FINE_PRODUZIONE' ||
+                    derivedStatus === 'CHIUSO' ||
+                    ['SPEDITO', 'SPEDITA', 'SHIPPED', 'CHIUSO', 'CLOSED', 'ANNULLATO', 'ANNULLATA', 'CANCELLED'].includes(status);
+
+                const hasOpenTypedMaterialPhase = Boolean(
+                    rawTypeUpper &&
+                    !isJobTerminatedOrFinishing &&
+                    Array.isArray(job.phases) &&
+                    job.phases.some((p: any) => {
+                        if (!p) return false;
+                        const pStatus = String(p.status || '').toLowerCase().trim();
+                        if (pStatus === 'completed' || pStatus === 'skipped') return false;
+                        const allowed = Array.isArray(p.allowedMaterialTypes) ? p.allowedMaterialTypes : [];
+                        return allowed.some((at: string) => String(at || '').trim().toUpperCase() === rawTypeUpper);
+                    })
+                );
+
                 let isFrozen = false;
                 if (!isVolatile && isPrepFinished) {
                     const matSessions = sessionsByMaterial.get(matCode) || [];
@@ -549,8 +577,10 @@ export function calculateMRPTimelines(
                                (job.numeroODLInterno && ids.includes(job.numeroODLInterno));
                     });
 
-                    if (!hasActiveSession) return;
-                    isFrozen = true;
+                    if (!hasActiveSession && !hasOpenTypedMaterialPhase) return;
+                    if (hasActiveSession) {
+                        isFrozen = true;
+                    }
                 }
 
                 if (!isVolatile && !isFrozen && !MRP_ACTIVE_STATUSES.includes(status)) return;

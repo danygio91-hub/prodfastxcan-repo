@@ -1,17 +1,20 @@
 import { describe, it, expect } from 'vitest';
-import type { Department, JobPhase, Operator } from '@/types';
+import type { Department, JobOrder, JobPhase, Operator, RawMaterial } from '@/types';
 import {
   resolvePhaseMacroArea,
   isPreparationPhase,
   isProductionPhase,
   isFinishingPhase,
   isExternalPhase,
+  isPhaseAssignedToMag,
+  phaseSupportsMaterialAssociation,
   resolveFinishingSubKind,
   resolveDepartmentDependsOnPreparation,
   updatePhasesMaterialReadiness,
   checkPhaseCompletionEligibility,
   type PhaseTypeConfig,
 } from './phase-utils';
+import { isBOMItemPhaseCompleted, calculateMRPTimelines } from './mrp-utils';
 import {
   expandOperatorDepartments,
   hasLogisticsDepartment,
@@ -274,5 +277,100 @@ describe('FASE 125: Alias simmetrico MAG e SSoT Permessi', () => {
     expect(canAccessManualWithdrawal(magOp)).toBe(false);
     expect(canManageGlobalSessions(magOp)).toBe(false);
     expect(canManageGlobalSessions({ role: 'supervisor', reparto: [] })).toBe(true);
+  });
+
+  it('FASE 127-BIS: Taglio Barra (PRODUZIONE + allowedMaterialTypes BARRA) supporta associazione/estinzione MRP ma non e fase MAG; Isolamento resta MAG + produttivi', () => {
+    const taglioBarra = makePhase({
+      id: 'taglio-barra',
+      name: 'Taglio Barra',
+      type: 'production',
+      departmentCodes: ['BF', 'CG'],
+      allowedMaterialTypes: ['BARRA'],
+      status: 'pending',
+    });
+    const crimpatura = makePhase({
+      id: 'crimpatura',
+      name: 'Crimpatura',
+      type: 'production',
+      departmentCodes: ['CP', 'CG'],
+      allowedMaterialTypes: [],
+      status: 'pending',
+    });
+    const isolamentoMisto = makePhase({
+      id: 'isolamento',
+      name: 'Isolamento',
+      type: 'packaging',
+      departmentCodes: ['MAG', 'CP', 'CG', 'BF'],
+      status: 'pending',
+    });
+    const legacyNoDepts = makePhase({
+      id: 'legacy-prep',
+      name: 'Taglio Cavo',
+      type: 'preparation',
+      departmentCodes: [],
+    });
+
+    expect(phaseSupportsMaterialAssociation(taglioBarra, CUSTOM_PHASE_TYPES)).toBe(true);
+    expect(phaseSupportsMaterialAssociation(crimpatura, CUSTOM_PHASE_TYPES)).toBe(false);
+    expect(phaseSupportsMaterialAssociation(legacyNoDepts, CUSTOM_PHASE_TYPES)).toBe(true);
+
+    expect(isPhaseAssignedToMag(taglioBarra)).toBe(false);
+    expect(isPhaseAssignedToMag(isolamentoMisto)).toBe(true);
+    expect(isPhaseAssignedToMag(legacyNoDepts)).toBe(true);
+
+    const barraMat: RawMaterial = {
+      id: 'mat-barra-1',
+      code: 'BARRA-30X5',
+      description: 'Barra Rame 30x5',
+      details: {},
+      type: 'BARRA',
+      unitOfMeasure: 'mt',
+      batches: [],
+      stock: 0,
+      currentStockUnits: 0,
+      currentWeightKg: 0,
+    };
+
+    const jobPending: JobOrder = {
+      id: 'job-bf-barra',
+      ordinePF: '101/PF',
+      cliente: 'TEST',
+      details: 'ART-BF',
+      postazioneLavoro: '',
+      qta: 10,
+      department: 'BF',
+      dataConsegnaFinale: '2026-12-20',
+      status: 'DA_INIZIARE',
+      createdAt: '2026-12-01T08:00:00Z',
+      billOfMaterials: [
+        {
+          component: 'BARRA-30X5',
+          unit: 'mt',
+          quantity: 1,
+          lunghezzaTaglioMm: 500,
+          fabbisognoTotale: 5,
+          fabbisognoNetto: 5,
+          status: 'pending',
+          isFromTemplate: true,
+        },
+      ],
+      phases: [taglioBarra, isolamentoMisto],
+    };
+
+    // Finche Taglio Barra (PRODUZIONE) e pending, BARRA resta visibile nelle timeline MRP
+    expect(isBOMItemPhaseCompleted(jobPending, jobPending.billOfMaterials![0], barraMat).completed).toBe(false);
+    const timelinesPending = calculateMRPTimelines([jobPending], [barraMat], []);
+    expect(timelinesPending.get('BARRA-30X5')?.some((e) => e.jobId === 'job-bf-barra')).toBe(true);
+
+    // Quando Taglio Barra viene completata, estingue il fabbisogno BARRA in MRP
+    const jobDone: JobOrder = {
+      ...jobPending,
+      phases: [{ ...taglioBarra, status: 'completed' }, isolamentoMisto],
+    };
+    const resDone = isBOMItemPhaseCompleted(jobDone, jobDone.billOfMaterials![0], barraMat);
+    expect(resDone).toEqual({ completed: true, phaseName: 'Taglio Barra' });
+
+    const timelinesDone = calculateMRPTimelines([jobDone], [barraMat], []);
+    expect(timelinesDone.get('BARRA-30X5')?.some((e) => e.jobId === 'job-bf-barra')).toBe(false);
   });
 });

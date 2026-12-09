@@ -47,6 +47,7 @@ import {
   isFinishingPhase,
   isPreparationPhase,
   isProductionPhase,
+  phaseSupportsMaterialAssociation,
   resolveDepartmentDependsOnPreparation,
   resolveFinishingSubKind,
   updatePhasesMaterialReadiness,
@@ -177,7 +178,7 @@ const PhaseCard = ({ phase, job, handlers, isGlobalProcessing }: { phase: JobPha
                 </>
             ) : (
                 <>
-                    {hasPerm && isPreparationPhase(phase.type, phaseTypes) && phase.status !== 'completed' && phase.status !== 'skipped' && (
+                    {hasPerm && phaseSupportsMaterialAssociation(phase, phaseTypes) && phase.status !== 'completed' && phase.status !== 'skipped' && (
                       <Button size="sm" variant="secondary" className="h-8 w-full sm:w-auto text-xs font-bold" onClick={() => handlers.handleOpenMaterialAssociationDialog(phase)} disabled={isGlobalProcessing}>Associa Materiale</Button>
                     )}
                     

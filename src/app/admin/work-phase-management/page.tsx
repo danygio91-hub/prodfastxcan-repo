@@ -8,7 +8,7 @@ import { zodResolver } from '@hookform/resolvers/zod';
 import { useToast } from '@/hooks/use-toast';
 import * as XLSX from 'xlsx';
 
-import { type WorkPhaseTemplate, type Department } from '@/types';
+import { type WorkPhaseTemplate, type Department, type MacroArea } from '@/types';
 import { getWorkPhaseTemplates, saveWorkPhaseTemplate, deleteWorkPhaseTemplate, getDepartments, deleteSelectedWorkPhaseTemplates } from './actions';
 import { getGlobalSettings } from '@/lib/settings-actions';
 import { DEFAULT_GLOBAL_SETTINGS, GlobalSettings } from '@/lib/settings-types';
@@ -57,6 +57,7 @@ export default function WorkPhaseManagementClientPage() {
   const [editingPhase, setEditingPhase] = useState<WorkPhaseTemplate | null>(null);
   const [selectedRows, setSelectedRows] = useState<string[]>([]);
   const [isPending, setIsPending] = useState(false);
+  const [enableProductionMaterials, setEnableProductionMaterials] = useState(false);
 
   const availableMaterialTypes = React.useMemo(() => {
     const map = new Map<string, string>();
@@ -110,8 +111,12 @@ export default function WorkPhaseManagementClientPage() {
         allowedMaterialTypes: phase.allowedMaterialTypes || [],
         isIndependent: phase.isIndependent || false,
       });
+      setEnableProductionMaterials(
+        Array.isArray(phase.allowedMaterialTypes) && phase.allowedMaterialTypes.length > 0
+      );
     } else {
       form.reset({ id: undefined, name: "", description: "", departmentCodes: [], type: 'production', tracksTime: true, allowedMaterialTypes: [], isIndependent: false });
+      setEnableProductionMaterials(false);
     }
     setIsDialogOpen(true);
   };
@@ -119,6 +124,7 @@ export default function WorkPhaseManagementClientPage() {
   const handleCloseDialog = () => {
     setIsDialogOpen(false);
     setEditingPhase(null);
+    setEnableProductionMaterials(false);
     form.reset();
   }
 
@@ -137,7 +143,10 @@ export default function WorkPhaseManagementClientPage() {
     formData.append('type', values.type);
     if (values.tracksTime) formData.append('tracksTime', 'on');
     if (values.isIndependent) formData.append('isIndependent', 'on');
-    if (macroArea === 'PREPARAZIONE') {
+    if (
+      macroArea === 'PREPARAZIONE' ||
+      (macroArea === 'PRODUZIONE' && enableProductionMaterials)
+    ) {
         (values.allowedMaterialTypes || []).forEach(type => formData.append('allowedMaterialTypes', type));
     }
 
@@ -410,17 +419,12 @@ export default function WorkPhaseManagementClientPage() {
                                   form.setValue('tracksTime', isTimeTracked);
                                   if (nextMacroArea === 'ESTERNA') {
                                     form.setValue('departmentCodes', []);
-                                  } else {
-                                    const currentDepts = form.getValues('departmentCodes') || [];
-                                    const compatibleCodes = new Set(
-                                      departments
-                                        .filter((d) => d.macroAreas?.includes(nextMacroArea))
-                                        .map((d) => d.code)
-                                    );
-                                    form.setValue(
-                                      'departmentCodes',
-                                      currentDepts.filter((code) => compatibleCodes.has(code))
-                                    );
+                                  }
+                                  if (nextMacroArea === 'PRODUZIONE') {
+                                    const hasExistingMaterials = (form.getValues('allowedMaterialTypes') || []).length > 0;
+                                    setEnableProductionMaterials(hasExistingMaterials);
+                                  } else if (nextMacroArea !== 'PREPARAZIONE') {
+                                    setEnableProductionMaterials(false);
                                   }
                                 }}
                                 value={field.value}
@@ -483,7 +487,32 @@ export default function WorkPhaseManagementClientPage() {
                       </FormItem>
                       )}
                     />
-                    {isPreparationPhase(form.watch('type'), settings?.phaseTypes) && (
+                    {resolvePhaseMacroArea(form.watch('type'), settings?.phaseTypes) === 'PRODUZIONE' && (
+                      <FormItem className="flex flex-row items-center justify-between rounded-lg border p-4">
+                        <div className="space-y-0.5">
+                          <FormLabel className="text-base">
+                            Prelievo / Associazione Materie Prime
+                          </FormLabel>
+                          <FormDescription>
+                            Attiva se in questa fase di produzione l&apos;operatore deve associare o scaricare materie prime (es. Taglio Barra → BARRA).
+                          </FormDescription>
+                        </div>
+                        <FormControl>
+                          <Switch
+                            checked={enableProductionMaterials}
+                            onCheckedChange={(checked) => {
+                              setEnableProductionMaterials(checked);
+                              if (!checked) {
+                                form.setValue('allowedMaterialTypes', []);
+                              }
+                            }}
+                          />
+                        </FormControl>
+                      </FormItem>
+                    )}
+                    {(isPreparationPhase(form.watch('type'), settings?.phaseTypes) ||
+                      (resolvePhaseMacroArea(form.watch('type'), settings?.phaseTypes) === 'PRODUZIONE' &&
+                        enableProductionMaterials)) && (
                         <FormField
                             control={form.control}
                             name="allowedMaterialTypes"
@@ -492,7 +521,7 @@ export default function WorkPhaseManagementClientPage() {
                                     <div className="mb-4">
                                         <FormLabel>Tipi di Materiale Ammessi</FormLabel>
                                         <FormDescription>
-                                            Seleziona quali tipi di materiale sono permessi per questa fase di preparazione.
+                                            Seleziona quali tipi di materiale possono essere associati ed estinti in questa fase.
                                         </FormDescription>
                                     </div>
                                     <div className="grid grid-cols-2 gap-2 rounded-lg border p-4">
@@ -530,60 +559,84 @@ export default function WorkPhaseManagementClientPage() {
                             )}
                         />
                     )}
-                    {resolvePhaseMacroArea(form.watch('type'), settings?.phaseTypes) !== 'ESTERNA' && (
-                    <FormField
-                      control={form.control}
-                      name="departmentCodes"
-                      render={() => (
-                        <FormItem>
-                          <div className="mb-4">
-                            <FormLabel>Reparti di Competenza</FormLabel>
-                            <FormDescription>
-                              Seleziona uno o più reparti per questa fase.
-                            </FormDescription>
-                          </div>
-                          <div className="grid grid-cols-2 gap-2 rounded-lg border p-4">
-                            {departments
-                              .filter((d: Department) => {
-                                const macroArea = resolvePhaseMacroArea(form.watch('type'), settings?.phaseTypes);
-                                if (macroArea === 'ESTERNA') return false;
-                                return d.macroAreas?.includes(macroArea);
-                              })
-                              .map((dept: Department) => (
-                                <FormField
-                                  key={dept.id}
-                                  control={form.control}
-                                  name="departmentCodes"
-                                  render={({ field }) => (
-                                    <FormItem
-                                      key={dept.id}
-                                      className="flex flex-row items-center space-x-3 space-y-0"
-                                    >
-                                      <FormControl>
-                                        <Checkbox
-                                          checked={field.value?.includes(dept.code)}
-                                          onCheckedChange={(checked) => {
-                                            const currentValue = field.value || [];
-                                            const newValue = checked
-                                              ? [...currentValue, dept.code]
-                                              : currentValue.filter((value) => value !== dept.code);
-                                            field.onChange(newValue);
-                                          }}
-                                        />
-                                      </FormControl>
-                                      <FormLabel className="font-normal text-sm">
-                                        {dept.name}
-                                      </FormLabel>
-                                    </FormItem>
-                                  )}
+                    {resolvePhaseMacroArea(form.watch('type'), settings?.phaseTypes) !== 'ESTERNA' && (() => {
+                      const activeMacroArea = resolvePhaseMacroArea(form.watch('type'), settings?.phaseTypes) as MacroArea;
+                      const recommendedDepts = departments.filter((d: Department) =>
+                        d.macroAreas?.includes(activeMacroArea)
+                      );
+                      const otherDepts = departments.filter(
+                        (d: Department) => !d.macroAreas?.includes(activeMacroArea)
+                      );
+                      const renderDeptCheckbox = (dept: Department) => (
+                        <FormField
+                          key={dept.id}
+                          control={form.control}
+                          name="departmentCodes"
+                          render={({ field }) => (
+                            <FormItem
+                              key={dept.id}
+                              className="flex flex-row items-center space-x-3 space-y-0"
+                            >
+                              <FormControl>
+                                <Checkbox
+                                  checked={field.value?.includes(dept.code)}
+                                  onCheckedChange={(checked) => {
+                                    const currentValue = field.value || [];
+                                    const newValue = checked
+                                      ? [...currentValue, dept.code]
+                                      : currentValue.filter((value) => value !== dept.code);
+                                    field.onChange(newValue);
+                                  }}
                                 />
-                              ))}
-                          </div>
-                          <FormMessage />
-                        </FormItem>
-                      )}
-                    />
-                    )}
+                              </FormControl>
+                              <FormLabel className="font-normal text-sm">
+                                {dept.name}
+                              </FormLabel>
+                            </FormItem>
+                          )}
+                        />
+                      );
+
+                      return (
+                        <FormField
+                          control={form.control}
+                          name="departmentCodes"
+                          render={() => (
+                            <FormItem>
+                              <div className="mb-3">
+                                <FormLabel>Reparti di Competenza</FormLabel>
+                                <FormDescription>
+                                  Seleziona uno o più reparti abilitati ad eseguire questa fase (es. anche reparti cross-funzionali).
+                                </FormDescription>
+                              </div>
+                              <div className="rounded-lg border p-4 space-y-4">
+                                {recommendedDepts.length > 0 && (
+                                  <div className="space-y-2">
+                                    <div className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                                      Consigliati per questa macro-area
+                                    </div>
+                                    <div className="grid grid-cols-2 gap-2">
+                                      {recommendedDepts.map(renderDeptCheckbox)}
+                                    </div>
+                                  </div>
+                                )}
+                                {otherDepts.length > 0 && (
+                                  <div className={recommendedDepts.length > 0 ? "space-y-2 pt-2 border-t" : "space-y-2"}>
+                                    <div className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                                      Altri reparti abilitabili
+                                    </div>
+                                    <div className="grid grid-cols-2 gap-2">
+                                      {otherDepts.map(renderDeptCheckbox)}
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                              <FormMessage />
+                            </FormItem>
+                          )}
+                        />
+                      );
+                    })()}
                     <DialogFooter>
                     <Button type="button" variant="outline" onClick={handleCloseDialog} disabled={isPending}>Annulla</Button>
                     <Button type="submit" disabled={isPending}>

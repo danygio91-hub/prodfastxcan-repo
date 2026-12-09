@@ -3,6 +3,67 @@ import { DEFAULT_GLOBAL_SETTINGS, type GlobalSettings } from './settings-types';
 
 export type PhaseMacroArea = 'PREPARAZIONE' | 'PRODUZIONE' | 'QLTY_PACK' | 'ESTERNA';
 
+/**
+ * Cluster unico logistico MAG (bidirezionale / simmetrico).
+ * Tutti i codici storici e le etichette equivalenti convergono nello stesso cluster operativo.
+ */
+export const MAG_CLUSTER_DEPARTMENTS = [
+  'MAG',
+  'MAGAZZINO',
+  'QLTY',
+  'QUALITA',
+  'QUALITÀ',
+  'COLLAUDO',
+  'SUPPORT',
+  'PACK',
+  'IMBALLO',
+  'QLTY_PACK',
+] as const;
+
+const MAG_CLUSTER_TRIGGER_SET = new Set<string>([
+  ...MAG_CLUSTER_DEPARTMENTS,
+  'MAGAZZINIERE',
+]);
+
+function normalizeRepartiInput(reparti?: string[] | string | null): string[] {
+  if (Array.isArray(reparti)) return reparti;
+  if (typeof reparti === 'string' && reparti.trim() !== '') return [reparti];
+  return [];
+}
+
+/**
+ * Espande i reparti in modo simmetrico e case-insensitive rispetto al cluster logistico MAG.
+ */
+export function expandOperatorDepartments(reparti?: string[] | string | null): string[] {
+  const rawList = normalizeRepartiInput(reparti);
+  const expanded = new Set<string>();
+
+  for (const r of rawList) {
+    const clean = String(r ?? '').trim();
+    if (!clean) continue;
+
+    expanded.add(clean);
+    const upper = clean.toUpperCase();
+    expanded.add(upper);
+
+    if (MAG_CLUSTER_TRIGGER_SET.has(upper)) {
+      for (const token of MAG_CLUSTER_DEPARTMENTS) {
+        expanded.add(token);
+      }
+    }
+  }
+
+  return Array.from(expanded);
+}
+
+/**
+ * Verifica se un operatore o una fase appartiene al cluster logistico MAG.
+ */
+export function hasLogisticsDepartment(reparti?: string[] | string | null): boolean {
+  const expanded = expandOperatorDepartments(reparti);
+  return expanded.some((r) => MAG_CLUSTER_TRIGGER_SET.has(String(r ?? '').trim().toUpperCase()));
+}
+
 export type PhaseTypeConfig = {
   id: string;
   label?: string;
@@ -136,6 +197,36 @@ export function isExternalPhase(
   const matched = findPhaseTypeConfig(phaseType, phaseTypes);
   if (matched?.isExternalRouting) return true;
   return resolvePhaseMacroArea(phaseType, phaseTypes) === 'ESTERNA';
+}
+
+/**
+ * FASE 127-BIS: Restituisce `true` se la fase supporta l'associazione/prelievo di materie prime
+ * (qualsiasi fase di PREPARAZIONE oppure una fase di altro tipo — es. PRODUZIONE come Taglio Barra —
+ * configurata con `allowedMaterialTypes` non vuoto).
+ */
+export function phaseSupportsMaterialAssociation(
+  phase?: Pick<JobPhase, 'type' | 'allowedMaterialTypes'> | null,
+  phaseTypes?: ReadonlyArray<PhaseTypeConfig> | null
+): boolean {
+  if (!phase) return false;
+  if (isPreparationPhase(phase.type, phaseTypes)) return true;
+  return Array.isArray(phase.allowedMaterialTypes) && phase.allowedMaterialTypes.length > 0;
+}
+
+/**
+ * FASE 127-BIS: Cintura di sicurezza per proiezione e calcolo ore MAG:
+ * restituisce `true` se la fase non ha reparti espliciti (retrocompatibilità storica)
+ * oppure include almeno un reparto del cluster logistico MAG (inclusi casi misti es. MAG + CP/CG/BF),
+ * escludendo categoricamente fasi assegnate esclusivamente a reparti produttivi.
+ */
+export function isPhaseAssignedToMag(
+  phase?: Pick<JobPhase, 'departmentCodes'> | null
+): boolean {
+  if (!phase) return false;
+  if (!Array.isArray(phase.departmentCodes) || phase.departmentCodes.length === 0) {
+    return true;
+  }
+  return hasLogisticsDepartment(phase.departmentCodes);
 }
 
 /**
@@ -333,3 +424,4 @@ export function checkPhaseCompletionEligibility(
 
   return { canComplete: false, blockingPhase: prev };
 }
+

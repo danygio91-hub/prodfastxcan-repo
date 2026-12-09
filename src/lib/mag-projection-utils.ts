@@ -2,6 +2,7 @@ import { getISOWeek, getISOWeekYear } from 'date-fns';
 import type { Article, Department, JobOrder, JobPhase, OverallStatus } from '@/types';
 import {
   isFinishingPhase,
+  isPhaseAssignedToMag,
   isPreparationPhase,
   isProductionPhase,
   resolveDepartmentDependsOnPreparation,
@@ -127,8 +128,12 @@ export function getMagPrepStageInfo(
   now: Date = new Date()
 ): MagPrepStageInfo {
   const allPhases = job.phases || [];
-  const prepPhases = allPhases.filter((p) => isPreparationPhase(p.type, phaseTypes));
-  const finishingPhases = allPhases.filter((p) => isFinishingPhase(p.type, phaseTypes));
+  const prepPhases = allPhases.filter(
+    (p) => isPreparationPhase(p.type, phaseTypes) && isPhaseAssignedToMag(p)
+  );
+  const finishingPhases = allPhases.filter(
+    (p) => isFinishingPhase(p.type, phaseTypes) && isPhaseAssignedToMag(p)
+  );
 
   const hasPrepPhases = prepPhases.length > 0;
   const isNativeMagNoFinishing = getJobDepartmentGroup(job) === 'MAG' && finishingPhases.length === 0;
@@ -216,7 +221,9 @@ export function getMagFinishingStageInfo(
   now: Date = new Date()
 ): MagFinishingStageInfo {
   const allPhases = job.phases || [];
-  const finishingPhases = allPhases.filter((p) => isFinishingPhase(p.type, phaseTypes));
+  const finishingPhases = allPhases.filter(
+    (p) => isFinishingPhase(p.type, phaseTypes) && isPhaseAssignedToMag(p)
+  );
   const derivedStatus = getDerivedJobStatus(job, phaseTypes);
   const isShippedOrClosed = isJobExplicitlyShippedOrClosed(job, derivedStatus);
 
