@@ -53,7 +53,8 @@ import {
   Target,
   Split,
   ChevronDown,
-  Users
+  Users,
+  FastForward
 } from 'lucide-react';
 import { format, startOfISOWeek, endOfISOWeek, getISOWeek, getISOWeekYear, addWeeks, subWeeks } from 'date-fns';
 import { it } from 'date-fns/locale';
@@ -163,6 +164,28 @@ import { EditStandardJobModal } from '@/components/mrp/EditStandardJobModal';
 import { ContoLavoroModal } from '@/components/mrp/ContoLavoroModal';
 import { QuickArticleEditDrawer } from '@/components/mrp/QuickArticleEditDrawer';
 import { WeeklyCapacityDrawer } from '@/components/admin/WeeklyCapacityDrawer';
+import { MagProgrammingHeader } from '@/components/admin/MagProgrammingHeader';
+import { useAuth } from '@/components/auth/AuthProvider';
+import { syncJobOrderDates } from '@/app/admin/data-management/actions';
+import { forceFinishProduction } from '@/app/admin/production-console/actions';
+import {
+  computeMagDashboardSummary,
+  countActiveMagJobs,
+  getMagFinishingStageInfo,
+  getMagPrepStageInfo,
+  getProductionHandoffBadge,
+  type MagFilterOption,
+  type MagFinishingStageInfo,
+  type MagPrepStageInfo,
+  type MagSubView,
+  type ProductionHandoffBadge,
+} from '@/lib/mag-projection-utils';
+import {
+  isFinishingPhase,
+  isPreparationPhase,
+  isProductionPhase,
+  type PhaseTypeConfig,
+} from '@/lib/phase-utils';
 import { SplitJobDialog } from '@/components/mrp/SplitJobDialog';
 import { ConfirmOdlDialog } from '@/components/mrp/ConfirmOdlDialog';
 import { EditJobNoteDialog } from '@/components/mrp/EditJobNoteDialog';
@@ -695,6 +718,120 @@ const InlineDeliveryDateCell = React.memo(function InlineDeliveryDateCell({
   );
 });
 
+interface InlinePrepDateCellProps {
+  job: JobOrder;
+  prepInfo: MagPrepStageInfo;
+  onSavePrepDate: (job: JobOrder, isoFormatted: string, parsedDate?: Date) => Promise<void> | void;
+}
+
+const InlinePrepDateCell = React.memo(function InlinePrepDateCell({
+  job,
+  prepInfo,
+  onSavePrepDate,
+}: InlinePrepDateCellProps) {
+  const { toast } = useToast();
+  const initialDisplay = formatDateForDisplay(job.dataFinePreparazione);
+  const [localText, setLocalText] = useState<string>(initialDisplay);
+  const isSubmittingRef = useRef(false);
+
+  useEffect(() => {
+    setLocalText(formatDateForDisplay(job.dataFinePreparazione));
+  }, [job.dataFinePreparazione]);
+
+  const deliveryShort = useMemo(() => {
+    if (!job.dataConsegnaFinale) return '';
+    const d = parseRobustDate(job.dataConsegnaFinale);
+    return d && !isNaN(d.getTime()) ? format(d, 'dd/MM') : '';
+  }, [job.dataConsegnaFinale]);
+
+  const handleCommit = async () => {
+    if (isSubmittingRef.current) return;
+    isSubmittingRef.current = true;
+    try {
+      const trimmed = localText.trim();
+      const originalFormatted = formatDateForDisplay(job.dataFinePreparazione);
+      if (trimmed === originalFormatted) return;
+
+      if (!trimmed) {
+        if (!job.dataFinePreparazione) {
+          setLocalText('');
+          return;
+        }
+        await onSavePrepDate(job, '');
+        return;
+      }
+
+      const { committedDate } = commitDateInputMask(trimmed);
+      const parsed = committedDate || parseRobustDate(trimmed);
+      if (!parsed || isNaN(parsed.getTime())) {
+        toast({
+          variant: "destructive",
+          title: "Formato Data Errato",
+          description: `Inserisci la data in formato GG/MM/AAAA (es. 04/12/2026).`,
+        });
+        setLocalText(originalFormatted);
+        return;
+      }
+
+      const isoFormatted = format(parsed, 'yyyy-MM-dd');
+      if (isoFormatted === job.dataFinePreparazione) {
+        setLocalText(format(parsed, 'dd/MM/yyyy'));
+        return;
+      }
+
+      setLocalText(format(parsed, 'dd/MM/yyyy'));
+      await onSavePrepDate(job, isoFormatted, parsed);
+    } finally {
+      isSubmittingRef.current = false;
+    }
+  };
+
+  return (
+    <div className="flex flex-col items-center gap-0.5">
+      <input
+        type="text"
+        inputMode="numeric"
+        maxLength={10}
+        value={localText}
+        placeholder="GG/MM/AAAA"
+        onFocus={(e) => e.currentTarget.select()}
+        onChange={(e) => setLocalText(formatToDateInputMask(e.target.value))}
+        onBlur={handleCommit}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            e.currentTarget.blur();
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            setLocalText(formatDateForDisplay(job.dataFinePreparazione));
+            e.currentTarget.blur();
+          }
+        }}
+        className={cn(
+          "h-6 text-[11px] font-mono font-semibold text-center px-1 py-0 w-full rounded border transition-colors",
+          "hover:border-primary/50 focus:border-primary focus:ring-1 focus:ring-primary",
+          prepInfo.isMissingPrepDate
+            ? "border-dashed border-amber-500/70 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+            : "border-border bg-background text-foreground"
+        )}
+        title="Data Fine Preparazione (Magazzino): aggiorna il secchiello MAG senza alterare i reparti CP/CG/BF"
+      />
+      <div className="flex items-center justify-center gap-1 flex-wrap leading-none">
+        {prepInfo.isMissingPrepDate && (
+          <span className="text-[9px] font-semibold px-1 py-0 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30">
+            Prep. mancante
+          </span>
+        )}
+        {deliveryShort && (
+          <span className="text-[9px] font-mono text-muted-foreground">
+            Cons: {deliveryShort}
+          </span>
+        )}
+      </div>
+    </div>
+  );
+});
+
 interface InlineOdlCellProps {
   job: JobOrder;
   onSaveOdl: (job: JobOrder, newOdl: string) => Promise<boolean | void> | void;
@@ -888,35 +1025,79 @@ function getPhaseStatusConfig(status?: JobPhase['status']) {
 interface JobPhasesProgressCellProps {
   job: JobOrder;
   article?: Article;
+  isMagTab?: boolean;
+  magSubView?: MagSubView;
+  magPrepInfo?: MagPrepStageInfo;
+  magFinishingInfo?: MagFinishingStageInfo;
+  handoffBadge?: ProductionHandoffBadge | null;
+  phaseTypes?: ReadonlyArray<PhaseTypeConfig> | null;
 }
 
 const JobPhasesProgressCell = React.memo(function JobPhasesProgressCell({
   job,
   article,
+  isMagTab = false,
+  magSubView,
+  magPrepInfo,
+  magFinishingInfo,
+  handoffBadge,
+  phaseTypes,
 }: JobPhasesProgressCellProps) {
   const phases = job.phases || [];
-
-  if (phases.length === 0) {
-    return (
-      <div className="flex items-center justify-center text-muted-foreground/40 text-[11px] font-mono select-none">
-        <span title="Nessuna fase operativa configurata">-</span>
-      </div>
-    );
-  }
 
   const sortedPhases = useMemo(() => {
     return [...phases].sort((a, b) => (a.sequence ?? 0) - (b.sequence ?? 0));
   }, [phases]);
 
-  const total = sortedPhases.length;
-  const completed = sortedPhases.filter((p) => p.status === 'completed').length;
-  const skipped = sortedPhases.filter((p) => p.status === 'skipped').length;
-  const inProgress = sortedPhases.filter(
+  const targetPhasesForCounter = useMemo(() => {
+    if (isMagTab && magSubView === 'PREP') {
+      const prepOnly = sortedPhases.filter((p) => isPreparationPhase(p.type, phaseTypes));
+      if (prepOnly.length > 0) return prepOnly;
+    }
+    if (isMagTab && magSubView === 'FINISHING') {
+      const finOnly = sortedPhases.filter((p) => isFinishingPhase(p.type, phaseTypes));
+      if (finOnly.length > 0) return finOnly;
+    }
+    return sortedPhases;
+  }, [isMagTab, magSubView, sortedPhases, phaseTypes]);
+
+  const handoffPill = !isMagTab && handoffBadge ? (
+    <span
+      title={handoffBadge.tooltip}
+      className={cn(
+        "mt-1 inline-flex items-center justify-center px-1.5 py-0 rounded text-[9px] font-bold border whitespace-nowrap",
+        handoffBadge.tone === 'amber' && "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/40",
+        handoffBadge.tone === 'emerald' && "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/40",
+        handoffBadge.tone === 'cyan' && "bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border-cyan-500/40"
+      )}
+    >
+      {handoffBadge.label}
+    </span>
+  ) : null;
+
+  if (phases.length === 0) {
+    return (
+      <div className="flex flex-col items-center justify-center text-muted-foreground/40 text-[11px] font-mono select-none">
+        <span title="Nessuna fase operativa configurata">-</span>
+        {handoffPill}
+      </div>
+    );
+  }
+
+  const total = targetPhasesForCounter.length;
+  const completed = targetPhasesForCounter.filter((p) => p.status === 'completed').length;
+  const skipped = targetPhasesForCounter.filter((p) => p.status === 'skipped').length;
+  const inProgress = targetPhasesForCounter.filter(
     (p) => p.status === 'in-progress' || (p.status as any) === 'in_progress'
   ).length;
-  const paused = sortedPhases.filter((p) => p.status === 'paused').length;
-  const pct = Math.round(((completed + skipped) / total) * 100);
+  const paused = targetPhasesForCounter.filter((p) => p.status === 'paused').length;
+  const pct = total > 0 ? Math.round(((completed + skipped) / total) * 100) : 0;
   const isAllDone = completed + skipped === total && total > 0;
+  const counterSuffix = isMagTab && magSubView === 'PREP' && (magPrepInfo?.hasPrepPhases ?? false)
+    ? ' Prep'
+    : isMagTab && magSubView === 'FINISHING' && (magFinishingInfo?.hasFinishingPhases ?? false)
+      ? ' Q/P'
+      : '';
 
   return (
     <Popover>
@@ -941,7 +1122,7 @@ const JobPhasesProgressCell = React.memo(function JobPhasesProgressCell({
               {isAllDone && (
                 <CheckCircle2 className="h-2.5 w-2.5 text-emerald-500 shrink-0" />
               )}
-              <span>{completed}/{total}</span>
+              <span>{completed}/{total}{counterSuffix}</span>
             </span>
             <span
               className={cn(
@@ -977,6 +1158,12 @@ const JobPhasesProgressCell = React.memo(function JobPhasesProgressCell({
               style={{ width: `${Math.max(pct, pct > 0 ? 5 : 0)}%` }}
             />
           </div>
+          {isMagTab && magSubView === 'PREP' && (magPrepInfo?.openIndependentPrepCount || 0) > 0 && (
+            <span className="mt-1 inline-flex items-center px-1 py-0 rounded text-[9px] font-bold bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30">
+              +{magPrepInfo!.openIndependentPrepCount} Indip.
+            </span>
+          )}
+          {handoffPill}
         </button>
       </PopoverTrigger>
 
@@ -1074,7 +1261,11 @@ const JobPhasesProgressCell = React.memo(function JobPhasesProgressCell({
                     </span>
                     {phase.type && (
                       <span className="text-[9px] font-mono uppercase px-1 py-0 rounded bg-muted/60 text-muted-foreground shrink-0">
-                        {phase.type === 'preparation' ? 'Prep' : 'Prod'}
+                        {isPreparationPhase(phase.type, phaseTypes)
+                          ? 'Prep'
+                          : isFinishingPhase(phase.type, phaseTypes)
+                            ? 'Qlty/Pack'
+                            : 'Prod'}
                       </span>
                     )}
                   </div>
@@ -1154,6 +1345,13 @@ interface JobTableRowProps {
   onOpenArticleQuickEdit: (articleCode: string) => void;
   onOpenNoteModal: (job: JobOrder) => void;
   article?: Article;
+  isMagTab?: boolean;
+  magSubView?: MagSubView;
+  departments?: Department[];
+  phaseTypes?: ReadonlyArray<PhaseTypeConfig> | null;
+  todayRefDate?: Date;
+  onSavePrepDate?: (job: JobOrder, isoFormatted: string, parsedDate?: Date) => Promise<void> | void;
+  onForceFinishFromMag?: (job: JobOrder) => Promise<void> | void;
 }
 
 const JobTableRow = React.memo(function JobTableRow({
@@ -1182,6 +1380,13 @@ const JobTableRow = React.memo(function JobTableRow({
   onOpenArticleQuickEdit,
   onOpenNoteModal,
   article,
+  isMagTab = false,
+  magSubView = 'PREP',
+  departments = [],
+  phaseTypes = null,
+  todayRefDate,
+  onSavePrepDate,
+  onForceFinishFromMag,
 }: JobTableRowProps) {
   const hours = calculateJobHours(job, article);
   const timeReliability = getTimeReliabilityStatus(job, article);
@@ -1207,10 +1412,23 @@ const JobTableRow = React.memo(function JobTableRow({
     Boolean(job.workCycleId && job.workCycleId.trim()) ||
     Boolean(article?.workCycleId && article.workCycleId.trim());
   const isStartBlocked = isDeliveryDateMissing || !hasWorkCycle;
-  const effectiveWeekInfo = getJobEffectiveWeek(job);
+  const effectiveWeekInfo = getJobEffectiveWeek(job, todayRefDate);
   const hasExternalized = Boolean(job.externalizedMaterials && job.externalizedMaterials.length > 0);
   const isFinished = currentStatus === 'Completato Prod.' || currentStatus === 'Spedito';
   const canResyncBom = isJobEligibleForBomResync(job);
+
+  const magPrepInfo = useMemo(
+    () => (isMagTab && magSubView === 'PREP' ? getMagPrepStageInfo(job, phaseTypes, todayRefDate) : undefined),
+    [isMagTab, magSubView, job, phaseTypes, todayRefDate]
+  );
+  const magFinishingInfo = useMemo(
+    () => (isMagTab && magSubView === 'FINISHING' ? getMagFinishingStageInfo(job, phaseTypes, todayRefDate) : undefined),
+    [isMagTab, magSubView, job, phaseTypes, todayRefDate]
+  );
+  const handoffBadge = useMemo(
+    () => (!isMagTab ? getProductionHandoffBadge(job, departments, phaseTypes) : null),
+    [isMagTab, job, departments, phaseTypes]
+  );
 
   return (
     <tr
@@ -1381,43 +1599,49 @@ const JobTableRow = React.memo(function JobTableRow({
         {(job.qta || 0).toLocaleString('it-IT')}
       </td>
 
-      {/* 6. ORE PREV. (FASE 69: Color-Coding Affidabilità Tempi) */}
-      <td className="py-1.5 px-2 text-right align-middle font-mono text-[11px]">
-        {timeReliability === 'MISSING' ? (
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <div
-                className={cn("inline-flex items-center justify-end gap-1 font-bold cursor-help", reliabilityMeta.colorClass)}
-                title={reliabilityMeta.title}
-              >
-                <AlertTriangle className="h-3 w-3 text-red-500 shrink-0 animate-pulse" />
-                <span>0.0 h</span>
-              </div>
-            </TooltipTrigger>
-            <TooltipContent side="top" className="text-xs">
-              {reliabilityMeta.tooltipText}
-            </TooltipContent>
-          </Tooltip>
-        ) : (
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <span
-                className={cn("font-semibold cursor-help transition-colors", reliabilityMeta.colorClass)}
-                title={reliabilityMeta.title}
-              >
-                {hours.toFixed(1)} h
-              </span>
-            </TooltipTrigger>
-            <TooltipContent side="top" className="text-xs">
-              {reliabilityMeta.tooltipText}
-            </TooltipContent>
-          </Tooltip>
-        )}
-      </td>
+      {/* 6. ORE PREV. (Nascosta nel tab MAG in attesa di tempi storici dedicati) */}
+      {!isMagTab && (
+        <td className="py-1.5 px-2 text-right align-middle font-mono text-[11px]">
+          {timeReliability === 'MISSING' ? (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <div
+                  className={cn("inline-flex items-center justify-end gap-1 font-bold cursor-help", reliabilityMeta.colorClass)}
+                  title={reliabilityMeta.title}
+                >
+                  <AlertTriangle className="h-3 w-3 text-red-500 shrink-0 animate-pulse" />
+                  <span>0.0 h</span>
+                </div>
+              </TooltipTrigger>
+              <TooltipContent side="top" className="text-xs">
+                {reliabilityMeta.tooltipText}
+              </TooltipContent>
+            </Tooltip>
+          ) : (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <span
+                  className={cn("font-semibold cursor-help transition-colors", reliabilityMeta.colorClass)}
+                  title={reliabilityMeta.title}
+                >
+                  {hours.toFixed(1)} h
+                </span>
+              </TooltipTrigger>
+              <TooltipContent side="top" className="text-xs">
+                {reliabilityMeta.tooltipText}
+              </TooltipContent>
+            </Tooltip>
+          )}
+        </td>
+      )}
 
-      {/* 7. DATA CONS. (Isolamento Stato Locale & Salvataggio Differito) */}
+      {/* 7. DATA CONS. / DATA FINE PREP. (in MAG -> Preparazione editabile in sicurezza) */}
       <td className="py-1 px-1.5 text-center align-middle">
-        <InlineDeliveryDateCell job={job} onSaveDeliveryDate={onSaveDeliveryDate} />
+        {isMagTab && magSubView === 'PREP' && magPrepInfo && onSavePrepDate ? (
+          <InlinePrepDateCell job={job} prepInfo={magPrepInfo} onSavePrepDate={onSavePrepDate} />
+        ) : (
+          <InlineDeliveryDateCell job={job} onSaveDeliveryDate={onSaveDeliveryDate} />
+        )}
       </td>
 
       {/* 8. N° ODL (Isolamento Stato Locale) */}
@@ -1465,82 +1689,162 @@ const JobTableRow = React.memo(function JobTableRow({
         </div>
       </td>
 
-      {/* 10. SETTIMANA ASSEGNATA */}
+      {/* 10. SETTIMANA ASSEGNATA (In MAG -> PREP mostra il secchiello Fine Prep. senza toccare CP/CG/BF) */}
       <td className="py-1 px-1.5 text-center align-middle">
-        <div className="flex flex-col items-center gap-0.5">
-          <Select
-            value={currentJobWeekVal}
-            onValueChange={(newWeekVal) => {
-              onAssignJobWeek(job, newWeekVal);
-            }}
-          >
-            <SelectTrigger className="h-6 text-[11px] font-mono py-0 px-1.5 w-full justify-between">
-              <SelectValue placeholder="Settimana" />
-            </SelectTrigger>
-            <SelectContent>
-              {weekOptions.map((opt) => (
-                <SelectItem key={opt.value} value={opt.value} className="text-xs font-mono">
-                  {opt.shortLabel}
-                </SelectItem>
-              ))}
-              {!matchedOpt && weekInfo && (
-                <SelectItem value={currentJobWeekVal} className="text-xs font-mono">
-                  Sett. {weekInfo.week} / {weekInfo.year}
-                </SelectItem>
-              )}
-              <SelectItem value="Non ass." className="text-xs font-mono">Non assegnata</SelectItem>
-            </SelectContent>
-          </Select>
-          {effectiveWeekInfo?.isRolledOver && (
-            <Badge
-              variant="outline"
-              className="text-[9px] px-1 py-0 font-bold bg-amber-500/15 text-amber-700 dark:text-amber-400 border-amber-500/30 whitespace-nowrap"
-              title={`Roll-over: commessa in ritardo (scaduta in W${weekInfo?.week}) spostata alla Settimana Corrente W${effectiveWeekInfo.week}`}
+        {isMagTab && magSubView === 'PREP' && magPrepInfo ? (
+          <div className="flex flex-col items-center gap-0.5">
+            {magPrepInfo.plannedWeek ? (
+              <Badge
+                variant="outline"
+                className="text-[10px] font-mono px-1.5 py-0 bg-purple-500/10 text-purple-700 dark:text-purple-300 border-purple-500/30"
+                title={
+                  magPrepInfo.isMissingPrepDate
+                    ? "Fallback su settimana Data Consegna (inserire Data Fine Prep.)"
+                    : "Secchiello basato su Data Fine Preparazione"
+                }
+              >
+                Sett. {magPrepInfo.plannedWeek.week}
+                {magPrepInfo.isMissingPrepDate ? '*' : ''}
+              </Badge>
+            ) : (
+              <span className="text-[10px] text-muted-foreground font-mono">Non ass.</span>
+            )}
+            {magPrepInfo.effectiveWeek?.isRolledOver && (
+              <Badge
+                variant="outline"
+                className="text-[9px] px-1 py-0 font-bold bg-amber-500/15 text-amber-700 dark:text-amber-400 border-amber-500/30 whitespace-nowrap"
+                title={`Roll-over MAG Prep: preparazione scaduta (Sett. ${magPrepInfo.plannedWeek?.week}) spostata alla Settimana Corrente W${magPrepInfo.effectiveWeek.week}`}
+              >
+                Roll-over W{magPrepInfo.effectiveWeek.week}
+              </Badge>
+            )}
+          </div>
+        ) : (
+          <div className="flex flex-col items-center gap-0.5">
+            <Select
+              value={currentJobWeekVal}
+              onValueChange={(newWeekVal) => {
+                onAssignJobWeek(job, newWeekVal);
+              }}
             >
-              Roll-over W{effectiveWeekInfo.week}
-            </Badge>
-          )}
-        </div>
+              <SelectTrigger className="h-6 text-[11px] font-mono py-0 px-1.5 w-full justify-between">
+                <SelectValue placeholder="Settimana" />
+              </SelectTrigger>
+              <SelectContent>
+                {weekOptions.map((opt) => (
+                  <SelectItem key={opt.value} value={opt.value} className="text-xs font-mono">
+                    {opt.shortLabel}
+                  </SelectItem>
+                ))}
+                {!matchedOpt && weekInfo && (
+                  <SelectItem value={currentJobWeekVal} className="text-xs font-mono">
+                    Sett. {weekInfo.week} / {weekInfo.year}
+                  </SelectItem>
+                )}
+                <SelectItem value="Non ass." className="text-xs font-mono">Non assegnata</SelectItem>
+              </SelectContent>
+            </Select>
+            {(isMagTab && magSubView === 'FINISHING' ? magFinishingInfo?.effectiveWeek?.isRolledOver : effectiveWeekInfo?.isRolledOver) && (
+              <Badge
+                variant="outline"
+                className="text-[9px] px-1 py-0 font-bold bg-amber-500/15 text-amber-700 dark:text-amber-400 border-amber-500/30 whitespace-nowrap"
+                title={`Roll-over: commessa in ritardo (scaduta in W${weekInfo?.week}) spostata alla Settimana Corrente W${(isMagTab && magSubView === 'FINISHING' ? magFinishingInfo?.effectiveWeek?.week : effectiveWeekInfo?.week)}`}
+              >
+                Roll-over W{isMagTab && magSubView === 'FINISHING' ? magFinishingInfo?.effectiveWeek?.week : effectiveWeekInfo?.week}
+              </Badge>
+            )}
+          </div>
+        )}
       </td>
 
-      {/* 11. STATO COMMESSA */}
+      {/* 11. STATO COMMESSA (In MAG mostra badge dedicato Preparazione / Finitura) */}
       <td className="py-1 px-1.5 text-center align-middle">
-        <Select
-          value={currentStatus}
-          onValueChange={(val: JobStatusOption) => onStatusChange(job, val)}
-        >
-          <SelectTrigger className={cn(
-            "h-6 text-[11px] font-semibold py-0 px-1.5 w-full justify-between rounded border cursor-pointer opacity-100",
-            isDeliveryDateMissing && currentStatus === 'Pianificata' && "border-dashed border-red-500/50 bg-red-50/10 text-red-600 dark:text-red-400",
-            currentStatus === 'Pianificata' && !isDeliveryDateMissing && "bg-blue-500/10 text-blue-600 dark:text-blue-400 border-blue-500/30",
-            currentStatus === 'In Produzione' && "bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30 font-bold",
-            currentStatus === 'Completato Prod.' && "bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border-emerald-500/50 font-bold shadow-2xs",
-            currentStatus === 'Spedito' && "bg-purple-500/20 text-purple-700 dark:text-purple-300 border-purple-500/50 font-bold shadow-2xs"
-          )}
-            title={isDeliveryDateMissing && currentStatus === 'Pianificata' ? "Inserire Data di Consegna per sbloccare l'avanzamento" : undefined}
+        {isMagTab && magSubView === 'PREP' && magPrepInfo ? (
+          <div className="flex flex-col items-center gap-0.5">
+            <span
+              className={cn(
+                "inline-flex items-center px-2 py-0.5 rounded text-[10px] font-bold border whitespace-nowrap",
+                magPrepInfo.prepStatus === 'DA_PREPARARE' && "bg-slate-500/10 text-slate-700 dark:text-slate-300 border-slate-500/30",
+                magPrepInfo.prepStatus === 'IN_PREPARAZIONE' && "bg-blue-500/15 text-blue-700 dark:text-blue-300 border-blue-500/40",
+                magPrepInfo.prepStatus === 'PREP_PARZIALE_INDIP' && "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/40",
+                magPrepInfo.prepStatus === 'PREPARATA' && "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/40"
+              )}
+              title={
+                magPrepInfo.prepStatus === 'PREP_PARZIALE_INDIP'
+                  ? "Preparazioni obbligatorie completate (produzione sbloccata), resta da completare una fase indipendente"
+                  : undefined
+              }
+            >
+              {magPrepInfo.prepStatus === 'DA_PREPARARE' && 'Da Preparare'}
+              {magPrepInfo.prepStatus === 'IN_PREPARAZIONE' && 'In Preparazione'}
+              {magPrepInfo.prepStatus === 'PREP_PARZIALE_INDIP' && 'Prep. Parz. (Indip.)'}
+              {magPrepInfo.prepStatus === 'PREPARATA' && 'Passata a Prod.'}
+            </span>
+          </div>
+        ) : isMagTab && magSubView === 'FINISHING' && magFinishingInfo ? (
+          <div className="flex flex-col items-center gap-0.5">
+            <span
+              className={cn(
+                "inline-flex items-center px-2 py-0.5 rounded text-[10px] font-bold border whitespace-nowrap",
+                magFinishingInfo.finishingStatus === 'PRONTA_FINITURA' && "bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border-emerald-500/50 shadow-2xs",
+                magFinishingInfo.finishingStatus === 'IN_FINITURA' && "bg-blue-500/15 text-blue-700 dark:text-blue-300 border-blue-500/40",
+                magFinishingInfo.finishingStatus === 'IN_ATTESA_PROD' && "bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/30",
+                magFinishingInfo.finishingStatus === 'COMPLETATA_SPEDITA' && "bg-purple-500/20 text-purple-700 dark:text-purple-300 border-purple-500/50"
+              )}
+            >
+              {magFinishingInfo.finishingStatus === 'PRONTA_FINITURA' && 'Pronta per Finitura'}
+              {magFinishingInfo.finishingStatus === 'IN_FINITURA' && 'In Finitura'}
+              {magFinishingInfo.finishingStatus === 'IN_ATTESA_PROD' && 'In Attesa Prod.'}
+              {magFinishingInfo.finishingStatus === 'COMPLETATA_SPEDITA' && (currentStatus === 'Spedito' ? 'Spedito' : 'Completata')}
+            </span>
+          </div>
+        ) : (
+          <Select
+            value={currentStatus}
+            onValueChange={(val: JobStatusOption) => onStatusChange(job, val)}
           >
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="Pianificata" className="text-xs font-medium text-blue-600 cursor-pointer">
-              Pianificata
-            </SelectItem>
-            <SelectItem value="In Produzione" disabled={isDeliveryDateMissing} className="text-xs font-bold text-amber-600 cursor-pointer">
-              In Produzione
-            </SelectItem>
-            <SelectItem value="Completato Prod." disabled={isDeliveryDateMissing} className="text-xs font-bold text-emerald-600 cursor-pointer">
-              Completato Prod.
-            </SelectItem>
-            <SelectItem value="Spedito" disabled={isDeliveryDateMissing} className="text-xs font-medium text-purple-600 cursor-pointer">
-              Spedito
-            </SelectItem>
-          </SelectContent>
-        </Select>
+            <SelectTrigger className={cn(
+              "h-6 text-[11px] font-semibold py-0 px-1.5 w-full justify-between rounded border cursor-pointer opacity-100",
+              isDeliveryDateMissing && currentStatus === 'Pianificata' && "border-dashed border-red-500/50 bg-red-50/10 text-red-600 dark:text-red-400",
+              currentStatus === 'Pianificata' && !isDeliveryDateMissing && "bg-blue-500/10 text-blue-600 dark:text-blue-400 border-blue-500/30",
+              currentStatus === 'In Produzione' && "bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30 font-bold",
+              currentStatus === 'Completato Prod.' && "bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border-emerald-500/50 font-bold shadow-2xs",
+              currentStatus === 'Spedito' && "bg-purple-500/20 text-purple-700 dark:text-purple-300 border-purple-500/50 font-bold shadow-2xs"
+            )}
+              title={isDeliveryDateMissing && currentStatus === 'Pianificata' ? "Inserire Data di Consegna per sbloccare l'avanzamento" : undefined}
+            >
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="Pianificata" className="text-xs font-medium text-blue-600 cursor-pointer">
+                Pianificata
+              </SelectItem>
+              <SelectItem value="In Produzione" disabled={isDeliveryDateMissing} className="text-xs font-bold text-amber-600 cursor-pointer">
+                In Produzione
+              </SelectItem>
+              <SelectItem value="Completato Prod." disabled={isDeliveryDateMissing} className="text-xs font-bold text-emerald-600 cursor-pointer">
+                Completato Prod.
+              </SelectItem>
+              <SelectItem value="Spedito" disabled={isDeliveryDateMissing} className="text-xs font-medium text-purple-600 cursor-pointer">
+                Spedito
+              </SelectItem>
+            </SelectContent>
+          </Select>
+        )}
       </td>
 
       {/* 11-bis. AVANZAMENTO FASI */}
       <td className="py-1 px-1.5 text-center align-middle w-[115px]">
-        <JobPhasesProgressCell job={job} article={article} />
+        <JobPhasesProgressCell
+          job={job}
+          article={article}
+          isMagTab={isMagTab}
+          magSubView={magSubView}
+          magPrepInfo={magPrepInfo}
+          magFinishingInfo={magFinishingInfo}
+          handoffBadge={handoffBadge}
+          phaseTypes={phaseTypes}
+        />
       </td>
 
       {/* 12. AZIONI */}
@@ -1742,6 +2046,55 @@ const JobTableRow = React.memo(function JobTableRow({
             </Tooltip>
           )}
 
+          {/* FASE 126: Azioni rapide Finitura & Imballo in tab MAG */}
+          {isMagTab && magSubView === 'FINISHING' && magFinishingInfo?.finishingStatus === 'IN_ATTESA_PROD' && onForceFinishFromMag && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  disabled={Boolean(job.workGroupId)}
+                  onClick={() => onForceFinishFromMag(job)}
+                  className={cn(
+                    "h-7 w-7 text-indigo-600 hover:text-indigo-700 hover:bg-indigo-500/15 cursor-pointer transition-colors",
+                    job.workGroupId && "opacity-30 cursor-not-allowed"
+                  )}
+                >
+                  <FastForward className="h-3.5 w-3.5" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>
+                {job.workGroupId
+                  ? `Commessa nel gruppo ${job.workGroupId}: forza dalla Console Produzione`
+                  : "Forza a Finitura (completa fasi produzione e passa a Qualità/Imballo MAG)"}
+              </TooltipContent>
+            </Tooltip>
+          )}
+
+          {isMagTab && magSubView === 'FINISHING' && magFinishingInfo?.finishingStatus !== 'COMPLETATA_SPEDITA' && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  disabled={isDeliveryDateMissing}
+                  onClick={() => onStatusChange(job, 'Spedito')}
+                  className={cn(
+                    "h-7 w-7 text-purple-600 hover:text-purple-700 hover:bg-purple-500/15 cursor-pointer transition-colors",
+                    isDeliveryDateMissing && "opacity-30 cursor-not-allowed"
+                  )}
+                >
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>
+                {isDeliveryDateMissing
+                  ? "Inserire Data Consegna per segnare come Spedito"
+                  : "Segna Spedito (congela nella settimana corrente senza rollover)"}
+              </TooltipContent>
+            </Tooltip>
+          )}
+
           {/* Modifica Commessa (FASE 17: Modale Modifica Completa) */}
           <Tooltip>
             <TooltipTrigger asChild>
@@ -1849,6 +2202,7 @@ export default function ProgrammazioneClientPage({
 }: ProgrammazioneClientPageProps) {
   const { toast } = useToast();
   const router = useRouter();
+  const { user } = useAuth();
 
   // Dati Commesse
   const [jobs, setJobs] = useState<JobOrder[]>(initialJobs || []);
@@ -2601,8 +2955,11 @@ export default function ProgrammazioneClientPage({
     }
   };
 
-  // Filtro Reparto (4 Macro-Gruppi)
+  // Filtro Reparto (5 Macro-Gruppi: ALL, CP, CG, BF, MAG)
   const [selectedDept, setSelectedDept] = useState<MacroDepartmentCode>('ALL');
+  // FASE 126: Sotto-vista e filtro rapido coordinati per il tab MAGAZZINO (MAG)
+  const [magSubView, setMagSubView] = useState<MagSubView>('PREP');
+  const [magFilter, setMagFilter] = useState<MagFilterOption>('TODO');
 
   // Filtro Settimana
   const [currentDateReference, setCurrentDateReference] = useState<Date>(new Date());
@@ -3109,16 +3466,9 @@ export default function ProgrammazioneClientPage({
     }
   };
 
-  // Filtraggio Commesse Lato Client (Supporto Vista Settimana e Vista Globale)
-  const filteredJobs = useMemo(() => {
-    return jobs.filter((job) => {
-      // 1. Filtro Macro-Reparto (ALL, CP, CG, BF)
-      if (selectedDept !== 'ALL') {
-        const group = getJobDepartmentGroup(job);
-        if (group !== selectedDept) return false;
-      }
-
-      // 2. Filtro Ricerca Rapida
+  // Helper comune per filtri base non dipendenti da reparto/settimana (ricerca, stato, vista globale)
+  const matchesBaseFilters = useCallback(
+    (job: JobOrder) => {
       if (searchQuery.trim() !== '') {
         const q = searchQuery.toLowerCase().trim();
         const matchPf = (job.ordinePF || '').toLowerCase().includes(q);
@@ -3130,7 +3480,6 @@ export default function ProgrammazioneClientPage({
         }
       }
 
-      // 3. FASE 34 & FASE 57: Filtro Stato Commessa (Default: 'ALL' / Tutti gli stati)
       if (statusFilter !== 'ALL') {
         const jobStatus: string = normalizeJobStatus(job);
         const matchesSpedita = statusFilter === 'Spedita' && (jobStatus === 'Spedito' || jobStatus === 'Spedita');
@@ -3140,20 +3489,7 @@ export default function ProgrammazioneClientPage({
         }
       }
 
-      // 4. Bivio: Vista per Settimana vs Vista Globale
-      // In modalità 'settimana', tutte le commesse (incluse quelle completate/chiuse) appartenenti
-      // alla settimana selezionata rimangono visibili nella DataGrid e conteggiate nel Secchiello.
-      if (viewMode === 'settimana') {
-        if (!showAllWeeks) {
-          // FASE 16 & FASE 57: Roll-over al presente per commesse attive in ritardo e ancoraggio commesse completate
-          const effectiveWeek = getJobEffectiveWeek(job);
-          if (!effectiveWeek) return false;
-          if (effectiveWeek.week !== selectedWeekNumber || effectiveWeek.year !== selectedYear) {
-            return false;
-          }
-        }
-      } else {
-        // Vista Globale: 3 macro-tab SSoT
+      if (viewMode === 'globale') {
         const status = normalizeJobStatus(job);
         if (globalTab === 'PIANIFICATE') {
           return status === 'Pianificata';
@@ -3165,13 +3501,167 @@ export default function ProgrammazioneClientPage({
       }
 
       return true;
-    });
-  }, [jobs, selectedDept, viewMode, globalTab, showAllWeeks, selectedWeekNumber, selectedYear, searchQuery, statusFilter]);
+    },
+    [searchQuery, statusFilter, viewMode, globalTab]
+  );
 
-  // Ordinamento Risultati (FASE 71: Ordinamento Gerarchico Automatico Stato Commessa)
+  // FASE 126: Secchielli MAG coordinati (Preparazione su Data Fine Prep. / Finitura & Imballo su Data Cons.)
+  const magBuckets = useMemo(() => {
+    const phaseTypes = globalSettings?.phaseTypes;
+    const prepBucketJobs: JobOrder[] = [];
+    const finishingBucketJobs: JobOrder[] = [];
+
+    if (selectedDept !== 'MAG') {
+      return {
+        prepBucketJobs,
+        finishingBucketJobs,
+        summary: computeMagDashboardSummary([], [], phaseTypes, todayRefDate),
+      };
+    }
+
+    for (const job of jobs) {
+      if (!matchesBaseFilters(job)) continue;
+
+      const prepInfo = getMagPrepStageInfo(job, phaseTypes, todayRefDate);
+      if (prepInfo.includedInMagPrep) {
+        const matchesWeek =
+          viewMode !== 'settimana' ||
+          showAllWeeks ||
+          (prepInfo.effectiveWeek !== null &&
+            prepInfo.effectiveWeek.week === selectedWeekNumber &&
+            prepInfo.effectiveWeek.year === selectedYear);
+        if (matchesWeek) {
+          prepBucketJobs.push(job);
+        }
+      }
+
+      const finInfo = getMagFinishingStageInfo(job, phaseTypes, todayRefDate);
+      if (finInfo.includedInMagFinishing) {
+        const matchesWeek =
+          viewMode !== 'settimana' ||
+          showAllWeeks ||
+          (finInfo.effectiveWeek !== null &&
+            finInfo.effectiveWeek.week === selectedWeekNumber &&
+            finInfo.effectiveWeek.year === selectedYear);
+        if (matchesWeek) {
+          finishingBucketJobs.push(job);
+        }
+      }
+    }
+
+    return {
+      prepBucketJobs,
+      finishingBucketJobs,
+      summary: computeMagDashboardSummary(prepBucketJobs, finishingBucketJobs, phaseTypes, todayRefDate),
+    };
+  }, [
+    jobs,
+    selectedDept,
+    matchesBaseFilters,
+    globalSettings?.phaseTypes,
+    todayRefDate,
+    viewMode,
+    showAllWeeks,
+    selectedWeekNumber,
+    selectedYear,
+  ]);
+
+  // Filtraggio Commesse Lato Client (Supporto Vista Settimana, Vista Globale e Vista Coordinata MAG)
+  const filteredJobs = useMemo(() => {
+    const phaseTypes = globalSettings?.phaseTypes;
+
+    if (selectedDept === 'MAG') {
+      if (magSubView === 'PREP') {
+        return magBuckets.prepBucketJobs.filter((job) => {
+          const prepInfo = getMagPrepStageInfo(job, phaseTypes, todayRefDate);
+          if (magFilter === 'TODO') return prepInfo.prepStatus !== 'PREPARATA';
+          if (magFilter === 'READY') return prepInfo.prepStatus === 'PREPARATA';
+          return true;
+        });
+      }
+
+      return magBuckets.finishingBucketJobs.filter((job) => {
+        const finInfo = getMagFinishingStageInfo(job, phaseTypes, todayRefDate);
+        if (magFilter === 'TODO') return finInfo.finishingStatus !== 'COMPLETATA_SPEDITA';
+        if (magFilter === 'READY') return finInfo.finishingStatus === 'PRONTA_FINITURA';
+        return true;
+      });
+    }
+
+    return jobs.filter((job) => {
+      // 1. Filtro Macro-Reparto (ALL, CP, CG, BF)
+      if (selectedDept !== 'ALL') {
+        const group = getJobDepartmentGroup(job);
+        if (group !== selectedDept) return false;
+      }
+
+      if (!matchesBaseFilters(job)) {
+        return false;
+      }
+
+      // 4. Bivio: Vista per Settimana vs Vista Globale
+      if (viewMode === 'settimana') {
+        if (!showAllWeeks) {
+          // FASE 16 & FASE 57: Roll-over al presente per commesse attive in ritardo e ancoraggio commesse completate
+          const effectiveWeek = getJobEffectiveWeek(job, todayRefDate);
+          if (!effectiveWeek) return false;
+          if (effectiveWeek.week !== selectedWeekNumber || effectiveWeek.year !== selectedYear) {
+            return false;
+          }
+        }
+      }
+
+      return true;
+    });
+  }, [
+    jobs,
+    selectedDept,
+    magSubView,
+    magFilter,
+    magBuckets,
+    matchesBaseFilters,
+    globalSettings?.phaseTypes,
+    todayRefDate,
+    viewMode,
+    showAllWeeks,
+    selectedWeekNumber,
+    selectedYear,
+  ]);
+
+  // Ordinamento Risultati (FASE 71 + FASE 126: Ordinamento prioritario dedicato in MAG)
   const sortedAndFilteredJobs = useMemo(() => {
     const list = [...filteredJobs];
+    const phaseTypes = globalSettings?.phaseTypes;
+
     if (!sortField) {
+      if (selectedDept === 'MAG') {
+        list.sort((a, b) => {
+          if (magSubView === 'PREP') {
+            const pOrder: Record<string, number> = {
+              DA_PREPARARE: 0,
+              IN_PREPARAZIONE: 1,
+              PREP_PARZIALE_INDIP: 2,
+              PREPARATA: 3,
+            };
+            const sA = pOrder[getMagPrepStageInfo(a, phaseTypes, todayRefDate).prepStatus] ?? 9;
+            const sB = pOrder[getMagPrepStageInfo(b, phaseTypes, todayRefDate).prepStatus] ?? 9;
+            if (sA !== sB) return sA - sB;
+          } else {
+            const fOrder: Record<string, number> = {
+              PRONTA_FINITURA: 0,
+              IN_FINITURA: 1,
+              IN_ATTESA_PROD: 2,
+              COMPLETATA_SPEDITA: 3,
+            };
+            const sA = fOrder[getMagFinishingStageInfo(a, phaseTypes, todayRefDate).finishingStatus] ?? 9;
+            const sB = fOrder[getMagFinishingStageInfo(b, phaseTypes, todayRefDate).finishingStatus] ?? 9;
+            if (sA !== sB) return sA - sB;
+          }
+          return defaultJobStatusComparator(a, b);
+        });
+        return list;
+      }
+
       list.sort(defaultJobStatusComparator);
       return list;
     }
@@ -3187,8 +3677,10 @@ export default function ProgrammazioneClientPage({
         const clB = String(b.cliente || '');
         res = clA.localeCompare(clB, undefined, { sensitivity: 'base' });
       } else if (sortField === 'dataConsegna') {
-        const dateA = a.dataConsegnaFinale ? parseRobustDate(a.dataConsegnaFinale)?.getTime() || 0 : 0;
-        const dateB = b.dataConsegnaFinale ? parseRobustDate(b.dataConsegnaFinale)?.getTime() || 0 : 0;
+        const rawA = selectedDept === 'MAG' && magSubView === 'PREP' ? (a.dataFinePreparazione || a.dataConsegnaFinale) : a.dataConsegnaFinale;
+        const rawB = selectedDept === 'MAG' && magSubView === 'PREP' ? (b.dataFinePreparazione || b.dataConsegnaFinale) : b.dataConsegnaFinale;
+        const dateA = rawA ? parseRobustDate(rawA)?.getTime() || 0 : 0;
+        const dateB = rawB ? parseRobustDate(rawB)?.getTime() || 0 : 0;
         res = dateA - dateB;
       } else if (sortField === 'statoCommessa') {
         const pA = getJobStatusPriority(a);
@@ -3205,7 +3697,7 @@ export default function ProgrammazioneClientPage({
     });
 
     return list;
-  }, [filteredJobs, sortField, sortDirection]);
+  }, [filteredJobs, sortField, sortDirection, selectedDept, magSubView, globalSettings?.phaseTypes, todayRefDate]);
 
   // Helper SSoT per ore previste della singola commessa (100% tempo totale previsto)
   const resolveJobHours = useCallback(
@@ -3338,14 +3830,14 @@ export default function ProgrammazioneClientPage({
     return { percent: null as number | null, mode: 'none' as const, hours: 0, isOver: false };
   }, [primaryCapacity.showAllWeeks, primaryCapacity.availableHours, dynamicViewSummary, hasActiveUiFilter]);
 
-  // Conteggi per macro-reparti (Sensibili alla vista corrente)
+  // Conteggi per macro-reparti (Sensibili alla vista corrente + FASE 126 conteggio MAG coordinato)
   const deptCounts = useMemo(() => {
     const counts: Record<MacroDepartmentCode, number> = { ALL: 0, CP: 0, CG: 0, BF: 0, MAG: 0 };
     jobs.forEach((job) => {
       if (viewMode === 'settimana') {
         if (!showAllWeeks) {
           // FASE 16: Roll-over al presente per commesse attive in ritardo
-          const effectiveWeek = getJobEffectiveWeek(job);
+          const effectiveWeek = getJobEffectiveWeek(job, todayRefDate);
           if (!effectiveWeek || effectiveWeek.week !== selectedWeekNumber || effectiveWeek.year !== selectedYear) {
             return;
           }
@@ -3361,10 +3853,42 @@ export default function ProgrammazioneClientPage({
       if (group === 'CP') counts.CP++;
       else if (group === 'CG') counts.CG++;
       else if (group === 'BF') counts.BF++;
-      else if (group === 'MAG') counts.MAG++;
     });
+
+    if (viewMode === 'settimana') {
+      const magScopedJobs = showAllWeeks
+        ? jobs
+        : jobs.filter((job) => {
+            const pInfo = getMagPrepStageInfo(job, globalSettings?.phaseTypes, todayRefDate);
+            const fInfo = getMagFinishingStageInfo(job, globalSettings?.phaseTypes, todayRefDate);
+            const inPrep =
+              pInfo.includedInMagPrep &&
+              pInfo.effectiveWeek?.week === selectedWeekNumber &&
+              pInfo.effectiveWeek?.year === selectedYear;
+            const inFin =
+              fInfo.includedInMagFinishing &&
+              fInfo.effectiveWeek?.week === selectedWeekNumber &&
+              fInfo.effectiveWeek?.year === selectedYear;
+            return inPrep || inFin;
+          });
+      counts.MAG = countActiveMagJobs(magScopedJobs, globalSettings?.phaseTypes, todayRefDate);
+    } else {
+      const magGlobalJobs = jobs.filter((job) => {
+        const st = normalizeJobStatus(job);
+        if (globalTab === 'PIANIFICATE') return st === 'Pianificata';
+        if (globalTab === 'AVVIATE') return st === 'In Produzione' || st === 'Completato Prod.';
+        if (globalTab === 'CONCLUSE') return st === 'Spedito' || ['closed', 'chiuso'].includes((job.status || '').toLowerCase().trim());
+        return false;
+      });
+      counts.MAG = magGlobalJobs.filter((job) => {
+        const pInfo = getMagPrepStageInfo(job, globalSettings?.phaseTypes, todayRefDate);
+        const fInfo = getMagFinishingStageInfo(job, globalSettings?.phaseTypes, todayRefDate);
+        return pInfo.includedInMagPrep || fInfo.includedInMagFinishing;
+      }).length;
+    }
+
     return counts;
-  }, [jobs, viewMode, globalTab, showAllWeeks, selectedWeekNumber, selectedYear]);
+  }, [jobs, viewMode, globalTab, showAllWeeks, selectedWeekNumber, selectedYear, globalSettings?.phaseTypes, todayRefDate]);
 
   // Conteggio commesse per i 3 macro-tab della Vista Globale (SSoT)
   const globalTabCounts = useMemo(() => {
@@ -3373,7 +3897,13 @@ export default function ProgrammazioneClientPage({
     let concluse = 0;
 
     jobs.forEach((job) => {
-      if (selectedDept !== 'ALL') {
+      if (selectedDept === 'MAG') {
+        const hasMagWork =
+          magSubView === 'PREP'
+            ? getMagPrepStageInfo(job, globalSettings?.phaseTypes, todayRefDate).includedInMagPrep
+            : getMagFinishingStageInfo(job, globalSettings?.phaseTypes, todayRefDate).includedInMagFinishing;
+        if (!hasMagWork) return;
+      } else if (selectedDept !== 'ALL') {
         const group = getJobDepartmentGroup(job);
         if (group !== selectedDept) return;
       }
@@ -3388,7 +3918,7 @@ export default function ProgrammazioneClientPage({
     });
 
     return { pianificate, avviate, concluse };
-  }, [jobs, selectedDept]);
+  }, [jobs, selectedDept, magSubView, globalSettings?.phaseTypes, todayRefDate]);
 
   // =========================================================================
   // TARGETED MRP IN BACKGROUND - SCOPE GLOBALE (COMMESSE PIANIFICATE + IN PRODUZIONE)
@@ -4198,6 +4728,112 @@ export default function ProgrammazioneClientPage({
       });
     }
   }, [toast, mutateJobs]);
+
+  // FASE 126: Aggiornamento inline Data Fine Preparazione (solo MAG Preparazione — non sposta i secchielli CP/CG/BF)
+  const handleSavePrepDate = useCallback(async (job: JobOrder, isoFormatted: string, parsedDate?: Date) => {
+    const prevJob = { ...job };
+    const prepPatch: Partial<JobOrder> = {
+      dataFinePreparazione: isoFormatted,
+    };
+
+    mutateJobs(
+      (currentJobs) =>
+        currentJobs.map((j) => (j.id === job.id ? { ...j, ...prepPatch } : j)),
+      { revalidate: false, patchedJobId: job.id, patch: prepPatch }
+    );
+
+    try {
+      const res = await syncJobOrderDates(job.id, isoFormatted, 'prep', user?.uid);
+      if (res.success) {
+        acknowledgeLocalMutation('jobsBom', 'local:syncJobPrepDate');
+        toast({
+          title: isoFormatted ? "Data Preparazione Salvata" : "Data Preparazione Rimossa",
+          description: isoFormatted && parsedDate
+            ? `Commessa ${job.ordinePF}: fine preparazione al ${format(parsedDate, 'dd/MM/yyyy')}.`
+            : `Commessa ${job.ordinePF}: data fine preparazione azzerata.`,
+        });
+      } else {
+        mutateJobs(
+          (currentJobs) => currentJobs.map((j) => (j.id === job.id ? prevJob : j)),
+          { revalidate: false, clearPatchId: job.id }
+        );
+        toast({
+          variant: "destructive",
+          title: "Errore Data Preparazione",
+          description: res.message || "Impossibile salvare la data fine preparazione.",
+        });
+      }
+    } catch (e: any) {
+      mutateJobs(
+        (currentJobs) => currentJobs.map((j) => (j.id === job.id ? prevJob : j)),
+        { revalidate: false, clearPatchId: job.id }
+      );
+      toast({
+        variant: "destructive",
+        title: "Errore Data Preparazione",
+        description: e?.message || "Impossibile salvare la data fine preparazione.",
+      });
+    }
+  }, [toast, mutateJobs, acknowledgeLocalMutation, user?.uid]);
+
+  // FASE 126: Forza a Finitura rapido dal tab MAG -> Finitura & Imballo
+  const handleForceFinishFromMag = useCallback(async (job: JobOrder) => {
+    const prevJob = { ...job };
+    const phaseTypes = globalSettings?.phaseTypes;
+    const optimisticPhases = (job.phases || []).map((p) => {
+      if (isProductionPhase(p.type, phaseTypes) && p.status !== 'completed' && p.status !== 'skipped') {
+        return {
+          ...p,
+          status: 'skipped' as const,
+          forced: true,
+          paper_tracked: true,
+          completedAt: new Date().toISOString() as any,
+        };
+      }
+      return p;
+    });
+    const optimisticPatch: Partial<JobOrder> = {
+      status: 'FINE_PRODUZIONE',
+      phases: optimisticPhases,
+    };
+
+    mutateJobs(
+      (currentJobs) => currentJobs.map((j) => (j.id === job.id ? { ...j, ...optimisticPatch } : j)),
+      { revalidate: false, patchedJobId: job.id, patch: optimisticPatch }
+    );
+
+    try {
+      const res = await forceFinishProduction(job.id, user?.uid);
+      if (res.success) {
+        acknowledgeLocalMutation('jobsBom', 'local:forceFinishFromMag');
+        toast({
+          title: "Commessa Portata a Finitura",
+          description: res.message || `${job.ordinePF} ora pronta per Finitura & Imballo MAG.`,
+        });
+        router.refresh();
+      } else {
+        mutateJobs(
+          (currentJobs) => currentJobs.map((j) => (j.id === job.id ? prevJob : j)),
+          { revalidate: false, clearPatchId: job.id }
+        );
+        toast({
+          variant: "destructive",
+          title: "Impossibile Forzare a Finitura",
+          description: res.message || "Operazione non riuscita.",
+        });
+      }
+    } catch (e: any) {
+      mutateJobs(
+        (currentJobs) => currentJobs.map((j) => (j.id === job.id ? prevJob : j)),
+        { revalidate: false, clearPatchId: job.id }
+      );
+      toast({
+        variant: "destructive",
+        title: "Errore Forza a Finitura",
+        description: e?.message || "Impossibile completare l'operazione.",
+      });
+    }
+  }, [toast, mutateJobs, acknowledgeLocalMutation, user?.uid, globalSettings?.phaseTypes, router]);
 
   // Aggiornamento N° ODL (on blur / Enter differito con validazione unicità anti-doppione e Optimistic Mutate FASE 85)
   const handleSaveOdl = useCallback(async (job: JobOrder, draftVal: string): Promise<boolean> => {
@@ -6540,7 +7176,9 @@ export default function ProgrammazioneClientPage({
           </div>
 
           <div className="text-[11px] text-muted-foreground flex items-center gap-2 px-1">
-            {viewMode === 'settimana' ? (
+            {selectedDept === 'MAG' ? (
+              <span>Vista coordinata Magazzino su commessa madre (Preparazione su Data Fine Prep. · Finitura &amp; Imballo su Data Consegna)</span>
+            ) : viewMode === 'settimana' ? (
               <span>Visualizzazione a secchielli di carico settimanale con bilancio ore</span>
             ) : (
               <span>Panoramica complessiva aziendale per stato (Pianificate, Avviate, Concluse)</span>
@@ -6724,16 +7362,32 @@ export default function ProgrammazioneClientPage({
                       {dynamicViewSummary.visibleTotalPieces.toLocaleString('it-IT')}
                     </span>
                   </div>
-                  <div className="border-l pl-4">
-                    <span className="text-muted-foreground text-[10px] uppercase font-sans font-semibold block leading-none">
-                      Ore Previste
-                    </span>
-                    <span className="font-bold text-sm text-foreground mt-0.5 block">
-                      {dynamicViewSummary.visibleTotalHours.toFixed(1)} h
-                    </span>
-                  </div>
+                  {selectedDept !== 'MAG' && (
+                    <div className="border-l pl-4">
+                      <span className="text-muted-foreground text-[10px] uppercase font-sans font-semibold block leading-none">
+                        Ore Previste
+                      </span>
+                      <span className="font-bold text-sm text-foreground mt-0.5 block">
+                        {dynamicViewSummary.visibleTotalHours.toFixed(1)} h
+                      </span>
+                    </div>
+                  )}
                 </div>
               </div>
+            )}
+
+            {selectedDept === 'MAG' && hasFetchedConcluse === false && globalTab === 'CONCLUSE' ? null : (
+              selectedDept === 'MAG' && (
+                <MagProgrammingHeader
+                  subView={magSubView}
+                  onChangeSubView={setMagSubView}
+                  filter={magFilter}
+                  onChangeFilter={setMagFilter}
+                  summary={magBuckets.summary}
+                  visibleCount={sortedAndFilteredJobs.length}
+                  selectedWeekLabel="Vista Globale"
+                />
+              )
             )}
           </div>
         ) : (
@@ -6847,7 +7501,19 @@ export default function ProgrammazioneClientPage({
               </div>
             </div>
 
-            {/* FASE 102 & FASE 122 — SPECCHIETTO 1: CRUSCOTTO CAPACITÀ REALE + PULSANTE DRAWER CAPACITÀ & ADDETTI */}
+            {/* FASE 126: In tab MAG sostituisci la barra capacità ore con MagProgrammingHeader (solo conteggi, NO ore) */}
+            {selectedDept === 'MAG' ? (
+              <MagProgrammingHeader
+                subView={magSubView}
+                onChangeSubView={setMagSubView}
+                filter={magFilter}
+                onChangeFilter={setMagFilter}
+                summary={magBuckets.summary}
+                visibleCount={sortedAndFilteredJobs.length}
+                selectedWeekLabel={showAllWeeks ? 'Tutte le Settimane' : `Sett. ${selectedWeekNumber}/${selectedYear}`}
+              />
+            ) : (
+            /* FASE 102 & FASE 122 — SPECCHIETTO 1: CRUSCOTTO CAPACITÀ REALE + PULSANTE DRAWER CAPACITÀ & ADDETTI */
             <div className="bg-card border rounded-md px-3 py-2 shadow-2xs flex flex-col gap-2">
               <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
                 <div className="flex items-center gap-2.5 flex-wrap text-xs">
@@ -7190,6 +7856,7 @@ export default function ProgrammazioneClientPage({
                 </div>
               </div>
             </div>
+            )}
           </div>
         )}
 
@@ -7277,21 +7944,25 @@ export default function ProgrammazioneClientPage({
                   {/* 5. Q.TÀ (Separata) */}
                   <th className="py-2 px-2 text-right w-[75px]">Q.tà</th>
 
-                  {/* 6. ORE PREV. (Separata - FASE 69: Color-Coding Affidabilità Tempi) */}
-                  <th
-                    className="py-2 px-2 text-right w-[75px] select-none"
-                    title="Ore Previste (Verde: Calcolo esatto da ciclo fasi | Azzurro: Stima manuale o parziale | Rosso: Mancante)"
-                  >
-                    Ore Prev.
-                  </th>
+                  {/* 6. ORE PREV. (Nascosta in tab MAG — FASE 126) */}
+                  {selectedDept !== 'MAG' && (
+                    <th
+                      className="py-2 px-2 text-right w-[75px] select-none"
+                      title="Ore Previste (Verde: Calcolo esatto da ciclo fasi | Azzurro: Stima manuale o parziale | Rosso: Mancante)"
+                    >
+                      Ore Prev.
+                    </th>
+                  )}
 
-                  {/* 7. DATA CONS. (Ordinabile e Inline Editable) */}
+                  {/* 7. DATA CONS. / DATA FINE PREP. (Ordinabile e Inline Editable) */}
                   <th
                     onClick={() => handleSort('dataConsegna')}
-                    className="py-2 px-2 text-center w-[110px] cursor-pointer select-none hover:bg-muted/90 transition-colors"
+                    className="py-2 px-2 text-center w-[115px] cursor-pointer select-none hover:bg-muted/90 transition-colors"
                   >
                     <div className="flex items-center justify-center gap-1">
-                      <span>Data Cons.</span>
+                      <span>
+                        {selectedDept === 'MAG' && magSubView === 'PREP' ? 'Fine Prep.' : 'Data Cons.'}
+                      </span>
                       {sortField === 'dataConsegna' ? (
                         sortDirection === 'asc' ? <ArrowUp className="h-3 w-3 text-primary" /> : <ArrowDown className="h-3 w-3 text-primary" />
                       ) : (
@@ -7337,7 +8008,7 @@ export default function ProgrammazioneClientPage({
                 ========================================================================== */}
                 {sortedAndFilteredJobs.length === 0 ? (
                   <tr>
-                    <td colSpan={14} className="py-12 text-center text-muted-foreground">
+                    <td colSpan={selectedDept === 'MAG' ? 13 : 14} className="py-12 text-center text-muted-foreground">
                       <div className="flex flex-col items-center justify-center gap-2">
                         <Layers className="h-7 w-7 text-muted-foreground/40" />
                         <p className="text-sm font-medium">
@@ -7395,6 +8066,13 @@ export default function ProgrammazioneClientPage({
                         isPreviewingOdl={previewingJobId === job.id}
                         isResyncingBom={resyncingBomJobId === job.id}
                         weekOptions={weekOptions}
+                        isMagTab={selectedDept === 'MAG'}
+                        magSubView={magSubView}
+                        departments={departments}
+                        phaseTypes={globalSettings?.phaseTypes}
+                        todayRefDate={todayRefDate}
+                        onSavePrepDate={handleSavePrepDate}
+                        onForceFinishFromMag={handleForceFinishFromMag}
                         getJobMRPStatus={getJobMRPStatus}
                         onToggleSelect={handleToggleSelect}
                         onSaveDeliveryDate={handleSaveDeliveryDate}

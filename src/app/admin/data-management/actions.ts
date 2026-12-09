@@ -35,7 +35,7 @@ export async function checkJobExists(ordinePF: string, annoCompetenza?: number) 
 export { checkJobOrderExists };
 
 function sanitizeDocumentId(id: string): string {
-  return id.replace(/\//g, '-');
+    return id.replace(/\//g, '-');
 }
 
 /**
@@ -43,20 +43,20 @@ function sanitizeDocumentId(id: string): string {
  * converting undefined to null and removing undefined keys.
  */
 function sanitizeFirestoreData(data: any): any {
-  if (data === undefined) return null;
-  if (data === null) return null;
-  if (Array.isArray(data)) return data.map(sanitizeFirestoreData);
-  if (typeof data === 'object' && data.constructor === Object) {
-    const sanitized: any = {};
-    for (const key in data) {
-      const val = data[key];
-      if (val !== undefined) {
-        sanitized[key] = sanitizeFirestoreData(val);
-      }
+    if (data === undefined) return null;
+    if (data === null) return null;
+    if (Array.isArray(data)) return data.map(sanitizeFirestoreData);
+    if (typeof data === 'object' && data.constructor === Object) {
+        const sanitized: any = {};
+        for (const key in data) {
+            const val = data[key];
+            if (val !== undefined) {
+                sanitized[key] = sanitizeFirestoreData(val);
+            }
+        }
+        return sanitized;
     }
-    return sanitized;
-  }
-  return data;
+    return data;
 }
 
 
@@ -67,7 +67,7 @@ export async function createPhasesFromCycle(cycleId: string, templatesMap?: Map<
     const cycle = cycleSnap.data() as WorkCycle;
     const phaseTemplateIds = cycle.phaseTemplateIds;
     if (!phaseTemplateIds || phaseTemplateIds.length === 0) return [];
-    
+
     let allTemplatesMap = templatesMap;
     if (!allTemplatesMap) {
         const templatesSnap = await adminDb.collection("workPhaseTemplates").get();
@@ -79,7 +79,7 @@ export async function createPhasesFromCycle(cycleId: string, templatesMap?: Map<
         if (!template) return null;
         return {
             id: template.id, name: template.name, status: 'pending' as const, materialReady: template.isIndependent || template.type === 'preparation',
-            workPeriods: [], sequence: index + 1, type: template.type || 'production', tracksTime: template.tracksTime !== false, 
+            workPeriods: [], sequence: index + 1, type: template.type || 'production', tracksTime: template.tracksTime !== false,
             requiresMaterialScan: template.requiresMaterialScan, requiresMaterialSearch: template.requiresMaterialSearch,
             requiresMaterialAssociation: template.requiresMaterialAssociation, allowedMaterialTypes: template.allowedMaterialTypes || [],
             materialConsumptions: [], qualityResult: null, departmentCodes: template.departmentCodes || [], isIndependent: template.isIndependent || false,
@@ -94,29 +94,29 @@ export async function getJobOrders(): Promise<JobOrder[]> {
 }
 
 export async function getPlannedJobOrders(): Promise<JobOrder[]> {
-  const snap = await adminDb.collection("jobOrders")
-    .where("status", "in", [
-      "Pianificata",
-      "pianificata",
-      "PIANIFICATA",
-      "planned", 
-      "PLANNED",
-      "IN_ATTESA", 
-      "In Pianificazione", 
-      "IN_PIANIFICAZIONE", 
-      "PIANIFICATE", 
-      "PIANIFICATO", 
-      "PREP", 
-      "CONFIRMED"
-    ])
-    .get();
-  return snap.docs.map(doc => serializeForClient({ ...convertTimestampsToDates(doc.data() as any), id: doc.id } as JobOrder));
+    const snap = await adminDb.collection("jobOrders")
+        .where("status", "in", [
+            "Pianificata",
+            "pianificata",
+            "PIANIFICATA",
+            "planned",
+            "PLANNED",
+            "IN_ATTESA",
+            "In Pianificazione",
+            "IN_PIANIFICAZIONE",
+            "PIANIFICATE",
+            "PIANIFICATO",
+            "PREP",
+            "CONFIRMED"
+        ])
+        .get();
+    return snap.docs.map(doc => serializeForClient({ ...convertTimestampsToDates(doc.data() as any), id: doc.id } as JobOrder));
 }
 
 export async function getProductionJobOrders(): Promise<JobOrder[]> {
     const snap = await adminDb.collection("jobOrders")
         .where("status", "in", [
-            "DA_INIZIARE", "IN_PREPARAZIONE", "PRONTO_PROD", "IN_PRODUZIONE", "FINE_PRODUZIONE", "QLTY_PACK", 
+            "DA_INIZIARE", "IN_PREPARAZIONE", "PRONTO_PROD", "IN_PRODUZIONE", "FINE_PRODUZIONE", "QLTY_PACK",
             "Da Iniziare", "In Preparazione", "Pronto per Produzione", "In Lavorazione", "Fine Produzione", "Pronto per Finitura",
             "DA INIZIARE", "IN PREP.", "PRONTO PROD.", "IN PROD.", "FINE PROD.", "QLTY & PACK", "PRONTO",
             "Manca Materiale", "Problema", "Sospesa", "PRODUCTION", "PAUSED", "SUSPENDED",
@@ -129,19 +129,19 @@ export async function getProductionJobOrders(): Promise<JobOrder[]> {
 export async function getCompletedJobOrders(): Promise<JobOrder[]> {
     const snap = await adminDb.collection("jobOrders")
         .where("status", "in", [
-            "Completata", 
-            "CHIUSO", 
-            "completed", 
-            "shipped", 
-            "closed", 
-            "COMPLETATA", 
-            "FINE PROD", 
+            "Completata",
+            "CHIUSO",
+            "completed",
+            "shipped",
+            "closed",
+            "COMPLETATA",
+            "FINE PROD",
             "SPEDITA",
             "Spedita",
             "Spedito",
             "Completato Prod."
         ])
-        .get(); 
+        .get();
     return snap.docs.map(doc => serializeForClient({ ...convertTimestampsToDates(doc.data() as any), id: doc.id } as JobOrder));
 }
 
@@ -149,7 +149,7 @@ export async function getCompletedJobOrders(): Promise<JobOrder[]> {
 export async function getRequiredDataForJobs(jobs: JobOrder[]): Promise<{ articles: Article[], materials: RawMaterial[] }> {
     const arrArticleCodes = new Set<string>();
     const directMaterialCodes = new Set<string>();
-    
+
     jobs.forEach(j => {
         if (j.details) arrArticleCodes.add(j.details.toUpperCase());
         j.billOfMaterials?.forEach(b => {
@@ -163,7 +163,7 @@ export async function getRequiredDataForJobs(jobs: JobOrder[]): Promise<{ articl
         "code",
         uniqueArticles
     );
-    
+
     articlesRes.forEach(a => {
         // Add components from fetched articles
         a.billOfMaterials?.forEach(b => {
@@ -188,16 +188,16 @@ export async function getDepartments(): Promise<Department[]> {
 
 export async function saveManualJobOrder(data: any) {
     const { ordinePF, articleCode, qta, cliente, dataConsegnaFinale, dataFinePreparazione, department, workCycleId, numeroODLInterno } = data;
-    
+
     // Validation
     if (dataFinePreparazione && dataConsegnaFinale && dataFinePreparazione > dataConsegnaFinale) {
         return { success: false, message: "La data fine preparazione non può essere successiva alla consegna finale." };
     }
-    
+
     const finalDeliveryDate = normalizeDateStr(dataConsegnaFinale) || '';
     const annoCompetenza = extractAnnoCompetenza(finalDeliveryDate);
     const compositeId = generateJobDocumentId(ordinePF, annoCompetenza);
-    
+
     const checkRes = await checkJobOrderExists(adminDb, ordinePF, annoCompetenza);
     if (checkRes.exists) {
         return { success: false, message: `Esiste già una commessa con questo Ordine PF (${ordinePF}) per l'anno ${annoCompetenza}.` };
@@ -231,7 +231,7 @@ export async function saveManualJobOrder(data: any) {
 
     const now = new Date();
     const shortYear = now.getFullYear().toString().slice(-2);
-    
+
     let odlToAssign = null;
     if (numeroODLInterno) {
         const rawVal = String(numeroODLInterno).trim();
@@ -310,23 +310,23 @@ export async function processAndValidateImport(data: any[]): Promise<{
         const newJobs: JobOrder[] = [];
         const jobsToUpdate: JobOrder[] = [];
         const blockedJobs: Array<{ row: any; reason: string }> = [];
-        
+
         if (!data || !Array.isArray(data) || data.length === 0) {
             return { success: false, message: "Il file è vuoto o non contiene dati validi.", newJobs: [], jobsToUpdate: [], blockedJobs: [] };
         }
 
         const [articlesSnap, cyclesSnap, templatesSnap, deptsSnap, globalSettingsSnap, rawMaterialsSnap] = await Promise.all([
-            adminDb.collection("articles").get(), 
+            adminDb.collection("articles").get(),
             adminDb.collection("workCycles").get(),
             adminDb.collection("workPhaseTemplates").get(),
             adminDb.collection("departments").get(),
             adminDb.collection("settings").doc("global").get(),
             adminDb.collection("rawMaterials").get()
         ]);
-        
+
         const globalSettings = globalSettingsSnap.exists ? globalSettingsSnap.data() : null;
         const rawMaterialsList = rawMaterialsSnap.docs.map(doc => doc.data() as RawMaterial);
-        
+
         const articlesMap = new Map(articlesSnap.docs
             .filter(d => d.data()?.code)
             .map(d => [String(d.data().code).toUpperCase().trim(), d.data() as Article])
@@ -340,12 +340,12 @@ export async function processAndValidateImport(data: any[]): Promise<{
         const allowedDepts = deptsSnap.docs
             .map(d => d.data() as Department)
             .filter(d => d.macroAreas.includes('PRODUZIONE') || d.code === 'MAG');
-        
+
         const allowedDeptIdentifiers = new Set([
             ...allowedDepts.map(d => d.code.toUpperCase().trim()),
             ...allowedDepts.map(d => d.name.toUpperCase().trim())
         ]);
-        
+
         // Helper per trovare valori con nomi colonna flessibili
         const getVal = (row: any, candidates: string[]) => {
             const keys = Object.keys(row || {});
@@ -358,7 +358,7 @@ export async function processAndValidateImport(data: any[]): Promise<{
 
         const normalizeDateStr = (raw: any): string => {
             if (!raw) return '';
-            
+
             let year: number, month: string, day: string;
 
             if (raw instanceof Date) {
@@ -370,7 +370,7 @@ export async function processAndValidateImport(data: any[]): Promise<{
                 return `${year}-${month}-${day}`;
             } else if (typeof raw === 'number') {
                 // FIX TIMEZONE SHIFT: Excel numeric date, timezone-agnostic in UTC a Mezzogiorno
-                const excelEpoch = new Date(Date.UTC(1899, 11, 30)); 
+                const excelEpoch = new Date(Date.UTC(1899, 11, 30));
                 const anchoredDate = new Date(excelEpoch.getTime() + Math.round(raw) * 86400 * 1000 + 12 * 60 * 60 * 1000);
                 year = anchoredDate.getUTCFullYear();
                 month = String(anchoredDate.getUTCMonth() + 1).padStart(2, '0');
@@ -388,7 +388,7 @@ export async function processAndValidateImport(data: any[]): Promise<{
                         return `${yStr}-${mStr}-${dStr}`;
                     }
                 }
-                
+
                 // Fallback fallback: se è una stringa ISO convertibile
                 const d = new Date(s);
                 if (!isNaN(d.getTime())) {
@@ -462,14 +462,14 @@ export async function processAndValidateImport(data: any[]): Promise<{
                 }
                 normalizedExplicitDept = normalizeDepartmentCode(mappedRow.department, allowedDepts);
             }
-            
+
             // 6. Check Esistenza Articolo in Anagrafica
             const articleCode = mappedRow.details.toUpperCase().trim();
             const articleData = articlesMap.get(articleCode);
-            
-            if (!articleData) { 
-                blockedJobs.push({ row, reason: `Articolo "${articleCode}" non trovato in Anagrafica Articoli.` }); 
-                continue; 
+
+            if (!articleData) {
+                blockedJobs.push({ row, reason: `Articolo "${articleCode}" non trovato in Anagrafica Articoli.` });
+                continue;
             }
 
             // FASE 101: Se l'Excel non specifica un reparto, eredita il reparto predefinito dell'articolo se presente
@@ -479,7 +479,7 @@ export async function processAndValidateImport(data: any[]): Promise<{
                 departments: allowedDepts,
                 fallback: 'N/D',
             });
-            
+
             // FASE 31: Calcolo Anno di Competenza ed estrazione chiave composita
             const annoCompetenza = extractAnnoCompetenza(mappedRow.dataConsegnaFinale);
             const compositeKey = `${mappedRow.ordinePF.toUpperCase()}__${annoCompetenza}`;
@@ -527,7 +527,7 @@ export async function processAndValidateImport(data: any[]): Promise<{
                 blockedJobs.push({ row, reason: `Articolo "${articleCode}" privo di Distinta Base (BOM) configurata in Anagrafica.` });
                 continue;
             }
-            
+
             // SMART REMAINDER TRIGGER (Import)
             const expectedMins = articleData.expectedMinutesDefault;
             if (expectedMins && expectedMins > 0 && phases.length > 0) {
@@ -540,7 +540,7 @@ export async function processAndValidateImport(data: any[]): Promise<{
                 rawMaterials: rawMaterialsList,
                 globalSettings: globalSettings as Partial<GlobalSettings> | null,
             });
-            
+
             let odlToAssign = null;
             if (mappedRow.numeroODLInternoImport) {
                 const rawVal = mappedRow.numeroODLInternoImport.trim();
@@ -573,22 +573,22 @@ export async function processAndValidateImport(data: any[]): Promise<{
 
             const compositeId = generateJobDocumentId(mappedRow.ordinePF, annoCompetenza);
 
-            newJobs.push({ 
-                id: compositeId, 
-                status: 'Pianificata', 
-                postazioneLavoro: 'Da Assegnare', 
-                cliente: mappedRow.cliente, 
-                ordinePF: mappedRow.ordinePF, 
+            newJobs.push({
+                id: compositeId,
+                status: 'Pianificata',
+                postazioneLavoro: 'Da Assegnare',
+                cliente: mappedRow.cliente,
+                ordinePF: mappedRow.ordinePF,
                 annoCompetenza: annoCompetenza,
-                numeroODL: odlToAssign || (mappedRow.numeroODL && mappedRow.numeroODL !== 'N/D' ? mappedRow.numeroODL : null), 
-                numeroODLInterno: odlToAssign, 
-                details: articleCode, 
-                qta: mappedRow.qta, 
-                billOfMaterials: jobBOM, 
-                phases: phases, 
-                dataConsegnaFinale: mappedRow.dataConsegnaFinale, 
-                dataFinePreparazione: mappedRow.dataFinePreparazione, 
-                department: resolvedDepartment, 
+                numeroODL: odlToAssign || (mappedRow.numeroODL && mappedRow.numeroODL !== 'N/D' ? mappedRow.numeroODL : null),
+                numeroODLInterno: odlToAssign,
+                details: articleCode,
+                qta: mappedRow.qta,
+                billOfMaterials: jobBOM,
+                phases: phases,
+                dataConsegnaFinale: mappedRow.dataConsegnaFinale,
+                dataFinePreparazione: mappedRow.dataFinePreparazione,
+                department: resolvedDepartment,
                 workCycleId: workCycleId,
                 expectedMinutesDefault: articleData.expectedMinutesDefault || 0,
                 isoWeek,
@@ -601,10 +601,10 @@ export async function processAndValidateImport(data: any[]): Promise<{
         return JSON.parse(JSON.stringify({ success: true, message: "Analisi completata.", newJobs, jobsToUpdate, blockedJobs }));
     } catch (error) {
         console.error("Critical error in processAndValidateImport:", error);
-        return { 
-            success: false, 
+        return {
+            success: false,
             message: error instanceof Error ? error.message : "Errore interno durante il caricamento.",
-            newJobs: [], jobsToUpdate: [], blockedJobs: [] 
+            newJobs: [], jobsToUpdate: [], blockedJobs: []
         };
     }
 }
@@ -628,17 +628,19 @@ export async function commitImportedJobOrders(data: { newJobs: JobOrder[], jobsT
     revalidatePath('/admin/production-console');
     revalidatePath('/admin/resource-planning');
     revalidatePath('/admin/programmazione');
-    return { 
-        success: true, 
-        message: `${data.newJobs.length} commesse caricate con successo.`, 
-        jobs: JSON.parse(JSON.stringify(data.newJobs)) 
+    return {
+        success: true,
+        message: `${data.newJobs.length} commesse caricate con successo.`,
+        jobs: JSON.parse(JSON.stringify(data.newJobs))
     };
 }
 
 export async function syncJobOrderDates(itemId: string, newDate: string, field: 'delivery' | 'prep', uid?: string) {
     try {
-        const normalized = normalizeDateStr(newDate);
-        if (!normalized) throw new Error("Data non valida.");
+        const trimmed = (newDate || '').trim();
+        const normalized = trimmed ? normalizeDateStr(trimmed) : '';
+        if (field === 'delivery' && !normalized) throw new Error("Data non valida.");
+        if (field === 'prep' && trimmed && !normalized) throw new Error("Data non valida.");
 
         const isGroup = itemId.startsWith('group-');
         const itemRef = adminDb.collection(isGroup ? 'workGroups' : 'jobOrders').doc(itemId);
@@ -646,7 +648,7 @@ export async function syncJobOrderDates(itemId: string, newDate: string, field: 
         const updatePayload: Record<string, any> =
             field === 'delivery'
                 ? (() => {
-                    const { isoWeek, weekYear, targetWeek } = computeWeekFieldsFromDeliveryDate(normalized);
+                    const { isoWeek, weekYear, targetWeek } = computeWeekFieldsFromDeliveryDate(normalized!);
                     return {
                         dataConsegnaFinale: normalized,
                         isoWeek,
@@ -658,7 +660,7 @@ export async function syncJobOrderDates(itemId: string, newDate: string, field: 
                     };
                 })()
                 : {
-                    dataFinePreparazione: normalized,
+                    dataFinePreparazione: normalized ? normalized : admin.firestore.FieldValue.delete(),
                     updatedAt: admin.firestore.Timestamp.now(),
                 };
 
@@ -681,7 +683,7 @@ export async function syncJobOrderDates(itemId: string, newDate: string, field: 
         revalidatePath('/admin/resource-planning');
         revalidatePath('/admin/production-console');
         revalidatePath('/admin/programmazione');
-        
+
         return { success: true, message: 'Data sincronizzata con successo.' };
     } catch (error) {
         console.error("Error in syncJobOrderDates:", error);
@@ -808,215 +810,215 @@ export async function getNextOdlNumber(): Promise<string> {
 }
 
 export async function createODL(jobId: string, manualOdlNumberStr?: string): Promise<{ success: boolean; message: string; error?: string; odlNumber?: string }> {
-  try {
-    await ensureOdlNumeratorInitialized();
+    try {
+        await ensureOdlNumeratorInitialized();
 
-    const { jobRef, jobSnap: initialSnap } = await getJobOrderRefAndSnap(adminDb, jobId);
-    if (!initialSnap.exists) {
-      throw new Error("Commessa non trovata.");
-    }
-
-    const initialJob = { ...convertTimestampsToDates(initialSnap.data()), id: initialSnap.id } as JobOrder;
-    const resolvedDocId = jobRef.id;
-
-    // Eventuale fallback BOM / Ciclo dall'Anagrafica Articolo se la commessa ha fasi o BOM vuote
-    let fallbackPhases: JobPhase[] | undefined;
-    let fallbackBOM: JobBillOfMaterialsItem[] | undefined;
-    const needsPhases = !Array.isArray(initialJob.phases) || initialJob.phases.length === 0;
-    const needsBOM = !Array.isArray(initialJob.billOfMaterials) || initialJob.billOfMaterials.length === 0;
-
-    if (needsPhases || needsBOM) {
-      const artCode = String((initialJob as any).articolo || initialJob.details || (initialJob as any).articleCode || '')
-        .trim()
-        .toUpperCase();
-      let articleData: Article | null = null;
-      if (artCode) {
-        const directArtSnap = await adminDb.collection('articles').doc(artCode).get();
-        if (directArtSnap.exists) {
-          articleData = directArtSnap.data() as Article;
-        } else {
-          const byCodeSnap = await adminDb.collection('articles').where('code', '==', artCode).limit(1).get();
-          if (!byCodeSnap.empty) {
-            articleData = byCodeSnap.docs[0].data() as Article;
-          }
+        const { jobRef, jobSnap: initialSnap } = await getJobOrderRefAndSnap(adminDb, jobId);
+        if (!initialSnap.exists) {
+            throw new Error("Commessa non trovata.");
         }
-      }
 
-      const targetCycleId = (initialJob.workCycleId || articleData?.workCycleId || '').trim();
-      if (needsPhases && targetCycleId) {
-        const hydratedPhases = await createPhasesFromCycle(targetCycleId);
-        if (hydratedPhases.length > 0) {
-          const expectedMins = Number(initialJob.expectedMinutesDefault || articleData?.expectedMinutesDefault || 0);
-          fallbackPhases = expectedMins > 0
-            ? distributeTheoreticalTimes(
-                expectedMins,
-                hydratedPhases,
-                articleData?.historicalTimes?.averagePhaseTimes || [],
-                Number(initialJob.qta || 1)
-              )
-            : hydratedPhases;
+        const initialJob = { ...convertTimestampsToDates(initialSnap.data()), id: initialSnap.id } as JobOrder;
+        const resolvedDocId = jobRef.id;
+
+        // Eventuale fallback BOM / Ciclo dall'Anagrafica Articolo se la commessa ha fasi o BOM vuote
+        let fallbackPhases: JobPhase[] | undefined;
+        let fallbackBOM: JobBillOfMaterialsItem[] | undefined;
+        const needsPhases = !Array.isArray(initialJob.phases) || initialJob.phases.length === 0;
+        const needsBOM = !Array.isArray(initialJob.billOfMaterials) || initialJob.billOfMaterials.length === 0;
+
+        if (needsPhases || needsBOM) {
+            const artCode = String((initialJob as any).articolo || initialJob.details || (initialJob as any).articleCode || '')
+                .trim()
+                .toUpperCase();
+            let articleData: Article | null = null;
+            if (artCode) {
+                const directArtSnap = await adminDb.collection('articles').doc(artCode).get();
+                if (directArtSnap.exists) {
+                    articleData = directArtSnap.data() as Article;
+                } else {
+                    const byCodeSnap = await adminDb.collection('articles').where('code', '==', artCode).limit(1).get();
+                    if (!byCodeSnap.empty) {
+                        articleData = byCodeSnap.docs[0].data() as Article;
+                    }
+                }
+            }
+
+            const targetCycleId = (initialJob.workCycleId || articleData?.workCycleId || '').trim();
+            if (needsPhases && targetCycleId) {
+                const hydratedPhases = await createPhasesFromCycle(targetCycleId);
+                if (hydratedPhases.length > 0) {
+                    const expectedMins = Number(initialJob.expectedMinutesDefault || articleData?.expectedMinutesDefault || 0);
+                    fallbackPhases = expectedMins > 0
+                        ? distributeTheoreticalTimes(
+                            expectedMins,
+                            hydratedPhases,
+                            articleData?.historicalTimes?.averagePhaseTimes || [],
+                            Number(initialJob.qta || 1)
+                        )
+                        : hydratedPhases;
+                }
+            }
+
+            if (needsBOM && articleData?.billOfMaterials && articleData.billOfMaterials.length > 0) {
+                const compCodes = Array.from(
+                    new Set(articleData.billOfMaterials.map((b) => String(b.component || '').trim().toUpperCase()).filter(Boolean))
+                );
+                const [gsSnap, rawMaterials] = await Promise.all([
+                    adminDb.collection('settings').doc('global').get().catch(() => null),
+                    compCodes.length > 0
+                        ? fetchInChunks<RawMaterial>(adminDb.collection('rawMaterials'), 'code', compCodes)
+                        : Promise.resolve([] as RawMaterial[]),
+                ]);
+                const gsData = gsSnap && gsSnap.exists ? (gsSnap.data() as Partial<GlobalSettings>) : null;
+                fallbackBOM = buildJobBOMItemsFromArticle({
+                    jobQta: Number(initialJob.qta || 1),
+                    articleBOM: articleData.billOfMaterials,
+                    rawMaterials,
+                    globalSettings: gsData,
+                });
+            }
         }
-      }
 
-      if (needsBOM && articleData?.billOfMaterials && articleData.billOfMaterials.length > 0) {
-        const compCodes = Array.from(
-          new Set(articleData.billOfMaterials.map((b) => String(b.component || '').trim().toUpperCase()).filter(Boolean))
-        );
-        const [gsSnap, rawMaterials] = await Promise.all([
-          adminDb.collection('settings').doc('global').get().catch(() => null),
-          compCodes.length > 0
-            ? fetchInChunks<RawMaterial>(adminDb.collection('rawMaterials'), 'code', compCodes)
-            : Promise.resolve([] as RawMaterial[]),
-        ]);
-        const gsData = gsSnap && gsSnap.exists ? (gsSnap.data() as Partial<GlobalSettings>) : null;
-        fallbackBOM = buildJobBOMItemsFromArticle({
-          jobQta: Number(initialJob.qta || 1),
-          articleBOM: articleData.billOfMaterials,
-          rawMaterials,
-          globalSettings: gsData,
+        const numeratorsRef = adminDb.collection("settings").doc("numerators");
+        const now = new Date();
+        const year = now.getFullYear();
+        const shortYear = year.toString().slice(-2);
+        const shortYearNum = parseInt(shortYear, 10);
+        const counterRef = adminDb.collection("counters").doc(`odl_${year}`);
+
+        const result = await adminDb.runTransaction(async (t) => {
+            const [snap, numeratorsSnap, counterSnap] = await Promise.all([
+                t.get(jobRef),
+                t.get(numeratorsRef),
+                t.get(counterRef),
+            ]);
+            if (!snap.exists) throw new Error("Commessa non trovata.");
+
+            const jobRaw = snap.data() as JobOrder;
+            const effectiveJob: JobOrder = {
+                ...jobRaw,
+                id: snap.id,
+                phases: Array.isArray(jobRaw.phases) && jobRaw.phases.length > 0 ? jobRaw.phases : (fallbackPhases || []),
+                billOfMaterials:
+                    Array.isArray(jobRaw.billOfMaterials) && jobRaw.billOfMaterials.length > 0
+                        ? jobRaw.billOfMaterials
+                        : (fallbackBOM || []),
+            };
+
+            // FASE 98: Validazione unificata SSoT indipendente da case/traduzione status, MRP o BOM vuota
+            const eligibility = evaluateJobStartEligibility(effectiveJob);
+            if (!eligibility.eligible) {
+                if (eligibility.skipCategory === 'no_cycle') {
+                    throw new Error("Nessun ciclo di lavorazione presente.");
+                }
+                if (eligibility.skipCategory === 'no_date') {
+                    throw new Error("Data di consegna mancante.");
+                }
+                throw new Error(`Impossibile avviare la commessa (${eligibility.reason || `stato attuale: ${jobRaw.status}`}).`);
+            }
+
+            const numData = numeratorsSnap.exists ? numeratorsSnap.data() : null;
+            const currentLastOdl = numData && typeof numData.lastOdlNumber === 'number' && !isNaN(numData.lastOdlNumber)
+                ? numData.lastOdlNumber
+                : (counterSnap.exists ? (Number(counterSnap.data()?.value) || 0) : 0);
+            const currentLastYear = numData && typeof numData.lastOdlYear === 'number' && !isNaN(numData.lastOdlYear)
+                ? numData.lastOdlYear
+                : shortYearNum;
+
+            // FASE 98-BIS: Allineamento campo ODL (priorità identica alla tabella: numeroODLInterno -> numeroODL -> odlNumber -> odl)
+            const explicitInput = getCleanOdlValue(manualOdlNumberStr);
+            const existingOnJob = getJobCleanOdl(effectiveJob);
+
+            let chosenOdl: string;
+            let isPreservingExistingOdl = false;
+            if (existingOnJob && (!explicitInput || explicitInput === existingOnJob)) {
+                chosenOdl = existingOnJob;
+                isPreservingExistingOdl = true;
+            } else if (explicitInput) {
+                chosenOdl = explicitInput;
+            } else {
+                // Generazione automatica dal contatore SSoT settings/numerators
+                chosenOdl = computeNextStandardOdl(currentLastOdl, currentLastYear, shortYearNum).nextOdl;
+            }
+
+            // FASE 84-BIS & 98-BIS: Controllo Anti-Duplicato applicato quando si assegna un ODL nuovo o modificato
+            if (!isPreservingExistingOdl) {
+                const [dupOdlSnap, dupInternoSnap] = await Promise.all([
+                    t.get(adminDb.collection("jobOrders").where("numeroODL", "==", chosenOdl)),
+                    t.get(adminDb.collection("jobOrders").where("numeroODLInterno", "==", chosenOdl)),
+                ]);
+                const conflictingDoc =
+                    dupOdlSnap.docs.find((d) => d.id !== resolvedDocId) ||
+                    dupInternoSnap.docs.find((d) => d.id !== resolvedDocId);
+
+                if (conflictingDoc) {
+                    throw new Error("Attenzione: il numero ODL inserito è già in uso su un'altra commessa.");
+                }
+            }
+
+            // FASE 84 & FASE 98-BIS: Se l'ODL era già assegnato sulla commessa (isPreservingExistingOdl),
+            // NON incrementare/toccare il numeratore globale settings/numerators.
+            const parsedStandard = parseStandardOdl(chosenOdl);
+            const updatePayload: Record<string, any> = {
+                status: 'DA_INIZIARE',
+                odlCreationDate: admin.firestore.Timestamp.fromDate(now),
+                numeroODL: chosenOdl,
+                numeroODLInterno: chosenOdl,
+                updatedAt: admin.firestore.Timestamp.fromDate(now),
+            };
+            if (parsedStandard) {
+                updatePayload.odlCounter = parsedStandard.progressive;
+            }
+            if ((!Array.isArray(jobRaw.phases) || jobRaw.phases.length === 0) && fallbackPhases && fallbackPhases.length > 0) {
+                updatePayload.phases = fallbackPhases;
+            }
+            if ((!Array.isArray(jobRaw.billOfMaterials) || jobRaw.billOfMaterials.length === 0) && fallbackBOM && fallbackBOM.length > 0) {
+                updatePayload.billOfMaterials = fallbackBOM;
+            }
+
+            t.update(jobRef, updatePayload);
+
+            if (!isPreservingExistingOdl && parsedStandard) {
+                const progressive = parsedStandard.progressive;
+                const odlYear = parsedStandard.yearTwoDigits;
+                const newMaxOdl = odlYear === currentLastYear
+                    ? Math.max(currentLastOdl, progressive)
+                    : progressive;
+
+                t.set(
+                    numeratorsRef,
+                    {
+                        lastOdlNumber: newMaxOdl,
+                        lastOdlYear: odlYear,
+                        updatedAt: admin.firestore.Timestamp.fromDate(now),
+                    },
+                    { merge: true }
+                );
+
+                if (newMaxOdl > (counterSnap.exists ? (Number(counterSnap.data()?.value) || 0) : 0)) {
+                    t.set(
+                        counterRef,
+                        { value: newMaxOdl, year: year, updatedAt: admin.firestore.Timestamp.fromDate(now) },
+                        { merge: true }
+                    );
+                }
+            }
+
+            return chosenOdl;
         });
-      }
+
+        await bumpMrpSyncVersion('jobsBom', 'data-management:createODL');
+        revalidatePath('/admin/data-management');
+        revalidatePath('/admin/production-console');
+        revalidatePath('/admin/resource-planning');
+
+        return { success: true, message: `ODL #${result} avviato con successo.`, odlNumber: result };
+    } catch (error) {
+        console.error("Error in createODL:", error);
+        const errMsg = error instanceof Error ? error.message : "Errore interno durante l'avvio.";
+        return { success: false, message: errMsg, error: errMsg };
     }
-
-    const numeratorsRef = adminDb.collection("settings").doc("numerators");
-    const now = new Date();
-    const year = now.getFullYear();
-    const shortYear = year.toString().slice(-2);
-    const shortYearNum = parseInt(shortYear, 10);
-    const counterRef = adminDb.collection("counters").doc(`odl_${year}`);
-
-    const result = await adminDb.runTransaction(async (t) => {
-      const [snap, numeratorsSnap, counterSnap] = await Promise.all([
-        t.get(jobRef),
-        t.get(numeratorsRef),
-        t.get(counterRef),
-      ]);
-      if (!snap.exists) throw new Error("Commessa non trovata.");
-
-      const jobRaw = snap.data() as JobOrder;
-      const effectiveJob: JobOrder = {
-        ...jobRaw,
-        id: snap.id,
-        phases: Array.isArray(jobRaw.phases) && jobRaw.phases.length > 0 ? jobRaw.phases : (fallbackPhases || []),
-        billOfMaterials:
-          Array.isArray(jobRaw.billOfMaterials) && jobRaw.billOfMaterials.length > 0
-            ? jobRaw.billOfMaterials
-            : (fallbackBOM || []),
-      };
-
-      // FASE 98: Validazione unificata SSoT indipendente da case/traduzione status, MRP o BOM vuota
-      const eligibility = evaluateJobStartEligibility(effectiveJob);
-      if (!eligibility.eligible) {
-        if (eligibility.skipCategory === 'no_cycle') {
-          throw new Error("Nessun ciclo di lavorazione presente.");
-        }
-        if (eligibility.skipCategory === 'no_date') {
-          throw new Error("Data di consegna mancante.");
-        }
-        throw new Error(`Impossibile avviare la commessa (${eligibility.reason || `stato attuale: ${jobRaw.status}`}).`);
-      }
-
-      const numData = numeratorsSnap.exists ? numeratorsSnap.data() : null;
-      const currentLastOdl = numData && typeof numData.lastOdlNumber === 'number' && !isNaN(numData.lastOdlNumber)
-        ? numData.lastOdlNumber
-        : (counterSnap.exists ? (Number(counterSnap.data()?.value) || 0) : 0);
-      const currentLastYear = numData && typeof numData.lastOdlYear === 'number' && !isNaN(numData.lastOdlYear)
-        ? numData.lastOdlYear
-        : shortYearNum;
-
-      // FASE 98-BIS: Allineamento campo ODL (priorità identica alla tabella: numeroODLInterno -> numeroODL -> odlNumber -> odl)
-      const explicitInput = getCleanOdlValue(manualOdlNumberStr);
-      const existingOnJob = getJobCleanOdl(effectiveJob);
-
-      let chosenOdl: string;
-      let isPreservingExistingOdl = false;
-      if (existingOnJob && (!explicitInput || explicitInput === existingOnJob)) {
-        chosenOdl = existingOnJob;
-        isPreservingExistingOdl = true;
-      } else if (explicitInput) {
-        chosenOdl = explicitInput;
-      } else {
-        // Generazione automatica dal contatore SSoT settings/numerators
-        chosenOdl = computeNextStandardOdl(currentLastOdl, currentLastYear, shortYearNum).nextOdl;
-      }
-
-      // FASE 84-BIS & 98-BIS: Controllo Anti-Duplicato applicato quando si assegna un ODL nuovo o modificato
-      if (!isPreservingExistingOdl) {
-        const [dupOdlSnap, dupInternoSnap] = await Promise.all([
-          t.get(adminDb.collection("jobOrders").where("numeroODL", "==", chosenOdl)),
-          t.get(adminDb.collection("jobOrders").where("numeroODLInterno", "==", chosenOdl)),
-        ]);
-        const conflictingDoc =
-          dupOdlSnap.docs.find((d) => d.id !== resolvedDocId) ||
-          dupInternoSnap.docs.find((d) => d.id !== resolvedDocId);
-
-        if (conflictingDoc) {
-          throw new Error("Attenzione: il numero ODL inserito è già in uso su un'altra commessa.");
-        }
-      }
-
-      // FASE 84 & FASE 98-BIS: Se l'ODL era già assegnato sulla commessa (isPreservingExistingOdl),
-      // NON incrementare/toccare il numeratore globale settings/numerators.
-      const parsedStandard = parseStandardOdl(chosenOdl);
-      const updatePayload: Record<string, any> = {
-        status: 'DA_INIZIARE',
-        odlCreationDate: admin.firestore.Timestamp.fromDate(now),
-        numeroODL: chosenOdl,
-        numeroODLInterno: chosenOdl,
-        updatedAt: admin.firestore.Timestamp.fromDate(now),
-      };
-      if (parsedStandard) {
-        updatePayload.odlCounter = parsedStandard.progressive;
-      }
-      if ((!Array.isArray(jobRaw.phases) || jobRaw.phases.length === 0) && fallbackPhases && fallbackPhases.length > 0) {
-        updatePayload.phases = fallbackPhases;
-      }
-      if ((!Array.isArray(jobRaw.billOfMaterials) || jobRaw.billOfMaterials.length === 0) && fallbackBOM && fallbackBOM.length > 0) {
-        updatePayload.billOfMaterials = fallbackBOM;
-      }
-
-      t.update(jobRef, updatePayload);
-
-      if (!isPreservingExistingOdl && parsedStandard) {
-        const progressive = parsedStandard.progressive;
-        const odlYear = parsedStandard.yearTwoDigits;
-        const newMaxOdl = odlYear === currentLastYear
-          ? Math.max(currentLastOdl, progressive)
-          : progressive;
-
-        t.set(
-          numeratorsRef,
-          {
-            lastOdlNumber: newMaxOdl,
-            lastOdlYear: odlYear,
-            updatedAt: admin.firestore.Timestamp.fromDate(now),
-          },
-          { merge: true }
-        );
-
-        if (newMaxOdl > (counterSnap.exists ? (Number(counterSnap.data()?.value) || 0) : 0)) {
-          t.set(
-            counterRef,
-            { value: newMaxOdl, year: year, updatedAt: admin.firestore.Timestamp.fromDate(now) },
-            { merge: true }
-          );
-        }
-      }
-
-      return chosenOdl;
-    });
-
-    await bumpMrpSyncVersion('jobsBom', 'data-management:createODL');
-    revalidatePath('/admin/data-management');
-    revalidatePath('/admin/production-console');
-    revalidatePath('/admin/resource-planning');
-
-    return { success: true, message: `ODL #${result} avviato con successo.`, odlNumber: result };
-  } catch (error) { 
-      console.error("Error in createODL:", error);
-      const errMsg = error instanceof Error ? error.message : "Errore interno durante l'avvio.";
-      return { success: false, message: errMsg, error: errMsg }; 
-  }
 }
 
 export async function createMultipleODLs(jobIds: string[]): Promise<{ success: boolean; message: string; error?: string }> {
@@ -1104,12 +1106,12 @@ export async function cancelODL(jobId: string) {
 }
 
 export async function deleteSelectedJobOrders(ids: string[]) {
-  const batch = adminDb.batch();
-  ids.forEach(id => batch.delete(adminDb.collection("jobOrders").doc(id)));
-  await batch.commit();
-  await bumpMrpSyncVersion('jobsBom', 'data-management:deleteSelectedJobOrders');
-  revalidatePath('/admin/data-management');
-  return { success: true, message: 'Eliminate.' };
+    const batch = adminDb.batch();
+    ids.forEach(id => batch.delete(adminDb.collection("jobOrders").doc(id)));
+    await batch.commit();
+    await bumpMrpSyncVersion('jobsBom', 'data-management:deleteSelectedJobOrders');
+    revalidatePath('/admin/data-management');
+    return { success: true, message: 'Eliminate.' };
 }
 
 export async function updateJobOrderCycle(jobId: string, cycleId: string) {
@@ -1122,16 +1124,16 @@ export async function updateJobOrderCycle(jobId: string, cycleId: string) {
 }
 
 export async function getWorkCycles(): Promise<WorkCycle[]> {
-  const snap = await adminDb.collection('workCycles').get();
-  return snap.docs.map(doc => ({ ...doc.data(), id: doc.id }) as WorkCycle);
+    const snap = await adminDb.collection('workCycles').get();
+    return snap.docs.map(doc => ({ ...doc.data(), id: doc.id }) as WorkCycle);
 }
 
 export async function markJobAsPrinted(jobId: string) {
-  try {
-    await adminDb.collection("jobOrders").doc(jobId).update({ isPrinted: true });
-    revalidatePath('/admin/data-management');
-    return { success: true, message: 'Commessa segnata come stampata.' };
-  } catch (error) { return { success: false, message: "Errore." }; }
+    try {
+        await adminDb.collection("jobOrders").doc(jobId).update({ isPrinted: true });
+        revalidatePath('/admin/data-management');
+        return { success: true, message: 'Commessa segnata come stampata.' };
+    } catch (error) { return { success: false, message: "Errore." }; }
 }
 
 export async function updateJobOrderOdlNumber(jobId: string, newOdl: string) {
@@ -1153,7 +1155,7 @@ export async function updateJobOrderOdlNumber(jobId: string, newOdl: string) {
             }
         }
 
-        await adminDb.collection("jobOrders").doc(jobId).update({ 
+        await adminDb.collection("jobOrders").doc(jobId).update({
             numeroODLInterno: finalVal,
             numeroODL: finalVal,
             updatedAt: admin.firestore.Timestamp.now()
@@ -1232,7 +1234,7 @@ export async function updateJobOrder(jobId: string, data: {
         const jobRef = adminDb.collection("jobOrders").doc(jobId);
         const jobSnap = await jobRef.get();
         if (!jobSnap.exists) throw new Error("Commessa non trovata.");
-        
+
         const job = jobSnap.data() as JobOrder;
 
         // Normalizzazione date nel formato standard YYYY-MM-DD
@@ -1347,8 +1349,8 @@ export async function updateJobOrder(jobId: string, data: {
         }
 
         // SMART REMAINDER TRIGGER: If total time changed or phases were regenerated
-        const newExpectedMinutes = parsedExpectedMinutes !== undefined 
-            ? parsedExpectedMinutes 
+        const newExpectedMinutes = parsedExpectedMinutes !== undefined
+            ? parsedExpectedMinutes
             : (job.expectedMinutesDefault !== undefined ? parseSafeDecimal(job.expectedMinutesDefault, 0) : undefined);
         if (newExpectedMinutes !== undefined && (parsedExpectedMinutes !== undefined || (data.workCycleId && data.workCycleId !== job.workCycleId))) {
             const targetArtCode = (finalArticle || oldArticle).toUpperCase().trim();
@@ -1359,7 +1361,7 @@ export async function updateJobOrder(jobId: string, data: {
                 article = articleSnap.exists ? articleSnap.data() as Article : null;
             }
             const historicalAverages = article?.historicalTimes?.averagePhaseTimes || [];
-            
+
             const currentPhases = updatePayload.phases || job.phases || [];
             if (currentPhases.length > 0) {
                 updatePayload.phases = distributeTheoreticalTimes(newExpectedMinutes, currentPhases, historicalAverages, updatePayload.qta);
@@ -1428,7 +1430,7 @@ export async function updateJobOrder(jobId: string, data: {
 
         if (newJobId !== jobId) {
             console.log(`[UPDATE_JOB] Renaming document ID from "${jobId}" to "${newJobId}"`);
-            
+
             // Check if a document already exists for this order PF and year
             const existsCheck = await checkJobOrderExists(adminDb, updatePayload.ordinePF, targetAnno);
             if (existsCheck.exists && existsCheck.existingJobId !== jobId) {
@@ -1545,8 +1547,8 @@ export async function updateJobOrder(jobId: string, data: {
             (safeUpdatedFields as any).assignedDate = undefined;
         }
 
-        return { 
-            success: true, 
+        return {
+            success: true,
             message: "Commessa aggiornata con successo.",
             newJobId: newJobId,
             updatedFields: safeUpdatedFields
@@ -1575,13 +1577,13 @@ export async function saveSmartJobOrder(data: {
     overwriteExistingArticleBom?: boolean;
 }) {
     const { cliente, ordinePF, articleCode, description, dataConsegnaFinale, dataFinePreparazione, workCycleId, qta, billOfMaterials, expectedMinutes, fieldValues, department, isEdit, overwriteExistingArticleBom } = data;
-    
+
     try {
         const finalDeliveryDate = normalizeDateStr(dataConsegnaFinale) || '';
         const annoCompetenza = extractAnnoCompetenza(finalDeliveryDate);
         const compositeId = generateJobDocumentId(ordinePF, annoCompetenza);
         const jobRef = adminDb.collection("jobOrders").doc(compositeId);
-        
+
         // Check if job exists
         const existingJob = await jobRef.get();
         if (!isEdit) {
@@ -1606,7 +1608,7 @@ export async function saveSmartJobOrder(data: {
 
         // Create phases and distribute times
         let phases = await createPhasesFromCycle(workCycleId);
-        
+
         if (expectedMinutes && expectedMinutes > 0) {
             console.log(`[SAVE_SMART] Triggering distribution for ${expectedMinutes} mins`);
             const historicalAverages = article?.historicalTimes?.averagePhaseTimes || [];
@@ -1690,7 +1692,7 @@ export async function saveSmartJobOrder(data: {
             status: 'IN_PIANIFICAZIONE',
             ordinePF: ordinePF,
             annoCompetenza: annoCompetenza,
-            numeroODL: "", 
+            numeroODL: "",
             cliente: cliente,
             qta: qta,
             details: articleCode.toUpperCase().trim(),
@@ -1760,11 +1762,11 @@ export async function forceRecalculateEstimates() {
 
             // Check if phases have 0 time
             const needsCalculation = (job.phases || []).every(p => !p.expectedMinutesPerPiece || p.expectedMinutesPerPiece === 0);
-            
+
             if (needsCalculation && job.phases && job.phases.length > 0) {
                 const article = articlesMap.get(job.details.toUpperCase());
                 const historicalAverages = article?.historicalTimes?.averagePhaseTimes || [];
-                
+
                 // If the job has a cycle, ensure weights are up to date
                 if (job.workCycleId && cyclesMap.has(job.workCycleId)) {
                     const cycle = cyclesMap.get(job.workCycleId)!;
@@ -1777,8 +1779,8 @@ export async function forceRecalculateEstimates() {
                 // MATH FIX: Pass job.qta to ensure minutes-per-piece division
                 const updatedPhases = distributeTheoreticalTimes(expectedMins, job.phases, historicalAverages, job.qta);
                 console.log(`[MIGRATE] Job ${job.ordinePF} recalculated. Phases[0] time: ${updatedPhases[0]?.expectedMinutesPerPiece}`);
-                
-                batch.update(adminDb.collection("jobOrders").doc(job.id), { 
+
+                batch.update(adminDb.collection("jobOrders").doc(job.id), {
                     phases: updatedPhases,
                     updatedAt: admin.firestore.Timestamp.now()
                 });
@@ -1820,7 +1822,7 @@ export async function healGhostJobOrders(): Promise<{ success: boolean; message:
 
             if (currentId !== correctId) {
                 console.log(`[HEAL_GHOST] Mismatch detected: Document ID "${currentId}", internal ordinePF "${job.ordinePF}" (correct ID: "${correctId}")`);
-                
+
                 // Read correct document to check if it already exists
                 const correctDocRef = adminDb.collection("jobOrders").doc(correctId);
                 const correctDocSnap = await correctDocRef.get();
@@ -1917,7 +1919,7 @@ export async function healGhostJobOrders(): Promise<{ success: boolean; message:
 
         revalidatePath('/admin/data-management');
         revalidatePath('/admin/production-console');
-        
+
         return { success: true, message: `Sanificazione completata: ${healedCount} commesse orfane corrette.`, healedCount };
     } catch (error) {
         console.error("Errore durante healGhostJobOrders:", error);
@@ -1946,7 +1948,7 @@ export async function healJobOrdersSanitization(): Promise<{ success: boolean; m
         for (const doc of jobsSnap.docs) {
             const rawData = doc.data();
             const currentId = doc.id;
-            
+
             let needsHeal = false;
             const updatePayload: Record<string, any> = {};
 
@@ -1956,7 +1958,7 @@ export async function healJobOrdersSanitization(): Promise<{ success: boolean; m
                 if (typeof val === 'string' && (val.includes('-PF') || val.includes('/PF'))) {
                     let restoredVal = val.replace(/-PF/g, "/PF");
                     restoredVal = restoredVal.replace(/\/PF(\d)/g, "/PF.$1");
-                    
+
                     if (restoredVal !== val) {
                         // Apply self-validation only to the primary ordinePF field
                         if (key === 'ordinePF') {
@@ -2082,17 +2084,17 @@ export async function healJobOrdersSanitization(): Promise<{ success: boolean; m
         revalidatePath('/admin/production-console');
         revalidatePath('/admin/resource-planning');
 
-        return { 
-            success: true, 
-            message: `Sanificazione completata con successo: ${healedCount} commesse ripristinate con slashes '/' e punti '.' originari.`, 
-            healedCount 
+        return {
+            success: true,
+            message: `Sanificazione completata con successo: ${healedCount} commesse ripristinate con slashes '/' e punti '.' originari.`,
+            healedCount
         };
     } catch (error) {
         console.error("Errore durante healJobOrdersSanitization:", error);
-        return { 
-            success: false, 
-            message: "Errore durante il ripristino: " + (error instanceof Error ? error.message : "Errore sconosciuto"), 
-            healedCount: 0 
+        return {
+            success: false,
+            message: "Errore durante il ripristino: " + (error instanceof Error ? error.message : "Errore sconosciuto"),
+            healedCount: 0
         };
     }
 }
@@ -2108,27 +2110,27 @@ export async function saveSmartPastedJobOrders(data: {
 }[]) {
     try {
         const [articlesSnap, cyclesSnap, templatesSnap, globalSettingsSnap, rawMaterialsSnap] = await Promise.all([
-            adminDb.collection("articles").get(), 
+            adminDb.collection("articles").get(),
             adminDb.collection("workCycles").get(),
             adminDb.collection("workPhaseTemplates").get(),
             adminDb.collection("settings").doc("global").get(),
             adminDb.collection("rawMaterials").get()
         ]);
-        
+
         const globalSettings = globalSettingsSnap.exists ? globalSettingsSnap.data() : null;
         const rawMaterialsList = rawMaterialsSnap.docs.map(doc => doc.data() as RawMaterial);
-        
+
         const articlesMap = new Map(articlesSnap.docs
             .map(d => {
                 const code = String(d.data()?.code || d.id).toUpperCase().trim();
                 return [code, { ...d.data(), id: d.id, code: d.data()?.code || d.id } as Article];
             })
         );
-        
+
         const templatesMap = new Map(templatesSnap.docs.map(d => [d.id, d.data() as WorkPhaseTemplate]));
 
         const newJobs: JobOrder[] = [];
-        
+
         // 1. Controllo duplicati interni nel set incollato (per ordinePF + anno)
         const seenKeys = new Set<string>();
         for (const row of data) {
@@ -2192,7 +2194,7 @@ export async function saveSmartPastedJobOrders(data: {
                 id: compositeId,
                 status: 'IN_PIANIFICAZIONE',
                 postazioneLavoro: 'Da Assegnare',
-                cliente: row.cliente ? row.cliente.trim() : 'N/D', 
+                cliente: row.cliente ? row.cliente.trim() : 'N/D',
                 ordinePF: row.ordinePF,
                 annoCompetenza: annoCompetenza,
                 numeroODL: null,
@@ -2237,7 +2239,7 @@ export async function saveSmartPastedJobOrders(data: {
 export async function getOptimizedODLData(jobId: string) {
     const decodedId = decodeURIComponent(jobId);
     const jobSnap = await adminDb.collection("jobOrders").doc(decodedId).get();
-    
+
     if (!jobSnap.exists) {
         return null;
     }
