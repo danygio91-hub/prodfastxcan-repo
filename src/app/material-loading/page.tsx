@@ -10,7 +10,6 @@ import { format } from 'date-fns';
 
 import AuthGuard from '@/components/AuthGuard';
 import AppShell from '@/components/layout/AppShell';
-import OperatorNavMenu from '@/components/operator/OperatorNavMenu';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle, CardFooter } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
@@ -287,7 +286,7 @@ export default function MaterialLoadingPage() {
         setStep('scan_material');
     };
 
-    if (authLoading || !operator) {
+    if (authLoading || !operator || !canAccessMaterialLoading(operator)) {
         return <AppShell><div className="flex items-center justify-center h-full"><Loader2 className="h-12 w-12 animate-spin text-primary" /></div></AppShell>;
     }
     
@@ -299,7 +298,6 @@ export default function MaterialLoadingPage() {
         <AuthGuard>
             <AppShell>
                 <div className="space-y-6 max-w-xl mx-auto">
-                    <OperatorNavMenu />
                      <Card>
                         <CardHeader>
                             <CardTitle className="flex items-center gap-3"><Package className="h-7 w-7 text-primary" /> Carico Merce Rapido</CardTitle>

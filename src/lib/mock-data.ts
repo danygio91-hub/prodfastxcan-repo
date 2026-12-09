@@ -32,12 +32,10 @@ export const initialOperators: Operator[] = [
   { id: 'op-4', nome: 'Paola', reparto: ['MAG'], stato: 'inattivo', role: 'operator', privacySigned: false, nome_normalized: 'paola', isReal: true },
 ];
 export const initialDepartments: Department[] = [
-  { id: 'CP', code: 'CP', name: 'Assemblaggio Componenti Elettronici', macroAreas: ['PRODUZIONE'], dependsOnPreparation: true },
-  { id: 'CG', code: 'CG', name: 'Controllo Qualità', macroAreas: ['QLTY_PACK'] },
-  { id: 'BF', code: 'BF', name: 'Burattatura e Finitura', macroAreas: ['PRODUZIONE'], dependsOnPreparation: true },
-  { id: 'MAG', code: 'MAG', name: 'Magazzino', macroAreas: ['PREPARAZIONE', 'QLTY_PACK'] },
-  { id: 'Collaudo', code: 'Collaudo', name: 'Collaudo e Test Funzionali', macroAreas: ['QLTY_PACK'] },
-  { id: 'Officina', code: 'Officina', name: 'Officina', macroAreas: ['PRODUZIONE'] },
+  { id: 'CP', code: 'CP', name: 'Connessioni Piccole', macroAreas: ['PRODUZIONE'], dependsOnPreparation: true },
+  { id: 'CG', code: 'CG', name: 'Connessioni Grandi', macroAreas: ['PRODUZIONE'], dependsOnPreparation: true },
+  { id: 'BF', code: 'BF', name: 'Barre Flessibili', macroAreas: ['PRODUZIONE'], dependsOnPreparation: false },
+  { id: 'MAG', code: 'MAG', name: 'Magazzino', macroAreas: ['PREPARAZIONE', 'QLTY_PACK'], dependsOnPreparation: false },
 ];
 export const initialWorkPhaseTemplates: WorkPhaseTemplate[] = [
   { id: 'phase-template-1', name: 'Taglio Treccia/Corda', description: 'Raccolta e preparazione di treccia e corda.', departmentCodes: ['MAG'], sequence: -3, type: 'preparation', tracksTime: true, requiresMaterialScan: true, requiresMaterialSearch: false, allowedMaterialTypes: ['BOB', 'PF3V0'] },
@@ -55,11 +53,9 @@ export const initialWorkstations: Workstation[] = [
   { id: 'ws-4', name: 'Postazione Finitura Manuale', departmentCode: 'BF' },
 ];
 export const initialDepartmentMap: Record<string, string> = {
-  CP: 'Assemblaggio Componenti Elettronici',
-  CG: 'Controllo Qualità',
-  BF: 'Burattatura e Finitura',
+  CP: 'Connessioni Piccole',
+  CG: 'Connessioni Grandi',
+  BF: 'Barre Flessibili',
   MAG: 'Magazzino',
-  Collaudo: 'Collaudo e Test Funzionali',
-  Officina: 'Officina',
   'N/D': 'Non Definito',
 };

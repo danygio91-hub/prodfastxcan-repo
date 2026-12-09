@@ -4,7 +4,7 @@
 import { revalidatePath } from 'next/cache';
 import { adminDb } from '@/lib/firebase-admin';
 import * as admin from 'firebase-admin';
-import { ensureAdmin } from '@/lib/server-auth';
+import { ensureStrictAdmin } from '@/lib/server-auth';
 import type { Operator } from '@/types';
 
 const PRIVACY_DOC_ID = "currentPolicy";
@@ -38,7 +38,7 @@ export async function savePrivacyPolicy(
   content: string,
   uid: string
 ): Promise<{ success: boolean; message: string }> {
-  await ensureAdmin(uid);
+  await ensureStrictAdmin(uid);
 
   try {
     const policyRef = adminDb.collection(CONFIG_COLLECTION).doc(PRIVACY_DOC_ID);

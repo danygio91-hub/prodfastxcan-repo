@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import { gunzipSync } from 'node:zlib';
 import * as admin from 'firebase-admin';
 import { adminDb } from '@/lib/firebase-admin';
-import { ensureAdmin } from '@/lib/server-auth';
+import { ensureStrictAdmin } from '@/lib/server-auth';
 import { bumpMrpSyncVersion } from '@/lib/mrp-sync';
 import {
   FIRESTORE_BATCH_LIMIT,
@@ -93,7 +93,7 @@ export async function POST(request: Request) {
   const startedAt = Date.now();
   let currentAdmin;
   try {
-    currentAdmin = await ensureAdmin();
+    currentAdmin = await ensureStrictAdmin();
   } catch (authErr: any) {
     const message = authErr instanceof Error ? authErr.message : 'Accesso negato.';
     const status = message.includes('Token') ? 401 : 403;

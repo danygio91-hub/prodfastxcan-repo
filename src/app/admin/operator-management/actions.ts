@@ -1,70 +1,32 @@
-
 'use server';
 
 import { revalidatePath } from 'next/cache';
-import * as z from 'zod';
 import { adminDb } from '@/lib/firebase-admin';
 import { type Operator, type Department } from '@/types';
 import { ensureAdmin } from '@/lib/server-auth';
 import { assertCanManageOperatorTarget } from '@/lib/server-auth-guards';
-
-const AUTH_EMAIL_DOMAIN = 'prodfastxcan.app';
-
-// --- Schemas ---
-
-const operatorSkillSchema = z.object({
-  phaseId: z.string().min(1, 'Selezionare una fase di lavorazione'),
-  isHardSkill: z.boolean(),
-  efficiencyPercent: z.coerce.number().min(1).max(100),
-});
-
-const operatorFormSchema = z.object({
-  id: z.string().optional(),
-  nome: z.string().min(1, 'Il nome è obbligatorio.'),
-  email: z.string().email("L'email è obbligatoria e deve essere valida.").refine(email => email.endsWith('@prodfastxcan.app'), {
-    message: "L'email deve terminare con @prodfastxcan.app",
-  }),
-  reparto: z.array(z.string()).max(3, "Massimo 3 reparti.").optional(),
-  role: z.enum(['admin', 'supervisor', 'operator'], {
-    errorMap: () => ({ message: 'Selezionare un ruolo valido.' }),
-  }),
-  canAccessInventory: z.boolean().optional(),
-  canAccessMaterialWithdrawal: z.boolean().optional(),
-  canManageMaterialSessions: z.boolean().optional(),
-  canManagePackingList: z.boolean().optional(),
-  isReal: z.boolean().optional(),
-  skills: z.array(operatorSkillSchema).optional(),
-}).refine(data => {
-    // If the role is 'operator', 'reparto' must be an array with at least one item.
-    if (data.role === 'operator') {
-        return data.reparto && data.reparto.length > 0;
-    }
-    // For other roles, this validation is not needed.
-    return true;
-}, {
-    // This message will be shown if the refinement fails.
-    message: "Selezionare almeno un reparto per il ruolo operatore.",
-    // We target the 'reparto' field for displaying the error.
-    path: ["reparto"],
-});
-
-// --- Actions ---
+import {
+  operatorFormSchema,
+  findDuplicateOperatorConflict,
+  type OperatorFormValues,
+} from '@/lib/operator-validation-utils';
 
 export async function getOperators(): Promise<Operator[]> {
   const operatorSnapshot = await adminDb.collection('operators').get();
-  const operatorList = operatorSnapshot.docs.map(doc => doc.data() as Operator);
-  return operatorList;
+  return operatorSnapshot.docs.map((doc) => ({ ...doc.data(), id: doc.id } as Operator));
 }
 
 export async function getDepartments(): Promise<Department[]> {
-  const snapshot = await adminDb.collection("departments").get();
+  const snapshot = await adminDb.collection('departments').get();
   if (snapshot.empty) {
-      return [];
+    return [];
   }
-  return snapshot.docs.map(d => d.data() as Department);
+  return snapshot.docs.map((d) => ({ ...d.data(), id: d.id } as Department));
 }
 
-export async function saveOperator(rawData: z.infer<typeof operatorFormSchema>): Promise<{ success: boolean; message: string; errors?: any }> {
+export async function saveOperator(
+  rawData: OperatorFormValues
+): Promise<{ success: boolean; message: string; errors?: any }> {
   try {
     const actor = await ensureAdmin();
     const validatedFields = operatorFormSchema.safeParse(rawData);
@@ -81,13 +43,18 @@ export async function saveOperator(rawData: z.infer<typeof operatorFormSchema>):
     const nome = validatedFields.data.nome.trim();
     const role = validatedFields.data.role;
     const nome_normalized = nome.toLowerCase();
+    const emailNormalized = email.trim().toLowerCase();
+
+    const allOperatorsSnap = await adminDb.collection('operators').get();
+    const allOperators = allOperatorsSnap.docs.map(
+      (doc) => ({ ...doc.data(), id: doc.id } as Operator)
+    );
 
     if (id) {
-      const existingSnap = await adminDb.collection("operators").doc(id).get();
-      const existingRole = existingSnap.exists ? (existingSnap.data() as Operator)?.role : undefined;
+      const existingOp = allOperators.find((op) => op.id === id);
       assertCanManageOperatorTarget(actor, {
         action: 'update',
-        targetExistingRole: existingRole,
+        targetExistingRole: existingOp?.role,
         requestedRole: role,
       });
     } else {
@@ -97,64 +64,114 @@ export async function saveOperator(rawData: z.infer<typeof operatorFormSchema>):
       });
     }
 
+    const duplicateError = findDuplicateOperatorConflict(allOperators, {
+      id,
+      nome,
+      email: emailNormalized,
+    });
+    if (duplicateError) {
+      return { success: false, message: duplicateError };
+    }
+
+    const normalizedReparto =
+      role === 'operator'
+        ? Array.from(new Set((validatedFields.data.reparto || []).map((r) => r.trim()).filter(Boolean)))
+        : [];
+
     const dataToSave: Partial<Operator> = {
       nome,
-      reparto: validatedFields.data.reparto || [],
+      reparto: normalizedReparto,
       role,
       nome_normalized,
-      email: email.trim().toLowerCase(), // Use the provided email
+      email: emailNormalized,
       canAccessInventory: validatedFields.data.canAccessInventory || false,
       canAccessMaterialWithdrawal: validatedFields.data.canAccessMaterialWithdrawal || false,
       canManageMaterialSessions: validatedFields.data.canManageMaterialSessions || false,
       canManagePackingList: validatedFields.data.canManagePackingList || false,
       isReal: validatedFields.data.isReal ?? true,
-      ...(validatedFields.data.skills !== undefined ? { skills: validatedFields.data.skills } : {}),
     };
 
     if (id) {
-      // Update existing operator
-      await adminDb.collection("operators").doc(id).set(dataToSave, { merge: true });
+      await adminDb.collection('operators').doc(id).set(dataToSave, { merge: true });
       revalidatePath('/admin/operator-management');
       revalidatePath('/admin/attendance-calendar');
       return { success: true, message: 'Operatore aggiornato con successo.' };
     } else {
-      // Add new operator
       const newId = `op-${Date.now()}`;
       const newOperator: Operator = {
         id: newId,
         ...dataToSave,
-        stato: 'inattivo', // Default state for new operators
-        privacySigned: false, // Default privacy status
+        stato: 'inattivo',
+        privacySigned: false,
       } as Operator;
-      await adminDb.collection("operators").doc(newId).set(newOperator);
+      await adminDb.collection('operators').doc(newId).set(newOperator);
       revalidatePath('/admin/operator-management');
       revalidatePath('/admin/attendance-calendar');
       return { success: true, message: 'Operatore aggiunto con successo.' };
     }
   } catch (error: any) {
-    console.error("Error saving operator:", error);
-    return { success: false, message: error?.message || "Errore durante il salvataggio dell'operatore." };
+    console.error('Error saving operator:', error);
+    return {
+      success: false,
+      message: error?.message || "Errore durante il salvataggio dell'operatore.",
+    };
   }
 }
 
 export async function deleteOperator(id: string): Promise<{ success: boolean; message: string }> {
   try {
     const actor = await ensureAdmin();
-    const targetRef = adminDb.collection("operators").doc(id);
+    const targetRef = adminDb.collection('operators').doc(id);
     const targetSnap = await targetRef.get();
-    const targetRole = targetSnap.exists ? (targetSnap.data() as Operator)?.role : undefined;
+    const targetData = targetSnap.exists ? (targetSnap.data() as Operator) : undefined;
 
     assertCanManageOperatorTarget(actor, {
       action: 'delete',
-      targetExistingRole: targetRole,
+      targetExistingRole: targetData?.role,
     });
+
+    if (actor.id === id || (actor.uid && targetData?.uid && actor.uid === targetData.uid)) {
+      return {
+        success: false,
+        message: 'Operazione negata: non puoi eliminare il tuo stesso account.',
+      };
+    }
+
+    if (targetData && (targetData.stato === 'attivo' || Boolean(targetData.activePhaseName))) {
+      return {
+        success: false,
+        message:
+          "Impossibile eliminare: l'operatore ha una timbratura attiva. Mettilo prima in pausa dalla Torre di Controllo.",
+      };
+    }
+
+    const identityIds = Array.from(new Set([id, targetData?.uid].filter(Boolean) as string[]));
+    if (identityIds.length > 0) {
+      const openSessionsSnap = await adminDb
+        .collection('materialSessions')
+        .where('status', '==', 'open')
+        .get();
+      const hasOpenSession = openSessionsSnap.docs.some((doc) =>
+        identityIds.includes(String(doc.data()?.operatorId || '').trim())
+      );
+      if (hasOpenSession) {
+        return {
+          success: false,
+          message:
+            "Impossibile eliminare: l'operatore ha sessioni materiale aperte. Chiudile prima di procedere.",
+        };
+      }
+    }
 
     await targetRef.delete();
     revalidatePath('/admin/operator-management');
     revalidatePath('/admin/attendance-calendar');
     return { success: true, message: 'Operatore eliminato con successo.' };
   } catch (error: any) {
-    console.error("Error deleting operator:", error);
-    return { success: false, message: error?.message || "Errore durante l'eliminazione dell'operatore." };
+    console.error('Error deleting operator:', error);
+    return {
+      success: false,
+      message: error?.message || "Errore durante l'eliminazione dell'operatore.",
+    };
   }
 }

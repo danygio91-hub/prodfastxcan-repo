@@ -4,7 +4,7 @@
 import { revalidatePath } from 'next/cache';
 import { adminDb } from '@/lib/firebase-admin';
 import * as admin from 'firebase-admin';
-import { ensureAdmin } from '@/lib/server-auth';
+import { ensureStrictAdmin } from '@/lib/server-auth';
 import type { JobOrder, MaterialWithdrawal, RawMaterial } from '@/types';
 
 async function deleteAllFromCollection(collectionName: string) {
@@ -19,7 +19,7 @@ async function deleteAllFromCollection(collectionName: string) {
 
 export async function resetAllJobOrders(uid: string): Promise<{ success: boolean; message: string }> {
   try {
-    await ensureAdmin(uid);
+    await ensureStrictAdmin(uid);
     const jobsSnapshot = await adminDb.collection("jobOrders").where("status", "in", ["DA_INIZIARE", "IN_PREPARAZIONE", "PRONTO_PROD", "IN_PRODUZIONE", "FINE_PRODUZIONE", "QLTY_PACK", "CHIUSO", "paused", "suspended", "planned", "production"] as any[]).get();
     const jobsBatch = adminDb.batch();
     jobsSnapshot.forEach(doc => jobsBatch.delete(doc.ref));
@@ -47,7 +47,7 @@ export async function resetAllJobOrders(uid: string): Promise<{ success: boolean
 
 export async function resetAllRawMaterials(uid: string): Promise<{ success: boolean; message: string }> {
   try {
-    await ensureAdmin(uid);
+    await ensureStrictAdmin(uid);
     const materialsCount = await deleteAllFromCollection("rawMaterials");
     const withdrawalsCount = await deleteAllFromCollection("materialWithdrawals");
     revalidatePath('/admin/raw-material-management');
@@ -59,7 +59,7 @@ export async function resetAllRawMaterials(uid: string): Promise<{ success: bool
 
 export async function resetAllActiveSessions(uid: string): Promise<{ success: boolean; message: string }> {
   try {
-    await ensureAdmin(uid);
+    await ensureStrictAdmin(uid);
     const logoutTriggerRef = adminDb.collection('system').doc('logoutTrigger');
     await logoutTriggerRef.set({ timestamp: new Date().getTime() }, { merge: true });
     return { success: true, message: 'Segnale di reset sessioni inviato.' };
@@ -75,7 +75,7 @@ export async function resetAllActiveSessions(uid: string): Promise<{ success: bo
 
 export async function resetAllPrivacySignatures(uid: string): Promise<{ success: boolean; message: string }> {
   try {
-    await ensureAdmin(uid);
+    await ensureStrictAdmin(uid);
     const querySnapshot = await adminDb.collection("operators").get();
     const batch = adminDb.batch();
     let count = 0;
@@ -95,7 +95,7 @@ export async function resetAllPrivacySignatures(uid: string): Promise<{ success:
 
 export async function resetAllWorkInProgress(uid: string): Promise<{ success: boolean; message: string }> {
   try {
-    await ensureAdmin(uid);
+    await ensureStrictAdmin(uid);
     const batch = adminDb.batch();
     const jobsSnapshot = await adminDb.collection("jobOrders").where("status", "in", ["IN_PRODUZIONE", "PRONTO_PROD", "IN_PREPARAZIONE", "production", "suspended"] as any[]).get();
     jobsSnapshot.forEach(docSnap => {
@@ -117,7 +117,13 @@ export async function resetAllWorkInProgress(uid: string): Promise<{ success: bo
     const operatorsSnapshot = await adminDb.collection("operators").where("role", "in", ["operator", "supervisor"]).get();
     operatorsSnapshot.forEach(docSnap => {
       if (docSnap.data().stato !== 'inattivo') {
-        batch.update(docSnap.ref, { stato: 'inattivo', activeJobId: null, activePhaseName: null });
+        batch.update(docSnap.ref, {
+          stato: 'inattivo',
+          activeJobId: null,
+          activeJobDocId: null,
+          activePhaseName: null,
+          activeSessionStart: null,
+        });
       }
     });
     await batch.commit();
@@ -130,7 +136,7 @@ export async function resetAllWorkInProgress(uid: string): Promise<{ success: bo
 
 export async function resetRawMaterialHistory(uid: string): Promise<{ success: boolean; message: string }> {
   try {
-    await ensureAdmin(uid);
+    await ensureStrictAdmin(uid);
     const materialsSnapshot = await adminDb.collection("rawMaterials").get();
     const batch = adminDb.batch();
     materialsSnapshot.forEach(doc => {
@@ -147,7 +153,7 @@ export async function resetRawMaterialHistory(uid: string): Promise<{ success: b
 
 export async function resetAllWithdrawals(uid: string): Promise<{ success: boolean; message: string }> {
   try {
-    await ensureAdmin(uid);
+    await ensureStrictAdmin(uid);
     const withdrawalsSnapshot = await adminDb.collection("materialWithdrawals").get();
     const withdrawals = withdrawalsSnapshot.docs.map(doc => ({ ...doc.data(), id: doc.id }) as any);
     if (withdrawals.length === 0) return { success: true, message: 'Nessun prelievo da resettare.' };

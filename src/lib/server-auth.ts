@@ -4,9 +4,11 @@ import { adminAuth, adminDb } from './firebase-admin';
 import type { Operator } from '@/types';
 import {
   assertAdminOrSupervisor,
+  assertStrictAdmin,
   assertAuthenticatedOperator,
   assertCanAccessInventory,
   assertCanAccessManualWithdrawal,
+  assertCanAccessMaterialLoading,
   assertCanFastForwardToFinishing,
   assertCanManagePackingList,
 } from './server-auth-guards';
@@ -81,6 +83,17 @@ export async function ensureAdmin(
   return operator;
 }
 
+/**
+ * Assicurati che l'utente sia esclusivamente `role === 'admin'` (rifiuta anche `supervisor`).
+ */
+export async function ensureStrictAdmin(
+  _clientUID_UNUSED?: string | undefined | null
+): Promise<AdminOperator> {
+  const operator = await requireAuthenticatedOperator();
+  assertStrictAdmin(operator);
+  return operator;
+}
+
 export async function requirePackingOperator(): Promise<AdminOperator> {
   const operator = await requireAuthenticatedOperator();
   assertCanManagePackingList(operator);
@@ -96,6 +109,12 @@ export async function requireInventoryOperator(): Promise<AdminOperator> {
 export async function requireManualWithdrawalOperator(): Promise<AdminOperator> {
   const operator = await requireAuthenticatedOperator();
   assertCanAccessManualWithdrawal(operator);
+  return operator;
+}
+
+export async function requireMaterialLoadingOperator(): Promise<AdminOperator> {
+  const operator = await requireAuthenticatedOperator();
+  assertCanAccessMaterialLoading(operator);
   return operator;
 }
 

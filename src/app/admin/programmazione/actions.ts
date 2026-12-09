@@ -738,7 +738,13 @@ export async function updateJobExecutionStatus(
 
             const batch = adminDb.batch();
             activeOpSnaps.forEach(opDoc => {
-                batch.update(opDoc.ref, { stato: 'inattivo', activePhaseName: null, activeJobId: null });
+                batch.update(opDoc.ref, {
+                    stato: 'inattivo',
+                    activePhaseName: null,
+                    activeJobId: null,
+                    activeJobDocId: null,
+                    activeSessionStart: null,
+                });
             });
 
             const resetPhases = (job.phases || []).map(p => ({
@@ -867,7 +873,13 @@ export async function updateJobExecutionStatus(
 
             const batch = adminDb.batch();
             activeOpSnaps.forEach(opDoc => {
-                batch.update(opDoc.ref, { stato: 'inattivo', activePhaseName: null, activeJobId: null });
+                batch.update(opDoc.ref, {
+                    stato: 'inattivo',
+                    activePhaseName: null,
+                    activeJobId: null,
+                    activeJobDocId: null,
+                    activeSessionStart: null,
+                });
             });
 
             const earlyCompletion = computeEarlyCompletionSchedulePatch(job, 'Completato Prod.');
@@ -922,7 +934,13 @@ export async function updateJobExecutionStatus(
 
             const batch = adminDb.batch();
             activeOpSnaps.forEach(opDoc => {
-                batch.update(opDoc.ref, { stato: 'inattivo', activePhaseName: null, activeJobId: null });
+                batch.update(opDoc.ref, {
+                    stato: 'inattivo',
+                    activePhaseName: null,
+                    activeJobId: null,
+                    activeJobDocId: null,
+                    activeSessionStart: null,
+                });
             });
 
             const earlyCompletion = computeEarlyCompletionSchedulePatch(job, 'Spedito');

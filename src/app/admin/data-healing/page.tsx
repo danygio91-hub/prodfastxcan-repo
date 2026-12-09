@@ -597,7 +597,7 @@ export default function AdministrationDataHealingPage() {
     }
 
     return (
-        <AdminAuthGuard>
+        <AdminAuthGuard allowedRoles={['admin']}>
             <AppShell>
                 <div className="p-6 max-w-7xl mx-auto space-y-8">
                     {/* Header */}

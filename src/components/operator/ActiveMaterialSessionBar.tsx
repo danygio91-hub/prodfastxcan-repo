@@ -8,7 +8,7 @@ import * as z from 'zod';
 import { useActiveMaterialSession } from '@/contexts/ActiveMaterialSessionProvider';
 import type { IndependentMaterialSession } from '@/types';
 import { useAuth } from '@/components/auth/AuthProvider';
-import { canManageGlobalSessions } from '@/lib/permissions-utils';
+import { canManageGlobalSessions, isMaterialSessionOwnedByOperator } from '@/lib/permissions-utils';
 import { useToast } from '@/hooks/use-toast';
 import { Button } from '@/components/ui/button';
 import {
@@ -523,7 +523,7 @@ export default function ActiveMaterialSessionBar() {
                     <ScrollArea className="h-[calc(100vh-180px)] pr-4">
                         <div className="grid gap-4 py-6">
                             {activeSessions.map((session) => {
-                                const isMine = session.operatorId === user?.uid;
+                                const isMine = isMaterialSessionOwnedByOperator(session.operatorId, operator, user?.uid);
                                 return (
                                     <div key={session.id} className="p-4 border-2 rounded-2xl space-y-4 bg-slate-900 border-slate-800 shadow-xl shadow-slate-950/40 transition-all relative overflow-hidden group">
                                         {!isMine && (

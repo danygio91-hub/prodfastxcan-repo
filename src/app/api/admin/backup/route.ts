@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { gzipSync } from 'node:zlib';
 import { adminAuth, adminDb } from '@/lib/firebase-admin';
-import { ensureAdmin } from '@/lib/server-auth';
+import { ensureStrictAdmin } from '@/lib/server-auth';
 import {
   buildBackupPayloadV2,
   chunkArray,
@@ -68,7 +68,7 @@ async function exportAuthUsersSafe(): Promise<BackupAuthUser[]> {
 export async function GET(request: Request) {
   let adminOperator;
   try {
-    adminOperator = await ensureAdmin();
+    adminOperator = await ensureStrictAdmin();
   } catch (authErr: any) {
     const message = authErr instanceof Error ? authErr.message : 'Accesso negato.';
     const status = message.includes('Token') ? 401 : 403;
@@ -208,3 +208,4 @@ export async function GET(request: Request) {
     );
   }
 }
+

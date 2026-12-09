@@ -6,6 +6,7 @@ import * as z from 'zod';
 import { adminDb } from '@/lib/firebase-admin';
 import * as admin from 'firebase-admin';
 import type { Packaging, PackagingAssociation } from '@/types';
+import { ensureAdmin } from '@/lib/server-auth';
 
 // --- Schemas ---
 const packagingSchema = z.object({
@@ -24,6 +25,7 @@ export async function getPackagingItems(): Promise<Packaging[]> {
 }
 
 export async function savePackagingItem(formData: FormData) {
+  await ensureAdmin();
   const rawData = {
     id: formData.get('id') || undefined,
     name: formData.get('name'),
@@ -61,6 +63,7 @@ export async function savePackagingItem(formData: FormData) {
 
 export async function deletePackagingItem(id: string): Promise<{ success: boolean; message: string }> {
   try {
+    await ensureAdmin();
     await adminDb.collection('packaging').doc(id).delete();
     revalidatePath('/admin/packaging-management');
     return { success: true, message: 'Imballo eliminato con successo.' };

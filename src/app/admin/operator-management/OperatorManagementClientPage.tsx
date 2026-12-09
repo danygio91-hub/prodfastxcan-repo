@@ -1,66 +1,60 @@
-
 "use client";
 
 import React, { useState, useEffect } from 'react';
-import * as z from 'zod';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { useToast } from '@/hooks/use-toast';
 import * as XLSX from 'xlsx';
 
-import { type Operator, type Department, type WorkPhaseTemplate } from '@/types';
+import { type Operator, type Department, type StatoOperatore, type OperatorRole } from '@/types';
 import { saveOperator, deleteOperator } from './actions';
+import {
+  operatorFormSchema,
+  OPERATOR_PRESETS,
+  type OperatorFormValues,
+  type OperatorPresetConfig,
+} from '@/lib/operator-validation-utils';
 import { cn } from '@/lib/utils';
-import type { StatoOperatore, OperatorRole } from '@/types';
 
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from "@/components/ui/alert-dialog";
-import { Form, FormControl, FormField, FormItem, FormLabel, FormMessage, FormDescription } from "@/components/ui/form";
-import { Input } from "@/components/ui/input";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from '@/components/ui/alert-dialog';
+import { Form, FormControl, FormField, FormItem, FormLabel, FormMessage, FormDescription } from '@/components/ui/form';
+import { Input } from '@/components/ui/input';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Badge } from '@/components/ui/badge';
-import { Users, PlusCircle, Edit, Trash2, CheckCircle2, ShieldAlert, Download, Mail, Loader2, Warehouse, MinusSquare, UserCheck, UserX, LayoutDashboard, Truck } from 'lucide-react';
+import {
+  Users,
+  PlusCircle,
+  Edit,
+  Trash2,
+  CheckCircle2,
+  ShieldAlert,
+  Download,
+  Mail,
+  Loader2,
+  Warehouse,
+  MinusSquare,
+  UserCheck,
+  UserX,
+  LayoutDashboard,
+  Truck,
+  Sparkles,
+} from 'lucide-react';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { useRouter } from 'next/navigation';
 import { Switch } from '@/components/ui/switch';
 
-
-const operatorFormSchema = z.object({
-  id: z.string().optional(),
-  nome: z.string().min(1, "Il nome è obbligatorio."),
-  email: z.string().email("Formato email non valido.").refine(email => email.endsWith('@prodfastxcan.app'), {
-    message: "L'email deve terminare con @prodfastxcan.app",
-  }),
-  reparto: z.array(z.string()).max(3, "Puoi selezionare al massimo 3 reparti.").optional(),
-  role: z.enum(['admin', 'supervisor', 'operator']),
-  canAccessInventory: z.boolean().optional(),
-  canAccessMaterialWithdrawal: z.boolean().optional(),
-  canManageMaterialSessions: z.boolean().optional(),
-  canManagePackingList: z.boolean().optional(),
-  isReal: z.boolean().optional(),
-}).refine(data => {
-  if (data.role === 'operator') {
-    return data.reparto && data.reparto.length > 0;
-  }
-  return true;
-}, {
-  message: "Selezionare almeno un reparto per il ruolo operatore.",
-  path: ["reparto"],
-});
-
-type OperatorFormValues = z.infer<typeof operatorFormSchema>;
-
 const StatusBadge = ({ status }: { status: StatoOperatore }) => (
   <Badge
     className={cn(
-      "text-xs font-semibold",
-      status === 'attivo' && "bg-green-500/20 text-green-700 border-green-400",
-      status === 'inattivo' && "bg-gray-500/20 text-gray-700 border-gray-400",
-      status === 'in pausa' && "bg-orange-500/20 text-orange-700 border-orange-400"
+      'text-xs font-semibold',
+      status === 'attivo' && 'bg-green-500/20 text-green-700 border-green-400',
+      status === 'inattivo' && 'bg-gray-500/20 text-gray-700 border-gray-400',
+      status === 'in pausa' && 'bg-orange-500/20 text-orange-700 border-orange-400'
     )}
     variant="outline"
   >
@@ -71,13 +65,14 @@ const StatusBadge = ({ status }: { status: StatoOperatore }) => (
 interface OperatorManagementClientPageProps {
   initialOperators: Operator[];
   initialDepartments: Department[];
-  initialPhases: WorkPhaseTemplate[];
 }
 
-export default function OperatorManagementClientPage({ initialOperators, initialDepartments, initialPhases }: OperatorManagementClientPageProps) {
+export default function OperatorManagementClientPage({
+  initialOperators,
+  initialDepartments,
+}: OperatorManagementClientPageProps) {
   const [operators, setOperators] = useState<Operator[]>(initialOperators);
   const [departments, setDepartments] = useState<Department[]>(initialDepartments);
-  const [phases, setPhases] = useState<WorkPhaseTemplate[]>(initialPhases);
   const [isDialogOpen, setIsDialogOpen] = useState(false);
   const [editingOperator, setEditingOperator] = useState<Operator | null>(null);
   const { toast } = useToast();
@@ -87,8 +82,8 @@ export default function OperatorManagementClientPage({ initialOperators, initial
     resolver: zodResolver(operatorFormSchema),
     defaultValues: {
       id: undefined,
-      nome: "",
-      email: "",
+      nome: '',
+      email: '',
       reparto: [],
       role: 'operator',
       canAccessInventory: false,
@@ -103,9 +98,9 @@ export default function OperatorManagementClientPage({ initialOperators, initial
   const roles: OperatorRole[] = ['admin', 'supervisor', 'operator'];
 
   useEffect(() => {
+    setOperators(initialOperators);
     setDepartments(initialDepartments);
-    setPhases(initialPhases);
-  }, [initialDepartments, initialPhases]);
+  }, [initialOperators, initialDepartments]);
 
   useEffect(() => {
     if (watchedRole === 'admin' || watchedRole === 'supervisor') {
@@ -115,6 +110,18 @@ export default function OperatorManagementClientPage({ initialOperators, initial
 
   const refreshData = () => {
     router.refresh();
+  };
+
+  const applyPreset = (preset: OperatorPresetConfig) => {
+    const availableCodes = new Set(departments.map((d) => d.code));
+    const filteredDepts = preset.reparto.filter((code) => availableCodes.has(code));
+    form.setValue('reparto', filteredDepts.length > 0 ? filteredDepts : preset.reparto, {
+      shouldValidate: true,
+    });
+    form.setValue('canAccessInventory', preset.canAccessInventory);
+    form.setValue('canAccessMaterialWithdrawal', preset.canAccessMaterialWithdrawal);
+    form.setValue('canManageMaterialSessions', preset.canManageMaterialSessions);
+    form.setValue('canManagePackingList', preset.canManagePackingList);
   };
 
   const handleOpenDialog = (operator: Operator | null = null) => {
@@ -133,7 +140,18 @@ export default function OperatorManagementClientPage({ initialOperators, initial
         isReal: operator.isReal !== undefined ? operator.isReal : true,
       });
     } else {
-      form.reset({ id: undefined, nome: "", email: "", reparto: [], role: 'operator', canAccessInventory: false, canAccessMaterialWithdrawal: false, canManageMaterialSessions: false, canManagePackingList: false, isReal: true });
+      form.reset({
+        id: undefined,
+        nome: '',
+        email: '',
+        reparto: [],
+        role: 'operator',
+        canAccessInventory: false,
+        canAccessMaterialWithdrawal: false,
+        canManageMaterialSessions: false,
+        canManagePackingList: false,
+        isReal: true,
+      });
     }
     setIsDialogOpen(true);
   };
@@ -142,19 +160,19 @@ export default function OperatorManagementClientPage({ initialOperators, initial
     setIsDialogOpen(false);
     setEditingOperator(null);
     form.reset();
-  }
+  };
 
   const onSubmit = async (values: OperatorFormValues) => {
     const result = await saveOperator(values);
 
     if (result.success) {
-      toast({ title: "Successo", description: result.message });
+      toast({ title: 'Successo', description: result.message });
       refreshData();
       handleCloseDialog();
     } else {
       toast({
-        variant: "destructive",
-        title: "Errore",
+        variant: 'destructive',
+        title: 'Errore',
         description: result.message || "Impossibile salvare l'operatore.",
       });
     }
@@ -163,30 +181,39 @@ export default function OperatorManagementClientPage({ initialOperators, initial
   const handleDelete = async (id: string) => {
     const result = await deleteOperator(id);
     if (result.success) {
-      toast({ title: "Successo", description: result.message });
+      toast({ title: 'Successo', description: result.message });
       refreshData();
     } else {
-      toast({ variant: "destructive", title: "Errore", description: result.message });
+      toast({ variant: 'destructive', title: 'Errore', description: result.message });
     }
   };
 
   const handleExport = () => {
-    const dataToExport = operators.map(op => ({
-      'ID': op.id,
-      'Nome': op.nome,
-      'Email': op.email,
-      'Reparto': (op.reparto || []).map(r => departments.find(d => d.code === r)?.name || r).join(', '),
-      'Ruolo': op.role,
-      'Stato': op.stato,
+    const dataToExport = operators.map((op) => ({
+      ID: op.id,
+      Nome: op.nome,
+      Email: op.email,
+      Reparto:
+        op.role === 'operator'
+          ? (op.reparto || []).map((r) => departments.find((d) => d.code === r)?.name || r).join(', ')
+          : op.role === 'supervisor'
+            ? 'Supervisore'
+            : 'Amministratore',
+      Ruolo: op.role,
+      Stato: op.stato,
       'Operatore Reale': op.isReal !== false ? 'Sì' : 'No',
       'Privacy Firmata': op.privacySigned ? 'Sì' : 'No',
-      'Accesso Inventario': op.canAccessInventory ? 'Sì' : 'No',
-      'Accesso Scarico Materiale': op.canAccessMaterialWithdrawal ? 'Sì' : 'No',
+      'Accesso Inventario': op.role !== 'operator' || op.canAccessInventory ? 'Sì' : 'No',
+      'Accesso Scarico Materiale':
+        op.role !== 'operator' || op.canAccessMaterialWithdrawal ? 'Sì' : 'No',
+      'Gestione Sessioni Globali':
+        op.role !== 'operator' || op.canManageMaterialSessions ? 'Sì' : 'No',
+      'Gestione Packing List': op.role !== 'operator' || op.canManagePackingList ? 'Sì' : 'No',
     }));
     const ws = XLSX.utils.json_to_sheet(dataToExport);
     const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, "Operatori");
-    XLSX.writeFile(wb, "elenco_operatori.xlsx");
+    XLSX.utils.book_append_sheet(wb, ws, 'Operatori');
+    XLSX.writeFile(wb, 'elenco_operatori.xlsx');
   };
 
   return (
@@ -238,6 +265,7 @@ export default function OperatorManagementClientPage({ initialOperators, initial
                 {operators.length > 0 ? (
                   operators.map((op) => {
                     const opReparti = op.reparto || [];
+                    const isPrivilegedRole = op.role === 'admin' || op.role === 'supervisor';
 
                     return (
                       <TableRow key={op.id}>
@@ -254,7 +282,11 @@ export default function OperatorManagementClientPage({ initialOperators, initial
                                 </div>
                               </TooltipTrigger>
                               <TooltipContent>
-                                <p>{op.isReal !== false ? 'Lavoratore Reale (Incluso in Capacità)' : 'Profilo Sviluppo/Test'}</p>
+                                <p>
+                                  {op.isReal !== false
+                                    ? 'Lavoratore Reale (Incluso in Flotta/KPI)'
+                                    : 'Profilo Sviluppo/Test'}
+                                </p>
                               </TooltipContent>
                             </Tooltip>
                           </TooltipProvider>
@@ -264,14 +296,22 @@ export default function OperatorManagementClientPage({ initialOperators, initial
                         <TableCell>
                           <div className="flex flex-wrap gap-1">
                             {op.role === 'supervisor' ? (
-                              <Badge variant="secondary">Officina</Badge>
+                              <Badge variant="secondary">Supervisore</Badge>
+                            ) : op.role === 'admin' ? (
+                              <Badge variant="outline">Sistema</Badge>
                             ) : (
-                              opReparti.map(r => <Badge key={r} variant="secondary">{departments.find(d => d.code === r)?.name || r}</Badge>)
+                              opReparti.map((r) => (
+                                <Badge key={r} variant="secondary">
+                                  {departments.find((d) => d.code === r)?.name || r}
+                                </Badge>
+                              ))
                             )}
                           </div>
                         </TableCell>
                         <TableCell className="capitalize">{op.role}</TableCell>
-                        <TableCell><StatusBadge status={op.stato} /></TableCell>
+                        <TableCell>
+                          <StatusBadge status={op.stato} />
+                        </TableCell>
                         <TableCell>
                           <TooltipProvider>
                             <Tooltip>
@@ -291,72 +331,96 @@ export default function OperatorManagementClientPage({ initialOperators, initial
                           </TooltipProvider>
                         </TableCell>
                         <TableCell>
-                          <div className="flex items-center justify-center gap-2">
-                            <TooltipProvider>
-                              <Tooltip>
-                                <TooltipTrigger asChild>
-                                  <div>
-                                    {op.canAccessInventory ? (
-                                      <Warehouse className="h-5 w-5 text-green-500" />
-                                    ) : (
-                                      <Warehouse className="h-5 w-5 text-muted-foreground opacity-50" />
-                                    )}
-                                  </div>
-                                </TooltipTrigger>
-                                <TooltipContent>
-                                  <p>{op.canAccessInventory ? 'Accesso Inventario Abilitato' : 'Accesso Inventario Disabilitato'}</p>
-                                </TooltipContent>
-                              </Tooltip>
-                            </TooltipProvider>
-                            <TooltipProvider>
-                              <Tooltip>
-                                <TooltipTrigger asChild>
-                                  <div>
-                                    {op.canAccessMaterialWithdrawal ? (
-                                      <MinusSquare className="h-5 w-5 text-green-500" />
-                                    ) : (
-                                      <MinusSquare className="h-5 w-5 text-muted-foreground opacity-50" />
-                                    )}
-                                  </div>
-                                </TooltipTrigger>
-                                <TooltipContent>
-                                  <p>{op.canAccessMaterialWithdrawal ? 'Accesso Scarico Materiale Abilitato' : 'Accesso Scarico Materiale Disabilitato'}</p>
-                                </TooltipContent>
-                              </Tooltip>
-                            </TooltipProvider>
-                            <TooltipProvider>
-                              <Tooltip>
-                                <TooltipTrigger asChild>
-                                  <div>
-                                    {op.canManageMaterialSessions ? (
-                                      <LayoutDashboard className="h-5 w-5 text-primary" />
-                                    ) : (
-                                      <LayoutDashboard className="h-5 w-5 text-muted-foreground opacity-30" />
-                                    )}
-                                  </div>
-                                </TooltipTrigger>
-                                <TooltipContent>
-                                  <p>{op.canManageMaterialSessions ? 'Gestione Sessioni Abilitata' : 'Gestione Sessioni Disabilitata'}</p>
-                                </TooltipContent>
-                              </Tooltip>
-                            </TooltipProvider>
-                            <TooltipProvider>
-                              <Tooltip>
-                                <TooltipTrigger asChild>
-                                  <div>
-                                    {op.canManagePackingList ? (
-                                      <Truck className="h-5 w-5 text-primary" />
-                                    ) : (
-                                      <Truck className="h-5 w-5 text-muted-foreground opacity-30" />
-                                    )}
-                                  </div>
-                                </TooltipTrigger>
-                                <TooltipContent>
-                                  <p>{op.canManagePackingList ? 'Gestione Packing List Abilitata' : 'Gestione Packing List Disabilitata'}</p>
-                                </TooltipContent>
-                              </Tooltip>
-                            </TooltipProvider>
-                          </div>
+                          {isPrivilegedRole ? (
+                            <div className="flex justify-center">
+                              <Badge variant="secondary" className="text-xs font-semibold">
+                                Accesso Completo
+                              </Badge>
+                            </div>
+                          ) : (
+                            <div className="flex items-center justify-center gap-2">
+                              <TooltipProvider>
+                                <Tooltip>
+                                  <TooltipTrigger asChild>
+                                    <div>
+                                      {op.canAccessInventory ? (
+                                        <Warehouse className="h-5 w-5 text-primary" />
+                                      ) : (
+                                        <Warehouse className="h-5 w-5 text-muted-foreground opacity-30" />
+                                      )}
+                                    </div>
+                                  </TooltipTrigger>
+                                  <TooltipContent>
+                                    <p>
+                                      {op.canAccessInventory
+                                        ? 'Accesso Inventario Abilitato'
+                                        : 'Accesso Inventario Disabilitato'}
+                                    </p>
+                                  </TooltipContent>
+                                </Tooltip>
+                              </TooltipProvider>
+                              <TooltipProvider>
+                                <Tooltip>
+                                  <TooltipTrigger asChild>
+                                    <div>
+                                      {op.canAccessMaterialWithdrawal ? (
+                                        <MinusSquare className="h-5 w-5 text-primary" />
+                                      ) : (
+                                        <MinusSquare className="h-5 w-5 text-muted-foreground opacity-30" />
+                                      )}
+                                    </div>
+                                  </TooltipTrigger>
+                                  <TooltipContent>
+                                    <p>
+                                      {op.canAccessMaterialWithdrawal
+                                        ? 'Accesso Scarico Materiale Abilitato'
+                                        : 'Accesso Scarico Materiale Disabilitato'}
+                                    </p>
+                                  </TooltipContent>
+                                </Tooltip>
+                              </TooltipProvider>
+                              <TooltipProvider>
+                                <Tooltip>
+                                  <TooltipTrigger asChild>
+                                    <div>
+                                      {op.canManageMaterialSessions ? (
+                                        <LayoutDashboard className="h-5 w-5 text-primary" />
+                                      ) : (
+                                        <LayoutDashboard className="h-5 w-5 text-muted-foreground opacity-30" />
+                                      )}
+                                    </div>
+                                  </TooltipTrigger>
+                                  <TooltipContent>
+                                    <p>
+                                      {op.canManageMaterialSessions
+                                        ? 'Gestione Sessioni Globali Abilitata'
+                                        : 'Gestione Sessioni Globali Disabilitata'}
+                                    </p>
+                                  </TooltipContent>
+                                </Tooltip>
+                              </TooltipProvider>
+                              <TooltipProvider>
+                                <Tooltip>
+                                  <TooltipTrigger asChild>
+                                    <div>
+                                      {op.canManagePackingList ? (
+                                        <Truck className="h-5 w-5 text-primary" />
+                                      ) : (
+                                        <Truck className="h-5 w-5 text-muted-foreground opacity-30" />
+                                      )}
+                                    </div>
+                                  </TooltipTrigger>
+                                  <TooltipContent>
+                                    <p>
+                                      {op.canManagePackingList
+                                        ? 'Gestione Packing List Abilitata'
+                                        : 'Gestione Packing List Disabilitata'}
+                                    </p>
+                                  </TooltipContent>
+                                </Tooltip>
+                              </TooltipProvider>
+                            </div>
+                          )}
                         </TableCell>
                         <TableCell className="text-right space-x-2">
                           <Button variant="outline" size="icon" onClick={() => handleOpenDialog(op)}>
@@ -374,7 +438,7 @@ export default function OperatorManagementClientPage({ initialOperators, initial
                               <AlertDialogHeader>
                                 <AlertDialogTitle>Sei sicuro?</AlertDialogTitle>
                                 <AlertDialogDescription>
-                                  Questa azione non può essere annullata. L'operatore verrà eliminato definitivamente.
+                                  Questa azione non può essere annullata. L&apos;operatore verrà eliminato definitivamente.
                                 </AlertDialogDescription>
                               </AlertDialogHeader>
                               <AlertDialogFooter>
@@ -385,11 +449,13 @@ export default function OperatorManagementClientPage({ initialOperators, initial
                           </AlertDialog>
                         </TableCell>
                       </TableRow>
-                    )
+                    );
                   })
                 ) : (
                   <TableRow>
-                    <TableCell colSpan={9} className="text-center h-24">Nessun operatore trovato.</TableCell>
+                    <TableCell colSpan={9} className="text-center h-24">
+                      Nessun operatore trovato.
+                    </TableCell>
                   </TableRow>
                 )}
               </TableBody>
@@ -399,219 +465,300 @@ export default function OperatorManagementClientPage({ initialOperators, initial
       </Card>
 
       <Dialog open={isDialogOpen} onOpenChange={setIsDialogOpen}>
-        <DialogContent className="sm:max-w-2xl max-h-[90vh] flex flex-col" onInteractOutside={(e) => { e.preventDefault(); handleCloseDialog(); }} onEscapeKeyDown={(e) => { e.preventDefault(); handleCloseDialog(); }}>
+        <DialogContent
+          className="sm:max-w-2xl max-h-[90vh] flex flex-col"
+          onInteractOutside={(e) => {
+            if (!form.formState.isSubmitting) {
+              e.preventDefault();
+              handleCloseDialog();
+            }
+          }}
+          onEscapeKeyDown={(e) => {
+            if (!form.formState.isSubmitting) {
+              e.preventDefault();
+              handleCloseDialog();
+            }
+          }}
+        >
           <DialogHeader>
-            <DialogTitle>{editingOperator ? "Modifica Operatore" : "Aggiungi Nuovo Operatore"}</DialogTitle>
+            <DialogTitle>{editingOperator ? 'Modifica Operatore' : 'Aggiungi Nuovo Operatore'}</DialogTitle>
             <DialogDescription>
-              {editingOperator ? "Modifica i dettagli dell'operatore." : "Compila i campi per aggiungere un nuovo operatore. L'email deve corrispondere a quella dell'utente creato in Firebase Authentication."}
+              {editingOperator
+                ? "Modifica anagrafica, reparti di competenza e permessi dell'operatore."
+                : "Compila i campi per aggiungere un nuovo operatore. L'email deve corrispondere a quella dell'utente creato in Firebase Authentication."}
             </DialogDescription>
           </DialogHeader>
           <div className="flex-1 overflow-y-auto pr-2 -mr-2">
-          <Form {...form}>
-            <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-4 py-4">
-              <FormField control={form.control} name="nome" render={({ field }) => (
-                <FormItem>
-                  <FormLabel>Nome</FormLabel>
-                  <FormControl><Input placeholder="Es. Mario" {...field} /></FormControl>
-                  <FormMessage />
-                </FormItem>
-              )} />
-              <FormField control={form.control} name="email" render={({ field }) => (
-                <FormItem>
-                  <FormLabel className="flex items-center"><Mail className="mr-2 h-4 w-4" />Email (per il login)</FormLabel>
-                  <FormControl><Input type="email" placeholder="es. m.rossi@prodfastxcan.app" {...field} /></FormControl>
-                  <FormMessage />
-                </FormItem>
-              )} />
-              <FormField control={form.control} name="role" render={({ field }) => (
-                <FormItem>
-                  <FormLabel>Ruolo</FormLabel>
-                  <Select onValueChange={field.onChange} value={field.value}>
-                    <FormControl>
-                      <SelectTrigger>
-                        <SelectValue placeholder="Seleziona un ruolo" />
-                      </SelectTrigger>
-                    </FormControl>
-                    <SelectContent>
-                      {roles.map(r => <SelectItem key={r} value={r} className="capitalize">{r}</SelectItem>)}
-                    </SelectContent>
-                  </Select>
-                  <FormMessage />
-                </FormItem>
-              )} />
-              {watchedRole === 'operator' && (
-                <FormField
-                  control={form.control}
-                  name="reparto"
-                  render={({ field }) => (
-                    <FormItem>
-                      <div className="mb-4">
-                        <FormLabel>Reparti di Competenza</FormLabel>
-                        <FormDescription>
-                          Seleziona uno o più reparti (max 3).
-                        </FormDescription>
-                      </div>
-                      <div className="space-y-2">
-                        {departments.map((item) => (
-                          <FormItem
-                            key={item.id}
-                            className="flex flex-row items-start space-x-3 space-y-0"
-                          >
+            <Form {...form}>
+              <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-6 py-4">
+                {/* SEZIONE 1: ANAGRAFICA & RUOLO */}
+                <section className="space-y-4 rounded-lg border p-4 bg-muted/10">
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
+                    1. Anagrafica &amp; Ruolo
+                  </h3>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <FormField
+                      control={form.control}
+                      name="nome"
+                      render={({ field }) => (
+                        <FormItem>
+                          <FormLabel>Nome</FormLabel>
+                          <FormControl>
+                            <Input placeholder="Es. Mario" {...field} />
+                          </FormControl>
+                          <FormMessage />
+                        </FormItem>
+                      )}
+                    />
+                    <FormField
+                      control={form.control}
+                      name="role"
+                      render={({ field }) => (
+                        <FormItem>
+                          <FormLabel>Ruolo</FormLabel>
+                          <Select onValueChange={field.onChange} value={field.value}>
                             <FormControl>
-                              <Checkbox
-                                checked={field.value?.includes(item.code)}
-                                onCheckedChange={(checked) => {
-                                  const currentValue = field.value || [];
-                                  const newValue = checked
-                                    ? [...currentValue, item.code]
-                                    : currentValue.filter(
-                                      (value) => value !== item.code
-                                    );
-                                  field.onChange(newValue);
-                                }}
-                              />
+                              <SelectTrigger>
+                                <SelectValue placeholder="Seleziona un ruolo" />
+                              </SelectTrigger>
                             </FormControl>
-                            <FormLabel className="font-normal">
-                              {item.code} ({item.name})
-                            </FormLabel>
-                          </FormItem>
+                            <SelectContent>
+                              {roles.map((r) => (
+                                <SelectItem key={r} value={r} className="capitalize">
+                                  {r}
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                          <FormMessage />
+                        </FormItem>
+                      )}
+                    />
+                  </div>
+                  <FormField
+                    control={form.control}
+                    name="email"
+                    render={({ field }) => (
+                      <FormItem>
+                        <FormLabel className="flex items-center">
+                          <Mail className="mr-2 h-4 w-4" />
+                          Email (per il login)
+                        </FormLabel>
+                        <FormControl>
+                          <Input type="email" placeholder="es. m.rossi@prodfastxcan.app" {...field} />
+                        </FormControl>
+                        <FormMessage />
+                      </FormItem>
+                    )}
+                  />
+                  <FormField
+                    control={form.control}
+                    name="isReal"
+                    render={({ field }) => (
+                      <FormItem className="flex flex-row items-center justify-between rounded-lg border p-3 bg-background">
+                        <div className="space-y-0.5">
+                          <FormLabel className="text-sm font-semibold flex items-center gap-2">
+                            <UserCheck className="h-4 w-4 text-primary" />
+                            Lavoratore Reale
+                          </FormLabel>
+                          <FormDescription className="text-xs">
+                            Spegni se il profilo è usato solo per test o sviluppo.
+                          </FormDescription>
+                        </div>
+                        <FormControl>
+                          <Switch checked={field.value} onCheckedChange={field.onChange} />
+                        </FormControl>
+                      </FormItem>
+                    )}
+                  />
+                </section>
+
+                {/* SEZIONE 2: REPARTI DI COMPETENZA */}
+                {watchedRole === 'operator' && (
+                  <section className="space-y-4 rounded-lg border p-4 bg-muted/10">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
+                          2. Reparti di Competenza
+                        </h3>
+                        <p className="text-xs text-muted-foreground mt-0.5">
+                          Seleziona uno o più reparti abilitati per questo operatore.
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {OPERATOR_PRESETS.map((preset) => (
+                          <Button
+                            key={preset.id}
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            className="h-7 px-2.5 text-xs gap-1"
+                            onClick={() => applyPreset(preset)}
+                          >
+                            <Sparkles className="h-3 w-3 text-primary" />
+                            {preset.label}
+                          </Button>
                         ))}
                       </div>
-                      <FormMessage />
-                    </FormItem>
-                  )}
-                />
-              )}
-
-              <FormField
-                control={form.control}
-                name="isReal"
-                render={({ field }) => (
-                  <FormItem className="flex flex-row items-center justify-between rounded-lg border p-4 bg-primary/5 border-primary/20">
-                    <div className="space-y-0.5">
-                      <FormLabel className="text-base flex items-center gap-2">
-                        <UserCheck className="h-5 w-5 text-primary" />
-                        Lavoratore Reale
-                      </FormLabel>
-                      <FormDescription>
-                        Spegni se il profilo è usato solo per test o sviluppo.
-                      </FormDescription>
                     </div>
-                    <FormControl>
-                      <Switch
-                        checked={field.value}
-                        onCheckedChange={field.onChange}
-                      />
-                    </FormControl>
-                  </FormItem>
-                )}
-              />
 
-              <FormField
-                control={form.control}
-                name="canAccessInventory"
-                render={({ field }) => (
-                  <FormItem className="flex flex-row items-center justify-between rounded-lg border p-4">
-                    <div className="space-y-0.5">
-                      <FormLabel className="text-base flex items-center gap-2">
-                        <Warehouse className="h-5 w-5" />
-                        Accesso a Inventario
-                      </FormLabel>
-                      <FormDescription>
-                        Consenti a questo operatore di accedere alla sezione Inventario.
-                      </FormDescription>
-                    </div>
-                    <FormControl>
-                      <Checkbox
-                        checked={field.value}
-                        onCheckedChange={field.onChange}
-                      />
-                    </FormControl>
-                  </FormItem>
+                    <FormField
+                      control={form.control}
+                      name="reparto"
+                      render={() => (
+                        <FormItem>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            {departments.map((item) => (
+                              <FormField
+                                key={item.id}
+                                control={form.control}
+                                name="reparto"
+                                render={({ field }) => (
+                                  <FormItem className="flex flex-row items-center space-x-3 space-y-0 rounded-md border p-2.5 bg-background">
+                                    <FormControl>
+                                      <Checkbox
+                                        checked={field.value?.includes(item.code)}
+                                        onCheckedChange={(checked) => {
+                                          const currentValue = field.value || [];
+                                          const newValue = checked
+                                            ? [...currentValue, item.code]
+                                            : currentValue.filter((value) => value !== item.code);
+                                          field.onChange(newValue);
+                                        }}
+                                      />
+                                    </FormControl>
+                                    <FormLabel className="font-normal text-sm cursor-pointer">
+                                      <span className="font-mono font-semibold">{item.code}</span> ({item.name})
+                                    </FormLabel>
+                                  </FormItem>
+                                )}
+                              />
+                            ))}
+                          </div>
+                          <FormMessage />
+                        </FormItem>
+                      )}
+                    />
+                  </section>
                 )}
-              />
-              <FormField
-                control={form.control}
-                name="canAccessMaterialWithdrawal"
-                render={({ field }) => (
-                  <FormItem className="flex flex-row items-center justify-between rounded-lg border p-4">
-                    <div className="space-y-0.5">
-                      <FormLabel className="text-base flex items-center gap-2">
-                        <MinusSquare className="h-5 w-5" />
-                        Accesso Scarico Materiale
-                      </FormLabel>
-                      <FormDescription>
-                        Consenti di registrare uno scarico manuale di materiale.
-                      </FormDescription>
-                    </div>
-                    <FormControl>
-                      <Checkbox
-                        checked={field.value}
-                        onCheckedChange={field.onChange}
-                      />
-                    </FormControl>
-                  </FormItem>
-                )}
-              />
 
-              <FormField
-                control={form.control}
-                name="canManageMaterialSessions"
-                render={({ field }) => (
-                  <FormItem className="flex flex-row items-center justify-between rounded-lg border p-4 bg-primary/5 border-primary/20">
-                    <div className="space-y-0.5">
-                      <FormLabel className="text-base flex items-center gap-2 font-bold">
-                        <LayoutDashboard className="h-5 w-5 text-primary" />
-                        Gestione Sessioni Globali
-                      </FormLabel>
-                      <FormDescription className="text-xs">
-                        Consente di vedere e gestire tutte le bobine aperte in officina (Dashboard Supervisore).
-                      </FormDescription>
-                    </div>
-                    <FormControl>
-                      <Switch
-                        checked={field.value}
-                        onCheckedChange={field.onChange}
-                      />
-                    </FormControl>
-                  </FormItem>
-                )}
-              />
+                {/* SEZIONE 3: PERMESSI SPECIALI MAGAZZINO & SPEDIZIONI */}
+                <section className="space-y-3 rounded-lg border p-4 bg-muted/10">
+                  <div>
+                    <h3 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
+                      3. Permessi Speciali Magazzino &amp; Spedizioni
+                    </h3>
+                    {watchedRole !== 'operator' && (
+                      <p className="text-xs text-muted-foreground mt-0.5">
+                        I ruoli Admin e Supervisor hanno accesso completo automatico a tutte le funzioni.
+                      </p>
+                    )}
+                  </div>
 
-              <FormField
-                control={form.control}
-                name="canManagePackingList"
-                render={({ field }) => (
-                  <FormItem className="flex flex-row items-center justify-between rounded-lg border p-4 bg-primary/5 border-primary/20">
-                    <div className="space-y-0.5">
-                      <FormLabel className="text-base flex items-center gap-2 font-bold">
-                        <Truck className="h-5 w-5 text-primary" />
-                        Gestione Packing List
-                      </FormLabel>
-                      <FormDescription className="text-xs">
-                        Consente di creare e gestire Packing List (Spedizioni).
-                      </FormDescription>
-                    </div>
-                    <FormControl>
-                      <Switch
-                        checked={field.value}
-                        onCheckedChange={field.onChange}
-                      />
-                    </FormControl>
-                  </FormItem>
-                )}
-              />
+                  <FormField
+                    control={form.control}
+                    name="canAccessInventory"
+                    render={({ field }) => (
+                      <FormItem className="flex flex-row items-center justify-between rounded-lg border p-3.5 bg-background">
+                        <div className="space-y-0.5 pr-4">
+                          <FormLabel className="text-sm font-semibold flex items-center gap-2">
+                            <Warehouse className="h-4 w-4 text-primary" />
+                            Accesso a Inventario
+                          </FormLabel>
+                          <FormDescription className="text-xs">
+                            Consente di registrare conteggi e lotti nella sezione Inventario.
+                          </FormDescription>
+                        </div>
+                        <FormControl>
+                          <Switch checked={field.value} onCheckedChange={field.onChange} />
+                        </FormControl>
+                      </FormItem>
+                    )}
+                  />
 
-              <DialogFooter className="pt-4">
-                <Button type="button" variant="outline" onClick={handleCloseDialog}>Annulla</Button>
-                <Button type="submit">{editingOperator ? "Salva Modifiche" : "Aggiungi Operatore"}</Button>
-              </DialogFooter>
-            </form>
-          </Form>
+                  <FormField
+                    control={form.control}
+                    name="canAccessMaterialWithdrawal"
+                    render={({ field }) => (
+                      <FormItem className="flex flex-row items-center justify-between rounded-lg border p-3.5 bg-background">
+                        <div className="space-y-0.5 pr-4">
+                          <FormLabel className="text-sm font-semibold flex items-center gap-2">
+                            <MinusSquare className="h-4 w-4 text-primary" />
+                            Accesso Scarico Materiale
+                          </FormLabel>
+                          <FormDescription className="text-xs">
+                            Consente di registrare uno scarico manuale di materia prima.
+                          </FormDescription>
+                        </div>
+                        <FormControl>
+                          <Switch checked={field.value} onCheckedChange={field.onChange} />
+                        </FormControl>
+                      </FormItem>
+                    )}
+                  />
+
+                  <FormField
+                    control={form.control}
+                    name="canManageMaterialSessions"
+                    render={({ field }) => (
+                      <FormItem className="flex flex-row items-center justify-between rounded-lg border p-3.5 bg-background">
+                        <div className="space-y-0.5 pr-4">
+                          <FormLabel className="text-sm font-semibold flex items-center gap-2">
+                            <LayoutDashboard className="h-4 w-4 text-primary" />
+                            Gestione Sessioni Globali
+                          </FormLabel>
+                          <FormDescription className="text-xs">
+                            Consente di visualizzare e chiudere tutte le bobine/sessioni materiale aperte in officina.
+                          </FormDescription>
+                        </div>
+                        <FormControl>
+                          <Switch checked={field.value} onCheckedChange={field.onChange} />
+                        </FormControl>
+                      </FormItem>
+                    )}
+                  />
+
+                  <FormField
+                    control={form.control}
+                    name="canManagePackingList"
+                    render={({ field }) => (
+                      <FormItem className="flex flex-row items-center justify-between rounded-lg border p-3.5 bg-background">
+                        <div className="space-y-0.5 pr-4">
+                          <FormLabel className="text-sm font-semibold flex items-center gap-2">
+                            <Truck className="h-4 w-4 text-primary" />
+                            Gestione Packing List
+                          </FormLabel>
+                          <FormDescription className="text-xs">
+                            Consente di creare e gestire Packing List (Spedizioni).
+                          </FormDescription>
+                        </div>
+                        <FormControl>
+                          <Switch checked={field.value} onCheckedChange={field.onChange} />
+                        </FormControl>
+                      </FormItem>
+                    )}
+                  />
+                </section>
+
+                <DialogFooter className="pt-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={handleCloseDialog}
+                    disabled={form.formState.isSubmitting}
+                  >
+                    Annulla
+                  </Button>
+                  <Button type="submit" disabled={form.formState.isSubmitting}>
+                    {form.formState.isSubmitting && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+                    {editingOperator ? 'Salva Modifiche' : 'Aggiungi Operatore'}
+                  </Button>
+                </DialogFooter>
+              </form>
+            </Form>
           </div>
         </DialogContent>
       </Dialog>
-
     </div>
   );
 }

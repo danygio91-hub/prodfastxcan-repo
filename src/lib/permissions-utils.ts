@@ -110,3 +110,35 @@ export function canWorkOnPhase(
   });
 }
 
+/**
+ * Restituisce tutti gli ID validi con cui una sessione materiale può risultare intestata all'operatore
+ * (`operator.id` su Firestore e/o Firebase Auth `uid`, deduplicati).
+ */
+export function getOperatorSessionIdentityIds(
+  operator: OperatorPermissionSubject,
+  authUid?: string | null
+): string[] {
+  return Array.from(
+    new Set(
+      [operator?.id, operator?.uid, authUid]
+        .map((val) => String(val || '').trim())
+        .filter(Boolean)
+    )
+  );
+}
+
+/**
+ * Verifica se una sessione materiale appartiene all'operatore corrente confrontando sia `operator.id`
+ * che `uid` (risolve il disallineamento storico `op-...` vs Firebase `uid`).
+ */
+export function isMaterialSessionOwnedByOperator(
+  sessionOperatorId: string | null | undefined,
+  operator: OperatorPermissionSubject,
+  authUid?: string | null
+): boolean {
+  const cleanSessionOpId = String(sessionOperatorId || '').trim();
+  if (!cleanSessionOpId) return false;
+  const ids = getOperatorSessionIdentityIds(operator, authUid);
+  return ids.includes(cleanSessionOpId);
+}
+

@@ -29,7 +29,7 @@ export default function AdminCompanySettingsPage() {
   ];
 
   return (
-    <AdminAuthGuard>
+    <AdminAuthGuard allowedRoles={['admin']}>
       <AppShell>
         <div className="space-y-8">
           <header className="space-y-2">

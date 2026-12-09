@@ -436,7 +436,7 @@ export default function ManualWithdrawalPage() {
     </DialogContent>
   );
 
-  if (authLoading || !operator) {
+  if (authLoading || !operator || !canAccessManualWithdrawal(operator)) {
     return <AppShell><div className="flex items-center justify-center h-full"><Loader2 className="h-12 w-12 animate-spin text-primary" /></div></AppShell>;
   }
 

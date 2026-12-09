@@ -420,7 +420,7 @@ export default function InventoryPage() {
       liveMaterialFactor <= 0
   );
 
-  if (authLoading || !operator) {
+  if (authLoading || !operator || !canAccessInventory(operator)) {
     return (
       <AppShell>
         <div className="flex items-center justify-center h-full">

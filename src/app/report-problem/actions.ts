@@ -4,6 +4,7 @@ import { revalidatePath } from 'next/cache';
 import * as z from 'zod';
 import { adminDb } from '@/lib/firebase-admin';
 import { getJobOrderRefAndSnap } from '@/lib/firestore-utils';
+import { requireAuthenticatedOperator } from '@/lib/server-auth';
 import type { ProductionProblemReport } from '@/types';
 
 const createProductionProblemSchema = z.object({
@@ -23,6 +24,15 @@ export type CreateProductionProblemInput = z.infer<typeof createProductionProble
 export async function createProductionProblemReport(
   input: CreateProductionProblemInput
 ): Promise<{ success: boolean; message: string; id?: string }> {
+  let verifiedOp;
+  try {
+    verifiedOp = await requireAuthenticatedOperator();
+  } catch (authErr: any) {
+    return {
+      success: false,
+      message: authErr?.message || 'Sessione non valida: effettua nuovamente il login.',
+    };
+  }
   const parsed = createProductionProblemSchema.safeParse(input);
   if (!parsed.success) {
     return {
@@ -32,7 +42,7 @@ export async function createProductionProblemReport(
   }
 
   try {
-    const { problemType, notes, jobOrderPF, operatorId, operatorName } = parsed.data;
+    const { problemType, notes, jobOrderPF, operatorName } = parsed.data;
     const rawOrderPF = (jobOrderPF || '').trim();
     const cleanNotes = (notes || '').trim();
 
@@ -61,8 +71,8 @@ export async function createProductionProblemReport(
       phaseId: '',
       phaseName: 'Segnalazione Libera',
       problemType: problemType.trim(),
-      operatorId: operatorId.trim(),
-      operatorName: operatorName.trim(),
+      operatorId: verifiedOp.id,
+      operatorName: (verifiedOp.nome || operatorName).trim(),
       reportDate: new Date().toISOString(),
       status: 'open',
       source: 'standalone',
@@ -88,3 +98,4 @@ export async function createProductionProblemReport(
     };
   }
 }
+

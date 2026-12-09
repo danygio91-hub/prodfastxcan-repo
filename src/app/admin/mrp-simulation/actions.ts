@@ -8,6 +8,7 @@ import { convertTimestampsToDates, extractAnnoCompetenza, generateJobDocumentId 
 import { buildJobBOMItemsFromArticle } from '@/lib/inventory-utils';
 import { fetchInChunks } from '@/lib/firestore-utils';
 import { getGlobalSettings } from '@/lib/settings-actions';
+import { ensureAdmin } from '@/lib/server-auth';
 
 function sanitizeDocumentId(id: string): string {
   return id.replace(/\//g, '-');
@@ -15,6 +16,7 @@ function sanitizeDocumentId(id: string): string {
 
 export async function saveDraft(draftData: Omit<DraftJobOrder, 'id' | 'createdAt' | 'status'>) {
     try {
+        await ensureAdmin();
         const id = adminDb.collection("draftOrders").doc().id;
         const draft: DraftJobOrder = {
             ...draftData,
@@ -43,6 +45,7 @@ export async function getDrafts(): Promise<DraftJobOrder[]> {
 
 export async function deleteDraft(id: string) {
     try {
+        await ensureAdmin();
         await adminDb.collection("draftOrders").doc(id).delete();
         revalidatePath('/admin/mrp-simulation');
         return { success: true, message: 'Bozza eliminata.' };
@@ -78,6 +81,7 @@ async function createPhasesFromCycle(cycleId: string): Promise<JobPhase[]> {
 
 export async function convertDraftToJobOrder(draftId: string, customJobId?: string) {
     try {
+        await ensureAdmin();
         const draftRef = adminDb.collection("draftOrders").doc(draftId);
         const draftSnap = await draftRef.get();
         if (!draftSnap.exists) {

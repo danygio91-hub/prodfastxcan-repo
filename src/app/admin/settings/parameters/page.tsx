@@ -11,7 +11,7 @@ import { Label } from '@/components/ui/label';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
-import { Loader2, Save, Plus, Trash2, Settings2, Boxes, Ruler, AlertCircle, Layers, Workflow, Image as ImageIcon } from 'lucide-react';
+import { Loader2, Save, Plus, Trash2, Settings2, Boxes, Ruler, AlertCircle, Workflow, Image as ImageIcon, SlidersHorizontal } from 'lucide-react';
 import { LocalDrawingFolderCard } from '@/components/admin/LocalDrawingFolderCard';
 import { useToast } from '@/hooks/use-toast';
 import { useAuth } from '@/components/auth/AuthProvider';
@@ -42,7 +42,7 @@ export default function GlobalParametersPage() {
       const requestedTab = new URLSearchParams(window.location.search).get('tab');
       if (
         requestedTab &&
-        ['materials', 'units', 'problems', 'sessions', 'phasetypes', 'drawings'].includes(requestedTab)
+        ['materials', 'units', 'problems', 'phasetypes', 'drawings', 'general'].includes(requestedTab)
       ) {
         setActiveTab(requestedTab);
       }
@@ -91,19 +91,19 @@ export default function GlobalParametersPage() {
     setSettings({ ...settings, rawMaterialTypes: newTypes });
   };
 
-  const addListItem = (key: keyof Pick<GlobalSettings, 'unitsOfMeasure' | 'materialSessionCategories'>) => {
+  const addListItem = (key: keyof Pick<GlobalSettings, 'unitsOfMeasure'>) => {
     if (!settings) return;
-    setSettings({ ...settings, [key]: [...settings[key] as string[], ''] });
+    setSettings({ ...settings, [key]: [...(settings[key] as string[]), ''] });
   };
 
-  const updateListItem = (key: keyof Pick<GlobalSettings, 'unitsOfMeasure' | 'materialSessionCategories'>, index: number, value: string) => {
+  const updateListItem = (key: keyof Pick<GlobalSettings, 'unitsOfMeasure'>, index: number, value: string) => {
     if (!settings) return;
-    const newList = [...settings[key] as string[]];
+    const newList = [...(settings[key] as string[])];
     newList[index] = value;
     setSettings({ ...settings, [key]: newList });
   };
 
-  const removeListItem = (key: keyof Pick<GlobalSettings, 'unitsOfMeasure' | 'materialSessionCategories'>, index: number) => {
+  const removeListItem = (key: keyof Pick<GlobalSettings, 'unitsOfMeasure'>, index: number) => {
     if (!settings) return;
     const newList = (settings[key] as string[]).filter((_, i) => i !== index);
     setSettings({ ...settings, [key]: newList });
@@ -111,12 +111,12 @@ export default function GlobalParametersPage() {
 
   const addProblemType = () => {
     if (!settings) return;
-    setSettings({ 
-      ...settings, 
+    setSettings({
+      ...settings,
       productionProblemTypes: [
         ...settings.productionProblemTypes,
         { id: `PROB_${Date.now()}`, label: 'Nuovo Problema', scopes: ['production'] }
-      ] 
+      ]
     });
   };
 
@@ -124,7 +124,7 @@ export default function GlobalParametersPage() {
     if (!settings) return;
     const newList = [...settings.productionProblemTypes];
     const currentScopes = normalizeProblemTypeScopes(newList[index].scopes);
-    newList[index] = { ...newList[index], label, id: label.toUpperCase().replace(/\s+/g, '_'), scopes: currentScopes };
+    newList[index] = { ...newList[index], label, scopes: currentScopes };
     setSettings({ ...settings, productionProblemTypes: newList });
   };
 
@@ -149,9 +149,9 @@ export default function GlobalParametersPage() {
 
   const addPhaseType = () => {
     if (!settings) return;
-    setSettings({ 
-      ...settings, 
-      phaseTypes: [...settings.phaseTypes, { id: `FASE_${Date.now()}`, label: 'Nuova Fase', isExternalRouting: false, isTerminal: false, macroArea: 'PRODUZIONE' }] 
+    setSettings({
+      ...settings,
+      phaseTypes: [...settings.phaseTypes, { id: `FASE_${Date.now()}`, label: 'Nuova Fase', isExternalRouting: false, isTerminal: false, macroArea: 'PRODUZIONE' }]
     });
   };
 
@@ -181,7 +181,7 @@ export default function GlobalParametersPage() {
   if (!settings) return null;
 
   return (
-    <AdminAuthGuard>
+    <AdminAuthGuard allowedRoles={['admin']}>
       <AppShell>
         <div className="space-y-6">
           <header className="flex justify-between items-center">
@@ -203,9 +203,9 @@ export default function GlobalParametersPage() {
               <TabsTrigger value="materials" className="gap-2"><Boxes className="h-4 w-4" /> Materiali</TabsTrigger>
               <TabsTrigger value="units" className="gap-2"><Ruler className="h-4 w-4" /> Unità</TabsTrigger>
               <TabsTrigger value="problems" className="gap-2"><AlertCircle className="h-4 w-4" /> Problemi</TabsTrigger>
-              <TabsTrigger value="sessions" className="gap-2"><Layers className="h-4 w-4" /> Sessioni</TabsTrigger>
               <TabsTrigger value="phasetypes" className="gap-2"><Workflow className="h-4 w-4" /> Tipi di Fase</TabsTrigger>
               <TabsTrigger value="drawings" className="gap-2"><ImageIcon className="h-4 w-4" /> Disegni ODL</TabsTrigger>
+              <TabsTrigger value="general" className="gap-2"><SlidersHorizontal className="h-4 w-4" /> Generali</TabsTrigger>
             </TabsList>
 
             {/* RAW MATERIAL TYPES */}
@@ -225,86 +225,86 @@ export default function GlobalParametersPage() {
                     const effectiveOdlSection = resolveMaterialOdlSection(type, type.id);
                     const effectiveTabletMode = resolveTabletWithdrawalMode(type, type.id);
                     return (
-                    <div key={index} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-4 p-4 border rounded-lg bg-muted/5 relative group">
-                      <div className="lg:col-span-2 min-w-0 space-y-2">
-                        <Label>Codice/ID</Label>
-                        <Input value={type.id} onChange={(e) => updateRawMaterialType(index, { id: e.target.value.toUpperCase() })} placeholder="Es. BOB" />
-                      </div>
-                      <div className="lg:col-span-3 min-w-0 space-y-2">
-                        <Label>Etichetta</Label>
-                        <Input value={type.label} onChange={(e) => updateRawMaterialType(index, { label: e.target.value })} placeholder="Es. Bobina" />
-                      </div>
-                      <div className="lg:col-span-2 min-w-0 space-y-2">
-                        <Label>Unità Default</Label>
-                        <Select value={type.defaultUnit} onValueChange={(val: any) => updateRawMaterialType(index, { defaultUnit: val })}>
-                          <SelectTrigger className="w-full min-w-0">
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent>
-                            {settings.unitsOfMeasure.map(u => <SelectItem key={u} value={u}>{u}</SelectItem>)}
-                          </SelectContent>
-                        </Select>
-                      </div>
-                      <div className="sm:col-span-2 lg:col-span-5 min-w-0 flex flex-col justify-end space-y-2.5 pb-1">
+                      <div key={index} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-4 p-4 border rounded-lg bg-muted/5 relative group">
+                        <div className="lg:col-span-2 min-w-0 space-y-2">
+                          <Label>Codice/ID</Label>
+                          <Input value={type.id} onChange={(e) => updateRawMaterialType(index, { id: e.target.value.toUpperCase() })} placeholder="Es. BOB" />
+                        </div>
+                        <div className="lg:col-span-3 min-w-0 space-y-2">
+                          <Label>Etichetta</Label>
+                          <Input value={type.label} onChange={(e) => updateRawMaterialType(index, { label: e.target.value })} placeholder="Es. Bobina" />
+                        </div>
+                        <div className="lg:col-span-2 min-w-0 space-y-2">
+                          <Label>Unità Default</Label>
+                          <Select value={type.defaultUnit} onValueChange={(val: any) => updateRawMaterialType(index, { defaultUnit: val })}>
+                            <SelectTrigger className="w-full min-w-0">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              {settings.unitsOfMeasure.map(u => <SelectItem key={u} value={u}>{u}</SelectItem>)}
+                            </SelectContent>
+                          </Select>
+                        </div>
+                        <div className="sm:col-span-2 lg:col-span-5 min-w-0 flex flex-col justify-end space-y-2.5 pb-1">
                           <div className="flex items-center justify-between gap-3 px-1 min-w-0">
-                             <Label className="text-[11px] uppercase font-bold text-muted-foreground leading-tight min-w-0">Usa Conversione</Label>
-                             <Switch className="shrink-0" checked={type.hasConversion} onCheckedChange={(val) => updateRawMaterialType(index, { hasConversion: val })} />
+                            <Label className="text-[11px] uppercase font-bold text-muted-foreground leading-tight min-w-0">Usa Conversione</Label>
+                            <Switch className="shrink-0" checked={type.hasConversion} onCheckedChange={(val) => updateRawMaterialType(index, { hasConversion: val })} />
                           </div>
                           <div className="flex items-center justify-between gap-3 px-1 min-w-0">
-                             <Label className="text-[11px] uppercase font-bold text-muted-foreground leading-tight min-w-0">Richiede Taglio (mm)</Label>
-                             <Switch className="shrink-0" checked={type.requiresCutLength ?? false} onCheckedChange={(val) => updateRawMaterialType(index, { requiresCutLength: val })} />
+                            <Label className="text-[11px] uppercase font-bold text-muted-foreground leading-tight min-w-0">Richiede Taglio (mm)</Label>
+                            <Switch className="shrink-0" checked={type.requiresCutLength ?? false} onCheckedChange={(val) => updateRawMaterialType(index, { requiresCutLength: val })} />
                           </div>
                           <div className="flex items-center justify-between gap-3 px-1 min-w-0">
-                             <Label className="text-[11px] uppercase font-bold text-muted-foreground leading-tight min-w-0">Usa Scarto (%)</Label>
-                             <Switch className="shrink-0" checked={type.enableScrap ?? false} onCheckedChange={(val) => updateRawMaterialType(index, { enableScrap: val })} />
+                            <Label className="text-[11px] uppercase font-bold text-muted-foreground leading-tight min-w-0">Usa Scarto (%)</Label>
+                            <Switch className="shrink-0" checked={type.enableScrap ?? false} onCheckedChange={(val) => updateRawMaterialType(index, { enableScrap: val })} />
                           </div>
                           {type.hasConversion && (
-                             <Select value={type.conversionType} onValueChange={(val: any) => updateRawMaterialType(index, { conversionType: val })}>
-                                 <SelectTrigger className="h-8 text-xs w-full min-w-0">
-                                     <SelectValue placeholder="Tipo conv." />
-                                 </SelectTrigger>
-                                 <SelectContent>
-                                     <SelectItem value="kg/mt">Peso specifico (KG/MT)</SelectItem>
-                                     <SelectItem value="kg/unit">Peso unitario (KG/PZ)</SelectItem>
-                                 </SelectContent>
-                             </Select>
+                            <Select value={type.conversionType} onValueChange={(val: any) => updateRawMaterialType(index, { conversionType: val })}>
+                              <SelectTrigger className="h-8 text-xs w-full min-w-0">
+                                <SelectValue placeholder="Tipo conv." />
+                              </SelectTrigger>
+                              <SelectContent>
+                                <SelectItem value="kg/mt">Peso specifico (KG/MT)</SelectItem>
+                                <SelectItem value="kg/unit">Peso unitario (KG/PZ)</SelectItem>
+                              </SelectContent>
+                            </Select>
                           )}
+                        </div>
+                        <div className="sm:col-span-1 lg:col-span-6 min-w-0 space-y-1.5">
+                          <Label className="text-xs">Sezione Stampa ODL / C.to Lavoro</Label>
+                          <Select value={effectiveOdlSection} onValueChange={(val: 'TRECCIA' | 'TUBI' | 'GUAINA') => updateRawMaterialType(index, { odlSection: val })}>
+                            <SelectTrigger className="h-9 text-xs w-full min-w-0">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="TRECCIA">Preparazione Trecce / Corde / Barre (TRECCIA)</SelectItem>
+                              <SelectItem value="TUBI">Preparazione Tubi (TUBI)</SelectItem>
+                              <SelectItem value="GUAINA">Preparazione Componenti Guaina (GUAINA)</SelectItem>
+                            </SelectContent>
+                          </Select>
+                        </div>
+                        <div className="sm:col-span-1 lg:col-span-6 min-w-0 space-y-1.5">
+                          <Label className="text-xs">Modalità Scarico Tablet</Label>
+                          <Select value={effectiveTabletMode} onValueChange={(val: 'direct' | 'session') => updateRawMaterialType(index, { tabletWithdrawalMode: val })}>
+                            <SelectTrigger className="h-9 text-xs w-full min-w-0">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="direct">Scarico Diretto (Metri / Pezzi / Bilancia)</SelectItem>
+                              <SelectItem value="session">Sessione Bobina (Apertura / Chiusura)</SelectItem>
+                            </SelectContent>
+                          </Select>
+                        </div>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="absolute -top-2 -right-2 h-7 w-7 rounded-full bg-destructive/10 text-destructive opacity-0 group-hover:opacity-100 transition-opacity"
+                          onClick={() => removeRawMaterialType(index)}
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </Button>
                       </div>
-                      <div className="sm:col-span-1 lg:col-span-6 min-w-0 space-y-1.5">
-                        <Label className="text-xs">Sezione Stampa ODL / C.to Lavoro</Label>
-                        <Select value={effectiveOdlSection} onValueChange={(val: 'TRECCIA' | 'TUBI' | 'GUAINA') => updateRawMaterialType(index, { odlSection: val })}>
-                          <SelectTrigger className="h-9 text-xs w-full min-w-0">
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent>
-                            <SelectItem value="TRECCIA">Preparazione Trecce / Corde / Barre (TRECCIA)</SelectItem>
-                            <SelectItem value="TUBI">Preparazione Tubi (TUBI)</SelectItem>
-                            <SelectItem value="GUAINA">Preparazione Componenti Guaina (GUAINA)</SelectItem>
-                          </SelectContent>
-                        </Select>
-                      </div>
-                      <div className="sm:col-span-1 lg:col-span-6 min-w-0 space-y-1.5">
-                        <Label className="text-xs">Modalità Scarico Tablet</Label>
-                        <Select value={effectiveTabletMode} onValueChange={(val: 'direct' | 'session') => updateRawMaterialType(index, { tabletWithdrawalMode: val })}>
-                          <SelectTrigger className="h-9 text-xs w-full min-w-0">
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent>
-                            <SelectItem value="direct">Scarico Diretto (Metri / Pezzi / Bilancia)</SelectItem>
-                            <SelectItem value="session">Sessione Bobina (Apertura / Chiusura)</SelectItem>
-                          </SelectContent>
-                        </Select>
-                      </div>
-                      <Button 
-                        variant="ghost" 
-                        size="icon" 
-                        className="absolute -top-2 -right-2 h-7 w-7 rounded-full bg-destructive/10 text-destructive opacity-0 group-hover:opacity-100 transition-opacity"
-                        onClick={() => removeRawMaterialType(index)}
-                      >
-                        <Trash2 className="h-3 w-3" />
-                      </Button>
-                    </div>
-                  );
+                    );
                   })}
                 </CardContent>
               </Card>
@@ -323,23 +323,23 @@ export default function GlobalParametersPage() {
                   </Button>
                 </CardHeader>
                 <CardContent>
-                    <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-                        {settings.unitsOfMeasure.map((unit, index) => (
-                            <div key={index} className="flex gap-2">
-                                <Input value={unit} onChange={(e) => updateListItem('unitsOfMeasure', index, e.target.value.toLowerCase())} placeholder="es. cm" />
-                                <Button variant="ghost" size="icon" onClick={() => removeListItem('unitsOfMeasure', index)} className="text-destructive shrink-0">
-                                    <Trash2 className="h-4 w-4" />
-                                </Button>
-                            </div>
-                        ))}
-                    </div>
+                  <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                    {settings.unitsOfMeasure.map((unit, index) => (
+                      <div key={index} className="flex gap-2">
+                        <Input value={unit} onChange={(e) => updateListItem('unitsOfMeasure', index, e.target.value.toLowerCase())} placeholder="es. cm" />
+                        <Button variant="ghost" size="icon" onClick={() => removeListItem('unitsOfMeasure', index)} className="text-destructive shrink-0">
+                          <Trash2 className="h-4 w-4" />
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
                 </CardContent>
               </Card>
             </TabsContent>
 
             {/* PROBLEM TYPES */}
             <TabsContent value="problems" className="space-y-4 pt-4">
-               <Card>
+              <Card>
                 <CardHeader className="flex flex-row items-center justify-between">
                   <div>
                     <CardTitle>Tipi di Problemi &amp; Motivi NC</CardTitle>
@@ -350,61 +350,60 @@ export default function GlobalParametersPage() {
                   </Button>
                 </CardHeader>
                 <CardContent className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                    {settings.productionProblemTypes.map((prob, index) => {
-                        const activeScopes = normalizeProblemTypeScopes(prob.scopes);
-                        const scopeOrder: ProblemReportScope[] = ['incoming', 'production', 'client'];
-                        return (
-                        <div key={index} className="flex flex-col gap-2.5 p-3 border rounded-lg bg-muted/5">
-                            <div className="flex gap-2 items-center">
-                                <div className="flex-1 space-y-1">
-                                    <Label className="text-[10px] uppercase text-muted-foreground">ID: {prob.id}</Label>
-                                    <Input value={prob.label} onChange={(e) => updateProblemType(index, e.target.value)} />
-                                </div>
-                                <Button variant="ghost" size="icon" onClick={() => {
-                                    const newList = settings.productionProblemTypes.filter((_, i) => i !== index);
-                                    setSettings({ ...settings, productionProblemTypes: newList });
-                                }} className="text-destructive mt-4 shrink-0">
-                                    <Trash2 className="h-4 w-4" />
-                                </Button>
-                            </div>
-                            <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t">
-                                <span className="text-[10px] font-semibold uppercase text-muted-foreground mr-1">Schede:</span>
-                                {scopeOrder.map((scope) => {
-                                    const isActive = activeScopes.includes(scope);
-                                    const activeClass =
-                                      scope === 'incoming'
-                                        ? 'bg-amber-500/15 text-amber-700 border-amber-500/40 dark:text-amber-300'
-                                        : scope === 'production'
-                                        ? 'bg-red-500/15 text-red-700 border-red-500/40 dark:text-red-300'
-                                        : 'bg-blue-500/15 text-blue-700 border-blue-500/40 dark:text-blue-300';
-                                    return (
-                                      <button
-                                        key={scope}
-                                        type="button"
-                                        onClick={() => toggleProblemTypeScope(index, scope)}
-                                        aria-pressed={isActive}
-                                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium border transition-colors cursor-pointer ${
-                                          isActive
-                                            ? activeClass
-                                            : 'bg-background text-muted-foreground border-border hover:bg-muted'
-                                        }`}
-                                      >
-                                        <span className={`inline-block w-1.5 h-1.5 rounded-full ${isActive ? 'bg-current' : 'bg-muted-foreground/40'}`} />
-                                        {PROBLEM_SCOPE_LABELS[scope]}
-                                      </button>
-                                    );
-                                })}
-                            </div>
+                  {settings.productionProblemTypes.map((prob, index) => {
+                    const activeScopes = normalizeProblemTypeScopes(prob.scopes);
+                    const scopeOrder: ProblemReportScope[] = ['incoming', 'production', 'client'];
+                    return (
+                      <div key={index} className="flex flex-col gap-2.5 p-3 border rounded-lg bg-muted/5">
+                        <div className="flex gap-2 items-center">
+                          <div className="flex-1 space-y-1">
+                            <Label className="text-[10px] uppercase text-muted-foreground">ID: {prob.id}</Label>
+                            <Input value={prob.label} onChange={(e) => updateProblemType(index, e.target.value)} />
+                          </div>
+                          <Button variant="ghost" size="icon" onClick={() => {
+                            const newList = settings.productionProblemTypes.filter((_, i) => i !== index);
+                            setSettings({ ...settings, productionProblemTypes: newList });
+                          }} className="text-destructive mt-4 shrink-0">
+                            <Trash2 className="h-4 w-4" />
+                          </Button>
                         </div>
-                        );
-                    })}
+                        <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t">
+                          <span className="text-[10px] font-semibold uppercase text-muted-foreground mr-1">Schede:</span>
+                          {scopeOrder.map((scope) => {
+                            const isActive = activeScopes.includes(scope);
+                            const activeClass =
+                              scope === 'incoming'
+                                ? 'bg-amber-500/15 text-amber-700 border-amber-500/40 dark:text-amber-300'
+                                : scope === 'production'
+                                  ? 'bg-red-500/15 text-red-700 border-red-500/40 dark:text-red-300'
+                                  : 'bg-blue-500/15 text-blue-700 border-blue-500/40 dark:text-blue-300';
+                            return (
+                              <button
+                                key={scope}
+                                type="button"
+                                onClick={() => toggleProblemTypeScope(index, scope)}
+                                aria-pressed={isActive}
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium border transition-colors cursor-pointer ${isActive
+                                    ? activeClass
+                                    : 'bg-background text-muted-foreground border-border hover:bg-muted'
+                                  }`}
+                              >
+                                <span className={`inline-block w-1.5 h-1.5 rounded-full ${isActive ? 'bg-current' : 'bg-muted-foreground/40'}`} />
+                                {PROBLEM_SCOPE_LABELS[scope]}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })}
                 </CardContent>
               </Card>
             </TabsContent>
 
             {/* PHASE TYPES */}
             <TabsContent value="phasetypes" className="space-y-4 pt-4">
-               <Card>
+              <Card>
                 <CardHeader className="flex flex-row items-center justify-between">
                   <div>
                     <CardTitle>Tipi di Fase</CardTitle>
@@ -415,77 +414,50 @@ export default function GlobalParametersPage() {
                   </Button>
                 </CardHeader>
                 <CardContent className="space-y-4">
-                    {settings.phaseTypes.map((phaseType, index) => (
-                        <div key={index} className="grid grid-cols-1 md:grid-cols-4 gap-4 p-4 border rounded-lg bg-muted/5 relative group">
-                            <div className="space-y-2">
-                                <Label>Codice/ID</Label>
-                                <Input value={phaseType.id} onChange={(e) => updatePhaseType(index, { id: e.target.value.toLowerCase().replace(/\s+/g, '_') })} placeholder="Es. conto_lavoro" />
-                            </div>
-                            <div className="space-y-2">
-                                <Label>Etichetta</Label>
-                                <Input value={phaseType.label} onChange={(e) => updatePhaseType(index, { label: e.target.value })} placeholder="Es. Conto Lavoro" />
-                            </div>
-                            <div className="space-y-2">
-                                <Label>Macro Area</Label>
-                                <Select value={phaseType.macroArea} onValueChange={(val: any) => updatePhaseType(index, { macroArea: val })}>
-                                  <SelectTrigger>
-                                    <SelectValue />
-                                  </SelectTrigger>
-                                  <SelectContent>
-                                    <SelectItem value="PREPARAZIONE">Preparazione</SelectItem>
-                                    <SelectItem value="PRODUZIONE">Produzione</SelectItem>
-                                    <SelectItem value="QLTY_PACK">Qualità & Packaging</SelectItem>
-                                    <SelectItem value="ESTERNA">Nessuna / Lavorazione Esterna</SelectItem>
-                                  </SelectContent>
-                                </Select>
-                            </div>
-                            <div className="flex flex-col justify-end space-y-3 pb-1">
-                                <div className="flex items-center justify-between gap-2 px-1">
-                                   <Label className="text-[10px] uppercase font-bold text-muted-foreground">Routing Esterno</Label>
-                                   <Switch checked={phaseType.isExternalRouting} onCheckedChange={(val) => updatePhaseType(index, { isExternalRouting: val })} />
-                                </div>
-                                <div className="flex items-center justify-between gap-2 px-1">
-                                   <Label className="text-[10px] uppercase font-bold text-muted-foreground">Fase Terminale (Fine Commessa)</Label>
-                                   <Switch checked={phaseType.isTerminal} onCheckedChange={(val) => updatePhaseType(index, { isTerminal: val })} />
-                                </div>
-                            </div>
-                            <Button 
-                              variant="ghost" 
-                              size="icon" 
-                              className="absolute -top-2 -right-2 h-7 w-7 rounded-full bg-destructive/10 text-destructive opacity-0 group-hover:opacity-100 transition-opacity"
-                              onClick={() => removePhaseType(index)}
-                            >
-                              <Trash2 className="h-3 w-3" />
-                            </Button>
+                  {settings.phaseTypes.map((phaseType, index) => (
+                    <div key={index} className="grid grid-cols-1 md:grid-cols-4 gap-4 p-4 border rounded-lg bg-muted/5 relative group">
+                      <div className="space-y-2">
+                        <Label>Codice/ID</Label>
+                        <Input value={phaseType.id} onChange={(e) => updatePhaseType(index, { id: e.target.value.toLowerCase().replace(/\s+/g, '_') })} placeholder="Es. conto_lavoro" />
+                      </div>
+                      <div className="space-y-2">
+                        <Label>Etichetta</Label>
+                        <Input value={phaseType.label} onChange={(e) => updatePhaseType(index, { label: e.target.value })} placeholder="Es. Conto Lavoro" />
+                      </div>
+                      <div className="space-y-2">
+                        <Label>Macro Area</Label>
+                        <Select value={phaseType.macroArea} onValueChange={(val: any) => updatePhaseType(index, { macroArea: val })}>
+                          <SelectTrigger>
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="PREPARAZIONE">Preparazione</SelectItem>
+                            <SelectItem value="PRODUZIONE">Produzione</SelectItem>
+                            <SelectItem value="QLTY_PACK">Qualità & Packaging</SelectItem>
+                            <SelectItem value="ESTERNA">Nessuna / Lavorazione Esterna</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
+                      <div className="flex flex-col justify-end space-y-3 pb-1">
+                        <div className="flex items-center justify-between gap-2 px-1">
+                          <Label className="text-[10px] uppercase font-bold text-muted-foreground">Routing Esterno</Label>
+                          <Switch checked={phaseType.isExternalRouting} onCheckedChange={(val) => updatePhaseType(index, { isExternalRouting: val })} />
                         </div>
-                    ))}
-                </CardContent>
-              </Card>
-            </TabsContent>
-
-            {/* MATERIAL SESSION CATEGORIES */}
-            <TabsContent value="sessions" className="space-y-4 pt-4">
-                <Card>
-                <CardHeader className="flex flex-row items-center justify-between">
-                  <div>
-                    <CardTitle>Categorie Sessioni Materiale</CardTitle>
-                    <CardDescription>Raggruppamenti per la gestione dei carichi attivi dei materiali.</CardDescription>
-                  </div>
-                  <Button variant="outline" size="sm" onClick={() => addListItem('materialSessionCategories')} className="gap-1">
-                    <Plus className="h-4 w-4" /> Aggiungi Categoria
-                  </Button>
-                </CardHeader>
-                <CardContent>
-                    <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-                        {settings.materialSessionCategories.map((cat, index) => (
-                            <div key={index} className="flex gap-2">
-                                <Input value={cat} onChange={(e) => updateListItem('materialSessionCategories', index, e.target.value.toUpperCase())} />
-                                <Button variant="ghost" size="icon" onClick={() => removeListItem('materialSessionCategories', index)} className="text-destructive shrink-0">
-                                    <Trash2 className="h-4 w-4" />
-                                </Button>
-                            </div>
-                        ))}
+                        <div className="flex items-center justify-between gap-2 px-1">
+                          <Label className="text-[10px] uppercase font-bold text-muted-foreground">Richiede Dichiarazione Imballo (solo Qlty/Pack)</Label>
+                          <Switch checked={phaseType.isTerminal} onCheckedChange={(val) => updatePhaseType(index, { isTerminal: val })} />
+                        </div>
+                      </div>
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="absolute -top-2 -right-2 h-7 w-7 rounded-full bg-destructive/10 text-destructive opacity-0 group-hover:opacity-100 transition-opacity"
+                        onClick={() => removePhaseType(index)}
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </Button>
                     </div>
+                  ))}
                 </CardContent>
               </Card>
             </TabsContent>
@@ -497,7 +469,7 @@ export default function GlobalParametersPage() {
 
             {/* GENERAL SETTINGS */}
             <TabsContent value="general" className="space-y-4 pt-4">
-               <Card>
+              <Card>
                 <CardHeader>
                   <CardTitle>Impostazioni Generali</CardTitle>
                   <CardDescription>Regole di formattazione e comportamenti globali del sistema.</CardDescription>
@@ -507,24 +479,24 @@ export default function GlobalParametersPage() {
                     <Label className="text-base font-semibold">Regola Generazione QR Code Commessa</Label>
                     <p className="text-sm text-muted-foreground pb-2">
                       Definisci il formato del QR code generato per l'ODL. Puoi usare le variabili: <br />
-                      <code className="text-xs bg-muted p-1 rounded">{'{'}ordinePF{'}'}</code>, 
-                      <code className="text-xs bg-muted p-1 rounded mx-1">{'{'}details{'}'}</code> (Codice Articolo), 
-                      <code className="text-xs bg-muted p-1 rounded mx-1">{'{'}qta{'}'}</code>, 
+                      <code className="text-xs bg-muted p-1 rounded">{'{'}ordinePF{'}'}</code>,
+                      <code className="text-xs bg-muted p-1 rounded mx-1">{'{'}details{'}'}</code> (Codice Articolo),
+                      <code className="text-xs bg-muted p-1 rounded mx-1">{'{'}qta{'}'}</code>,
                       <code className="text-xs bg-muted p-1 rounded">{'{'}numeroODLInterno{'}'}</code>
                     </p>
-                    <Input 
-                        value={settings.jobOrderQrCodeRule || '{ordinePF}@{details}@{qta}'} 
-                        onChange={(e) => setSettings({ ...settings, jobOrderQrCodeRule: e.target.value })} 
-                        placeholder="Es. {ordinePF}@{details}@{qta}" 
-                        className="font-mono"
+                    <Input
+                      value={settings.jobOrderQrCodeRule || '{ordinePF}@{details}@{qta}'}
+                      onChange={(e) => setSettings({ ...settings, jobOrderQrCodeRule: e.target.value })}
+                      placeholder="Es. {ordinePF}@{details}@{qta}"
+                      className="font-mono"
                     />
                     <p className="text-xs text-muted-foreground mt-2">
                       Esempio Risultato: {
                         (settings.jobOrderQrCodeRule || '{ordinePF}@{details}@{qta}')
-                        .replace('{ordinePF}', 'COM001')
-                        .replace('{details}', 'ART123')
-                        .replace('{qta}', '100')
-                        .replace('{numeroODLInterno}', '0001-26')
+                          .replace('{ordinePF}', 'COM001')
+                          .replace('{details}', 'ART123')
+                          .replace('{qta}', '100')
+                          .replace('{numeroODLInterno}', '0001-26')
                       }
                     </p>
                   </div>

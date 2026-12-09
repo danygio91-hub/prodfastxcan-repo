@@ -16,7 +16,7 @@ import { isPreparationPhase, resolvePhaseMacroArea } from '@/lib/phase-utils';
 
 
 import { Button } from '@/components/ui/button';
-import { Card, CardContent, CardDescription, CardHeader, CardTitle, CardFooter } from '@/components/ui/card';
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Checkbox } from '@/components/ui/checkbox';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -27,7 +27,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { Badge } from '@/components/ui/badge';
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Switch } from '@/components/ui/switch';
-import { Workflow, PlusCircle, Edit, Trash2, Download, Save, Loader2, ListOrdered, Check, X, Timer } from 'lucide-react';
+import { Workflow, PlusCircle, Edit, Trash2, Download, Loader2, Check, X, Timer } from 'lucide-react';
 import AppShell from '@/components/layout/AppShell';
 import AdminAuthGuard from '@/components/AdminAuthGuard';
 
@@ -207,8 +207,9 @@ export default function WorkPhaseManagementClientPage() {
     const departmentNameMap = new Map(departments.map(d => [d.code, d.name]));
     const dataToExport = phases.map(phase => ({
         'Tipo': settings?.phaseTypes.find(p => p.id === phase.type)?.label || phase.type,
-
         'Traccia Tempo': phase.tracksTime !== false ? 'Sì' : 'No',
+        'Indipendente': phase.isIndependent ? 'Sì' : 'No',
+        'Materiali Ammessi': (phase.allowedMaterialTypes || []).join(', '),
         'Nome Fase': phase.name,
         'Descrizione': phase.description,
         'Reparti': (phase.departmentCodes || []).map(code => departmentNameMap.get(code) || code).join(', '),
@@ -221,7 +222,7 @@ export default function WorkPhaseManagementClientPage() {
   
   const renderLoading = () => (
       <TableRow>
-          <TableCell colSpan={7} className="h-24 text-center">
+          <TableCell colSpan={9} className="h-24 text-center">
               <div className="flex items-center justify-center gap-2 text-muted-foreground">
                   <Loader2 className="h-5 w-5 animate-spin" />
                   <span>Caricamento fasi...</span>
@@ -307,7 +308,9 @@ export default function WorkPhaseManagementClientPage() {
                         <TableHead>Nome Fase</TableHead>
 
                         <TableHead>Tipo</TableHead>
-                        <TableHead>Traccia Tempo</TableHead>
+                        <TableHead className="text-center">Tempo</TableHead>
+                        <TableHead className="text-center">Indip.</TableHead>
+                        <TableHead>Materiali</TableHead>
                         <TableHead>Descrizione</TableHead>
                         <TableHead>Reparti</TableHead>
                         <TableHead className="text-right">Azioni</TableHead>
@@ -315,7 +318,17 @@ export default function WorkPhaseManagementClientPage() {
                     </TableHeader>
                     <TableBody>
                         {isLoading ? renderLoading() : phases.length > 0 ? (
-                        phases.map((phase) => (
+                        phases.map((phase) => {
+                            const macroArea = resolvePhaseMacroArea(phase.type, settings?.phaseTypes);
+                            const badgeClass =
+                              macroArea === 'PREPARAZIONE'
+                                ? 'bg-purple-500/15 text-purple-600 border-purple-500/30 dark:text-purple-300'
+                                : macroArea === 'PRODUZIONE'
+                                  ? 'bg-sky-500/15 text-sky-600 border-sky-500/30 dark:text-sky-300'
+                                  : macroArea === 'QLTY_PACK'
+                                    ? 'bg-emerald-500/15 text-emerald-600 border-emerald-500/30 dark:text-emerald-300'
+                                    : 'bg-amber-500/15 text-amber-600 border-amber-500/30 dark:text-amber-300';
+                            return (
                             <TableRow key={phase.id} data-state={selectedRows.includes(phase.id) && "selected"}>
                             <TableCell padding="checkbox">
                                 <Checkbox
@@ -327,12 +340,32 @@ export default function WorkPhaseManagementClientPage() {
 
                             <TableCell className="font-medium">{phase.name}</TableCell>
                             <TableCell>
-                                <Badge variant={phase.type === 'production' ? 'default' : phase.type === 'quality' ? 'secondary' : phase.type === 'packaging' ? 'outline' : phase.type === 'preparation' ? 'destructive' : 'default'}>
+                                <Badge variant="outline" className={badgeClass}>
                                 {settings?.phaseTypes.find(p => p.id === phase.type)?.label || phase.type}
                                 </Badge>
                             </TableCell>
                             <TableCell className="text-center">
-                                {phase.tracksTime !== false ? <Check className="h-5 w-5 text-green-500" /> : <X className="h-5 w-5 text-muted-foreground" />}
+                                {phase.tracksTime !== false ? <Check className="h-5 w-5 text-green-500 mx-auto" /> : <X className="h-5 w-5 text-muted-foreground mx-auto" />}
+                            </TableCell>
+                            <TableCell className="text-center">
+                                {phase.isIndependent ? (
+                                    <Badge variant="outline" className="text-[10px] px-1.5 border-amber-500/40 text-amber-600 dark:text-amber-300">Sì</Badge>
+                                ) : (
+                                    <span className="text-muted-foreground text-xs">-</span>
+                                )}
+                            </TableCell>
+                            <TableCell>
+                                {phase.allowedMaterialTypes && phase.allowedMaterialTypes.length > 0 ? (
+                                    <div className="flex flex-wrap gap-1">
+                                        {phase.allowedMaterialTypes.map((matType) => (
+                                            <Badge key={matType} variant="outline" className="text-[10px] font-mono px-1.5">
+                                                {matType}
+                                            </Badge>
+                                        ))}
+                                    </div>
+                                ) : (
+                                    <span className="text-muted-foreground text-xs">-</span>
+                                )}
                             </TableCell>
                             <TableCell className="max-w-sm truncate">{phase.description}</TableCell>
                             <TableCell>
@@ -367,10 +400,11 @@ export default function WorkPhaseManagementClientPage() {
                                 </AlertDialog>
                             </TableCell>
                             </TableRow>
-                        ))
+                            );
+                        })
                         ) : (
                         <TableRow>
-                            <TableCell colSpan={7} className="text-center h-24">Nessuna fase definita.</TableCell>
+                            <TableCell colSpan={9} className="text-center h-24">Nessuna fase definita.</TableCell>
                         </TableRow>
                         )}
                     </TableBody>

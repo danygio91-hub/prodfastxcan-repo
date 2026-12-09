@@ -945,7 +945,7 @@ function ODLDesignerContent() {
 
 export default function ODLDesignerPage() {
   return (
-    <AdminAuthGuard>
+    <AdminAuthGuard allowedRoles={['admin']}>
       <ODLDesignerContent />
     </AdminAuthGuard>
   );

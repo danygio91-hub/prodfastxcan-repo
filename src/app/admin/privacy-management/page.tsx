@@ -69,7 +69,7 @@ export default function PrivacyManagementPage() {
   };
 
   return (
-    <AdminAuthGuard>
+    <AdminAuthGuard allowedRoles={['admin']}>
       <AppShell>
         <div className="space-y-6">
           <header className="space-y-2">

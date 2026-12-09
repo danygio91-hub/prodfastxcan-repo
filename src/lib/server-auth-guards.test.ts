@@ -5,11 +5,13 @@ import {
   assertAuthenticatedOperator,
   assertCanAccessInventory,
   assertCanAccessManualWithdrawal,
+  assertCanAccessMaterialLoading,
   assertCanFastForwardToFinishing,
   assertCanManageMaterialSession,
   assertCanManageOperatorTarget,
   assertCanManagePackingList,
   assertCanWorkOnPhase,
+  assertStrictAdmin,
   type VerifiedOperatorProfile,
 } from '@/lib/server-auth-guards';
 
@@ -205,6 +207,29 @@ describe('server-auth-guards (FASE 127)', () => {
         requestedRole: 'operator',
       })
     ).toThrow(/Permessi non sufficienti/i);
+  });
+
+  it('6) ensureStrictAdmin / assertStrictAdmin rifiuta supervisor e operatore e consente solo admin (FASE 130-BIS)', () => {
+    expect(() => assertStrictAdmin(null)).toThrow(/Accesso Negato/i);
+    expect(() => assertStrictAdmin(BASE_OPERATOR)).toThrow(/esclusivamente agli Amministratori/i);
+    expect(() => assertStrictAdmin(SUPERVISOR_USER)).toThrow(/esclusivamente agli Amministratori/i);
+    expect(() => assertStrictAdmin(ADMIN_USER)).not.toThrow();
+
+    expect(() =>
+      assertCanManageOperatorTarget(SUPERVISOR_USER, {
+        action: 'create',
+        requestedRole: 'supervisor',
+      })
+    ).toThrow(/solo un amministratore/i);
+    expect(() =>
+      assertCanManageOperatorTarget(SUPERVISOR_USER, {
+        action: 'delete',
+        targetExistingRole: 'supervisor',
+      })
+    ).toThrow(/non può modificare o eliminare/i);
+
+    expect(() => assertCanAccessMaterialLoading(BASE_OPERATOR)).toThrow(/Magazzino/i);
+    expect(() => assertCanAccessMaterialLoading(MAG_OPERATOR)).not.toThrow();
   });
 });
 

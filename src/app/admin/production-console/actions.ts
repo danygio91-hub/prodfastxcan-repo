@@ -291,6 +291,7 @@ function itemIdOrJobId(id: string): boolean {
 
 export async function toggleGuainaPhasePosition(itemId: string, phaseId: string, currentState: 'default' | 'postponed'): Promise<{ success: boolean; message: string }> {
   try {
+    await ensureAdmin();
     const { phaseTypes, departments } = await loadConsolePhaseRuntimeContext();
     const isGroup = itemId.startsWith('group-');
     const templateRef = adminDb.collection('workPhaseTemplates').doc(phaseId);

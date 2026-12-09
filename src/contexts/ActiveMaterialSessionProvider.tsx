@@ -4,7 +4,7 @@
 import React, { createContext, useContext, useCallback, ReactNode, useState, useEffect } from 'react';
 import type { ActiveMaterialSessionData, RawMaterialType, IndependentMaterialSession } from '@/types';
 import { useAuth } from '@/components/auth/AuthProvider';
-import { canManageGlobalSessions } from '@/lib/permissions-utils';
+import { canManageGlobalSessions, getOperatorSessionIdentityIds } from '@/lib/permissions-utils';
 import { collection, query, where, onSnapshot, Timestamp } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { startIndependentSession, addJobsToSession, closeIndependentSession } from '@/app/actions/material-sessions';
@@ -31,7 +31,7 @@ export const ActiveMaterialSessionProvider = ({ children }: { children: ReactNod
   const isLoading = authLoading || isListenerLoading;
 
   useEffect(() => {
-    if (!user || authLoading) return;
+    if (authLoading) return;
 
     if (!user) {
       setActiveSessions([]);
@@ -49,12 +49,17 @@ export const ActiveMaterialSessionProvider = ({ children }: { children: ReactNod
         where("status", "==", "open")
       );
     } else {
-      // Personal View: Only own open sessions
-      q = query(
-        sessionsRef,
-        where("operatorId", "==", user.uid),
-        where("status", "==", "open")
-      );
+      // Personal View: supporta sia operator.id (op-...) sia Firebase user.uid
+      const identityIds = getOperatorSessionIdentityIds(operator, user.uid);
+      if (identityIds.length === 0) {
+        setActiveSessions([]);
+        setIsListenerLoading(false);
+        return;
+      }
+      q =
+        identityIds.length === 1
+          ? query(sessionsRef, where("operatorId", "==", identityIds[0]), where("status", "==", "open"))
+          : query(sessionsRef, where("operatorId", "in", identityIds), where("status", "==", "open"));
     }
 
     const unsubscribe = onSnapshot(q, (snapshot) => {
@@ -87,7 +92,7 @@ export const ActiveMaterialSessionProvider = ({ children }: { children: ReactNod
 
     return await startIndependentSession({
       ...sessionData,
-      operatorId: user.uid,
+      operatorId: operator.id || user.uid,
       operatorName: operator.nome
     });
   }, [user, operator, activeSessions]);

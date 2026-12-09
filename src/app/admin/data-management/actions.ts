@@ -1068,7 +1068,13 @@ export async function cancelODL(jobId: string) {
 
         const batch = adminDb.batch();
         activeOpSnaps.forEach(opDoc => {
-            batch.update(opDoc.ref, { stato: 'inattivo', activePhaseName: null, activeJobId: null });
+            batch.update(opDoc.ref, {
+                stato: 'inattivo',
+                activePhaseName: null,
+                activeJobId: null,
+                activeJobDocId: null,
+                activeSessionStart: null,
+            });
         });
 
         const resetPhases = (job.phases || []).map(p => ({

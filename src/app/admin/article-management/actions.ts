@@ -119,6 +119,7 @@ export async function getArticles(searchTerm?: string, lastCode?: string, limitC
 
 export async function saveArticle(data: any): Promise<{ success: boolean; message: string; article?: Article }> {
     try {
+        await ensureAdmin();
         // Filter out empty components before validation to allow partial forms and ensure uppercase
         if (data.billOfMaterials && Array.isArray(data.billOfMaterials)) {
             data.billOfMaterials = data.billOfMaterials
@@ -378,6 +379,7 @@ export async function saveArticle(data: any): Promise<{ success: boolean; messag
 
 export async function refreshArticleHistoricalTimes(articleCode: string) {
     try {
+        await ensureAdmin();
         await updateArticleHistoricalTimes(articleCode);
         const doc = await adminDb.collection("articles").where("code", "==", articleCode.trim().toUpperCase()).limit(1).get();
         if (doc.empty) return { success: false };
@@ -390,6 +392,7 @@ export async function refreshArticleHistoricalTimes(articleCode: string) {
 }
 
 export async function deleteArticle(id: string): Promise<{ success: boolean; message: string; }> {
+    await ensureAdmin();
     await adminDb.collection("articles").doc(id).delete();
     await bumpMrpSyncVersion('jobsBom', 'article-management:deleteArticle');
     revalidatePath('/admin/article-management');
@@ -725,6 +728,7 @@ export async function commitUnifiedArticlesImport(
 
 export async function saveArticleStandardTimes(articleId: string, data: Partial<Article>) {
     try {
+        await ensureAdmin();
         const payloadToSave: Partial<Article> = { ...data };
         if (
             data.defaultDepartmentId !== undefined ||
@@ -944,6 +948,7 @@ export async function getWorkCycles(): Promise<WorkCycle[]> {
 
 export async function syncAllHistoricalToTargets(): Promise<{ success: boolean; message: string; updatedCount: number }> {
     try {
+        await ensureAdmin();
         const [articlesSnap, phases] = await Promise.all([
             adminDb.collection('articles').get(),
             getWorkPhaseTemplates()

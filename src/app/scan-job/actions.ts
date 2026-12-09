@@ -35,7 +35,7 @@ import {
     updatePhasesMaterialReadiness,
     type PhaseTypeConfig,
 } from '@/lib/phase-utils';
-import { canFastForwardToFinishing, canManagePackingList, hasLogisticsDepartment } from '@/lib/permissions-utils';
+import { canFastForwardToFinishing, canManagePackingList, hasLogisticsDepartment, isAdminOrSupervisor } from '@/lib/permissions-utils';
 import { updateArticleHistoricalTimes } from '@/lib/production-time-server-utils';
 import { areJobIdsEquivalent } from '@/lib/utils';
 import { computeEarlyCompletionSchedulePatch } from '@/lib/early-completion-utils';
@@ -505,6 +505,7 @@ export async function updateOperatorStatus(opId: string, jobId: string | null, p
 }
 
 export async function updateJob(job: JobOrder) {
+    await requireAuthenticatedOperator();
     if (!job || !job.id) return { success: false, message: 'Dati commessa incompleti.' };
     if (job.id.startsWith('group-')) return { success: false, message: 'Tentativo di salvataggio errato.' };
 
@@ -513,7 +514,8 @@ export async function updateJob(job: JobOrder) {
     return { success: true, message: 'Commessa aggiornata.' };
 }
 
-export async function updateWorkGroup(group: WorkGroup, opId: string) {
+export async function updateWorkGroup(group: WorkGroup, _opId: string) {
+    await requireAuthenticatedOperator();
     if (!group || !group.id) return { success: false, message: 'Dati gruppo incompleti.' };
     try {
         await adminDb.collection("workGroups").doc(group.id).update(JSON.parse(JSON.stringify(group)));
@@ -729,11 +731,19 @@ export async function isOperatorActiveOnAnyJob(
  * activeJobId e activePhaseName sul documento operatore.
  */
 export async function abandonOperatorActiveJob(
-    opId: string,
+    rawOpId: string,
     currentJobId?: string | null
 ): Promise<{ success: boolean; error?: string }> {
     try {
-        if (!opId) return { success: false, error: "ID operatore mancante." };
+        const verifiedOp = await requireAuthenticatedOperator();
+        const isSelf =
+            !rawOpId ||
+            rawOpId === verifiedOp.id ||
+            (Boolean(verifiedOp.uid) && rawOpId === verifiedOp.uid);
+        if (!isSelf && !isAdminOrSupervisor(verifiedOp)) {
+            return { success: false, error: 'Permessi insufficienti per sbloccare un altro operatore.' };
+        }
+        const opId = isSelf ? verifiedOp.id : rawOpId;
         const { phaseTypes, departments } = await loadPhaseRuntimeContext();
         const now = new Date();
         const opDocSnap = await adminDb.collection('operators').doc(opId).get();
@@ -1659,9 +1669,11 @@ export async function logTubiGuainaWithdrawal(
     isFinished: boolean = false
 ): Promise<{ success: boolean; message: string; hydratedMaterial?: RawMaterial }> {
     const rawData = Object.fromEntries(formData.entries());
-    const { materialId, operatorId, jobId, jobOrderPF, quantity, unit, lotto } = rawData;
+    const { materialId, jobId, jobOrderPF, quantity, unit, lotto } = rawData;
 
     try {
+        const verifiedOp = await requireAuthenticatedOperator();
+        const operatorId = verifiedOp.id;
         let hydratedAfter: RawMaterial | undefined;
 
         await adminDb.runTransaction(async (t) => {
@@ -1877,6 +1889,8 @@ export async function findLastWeightForLotto(materialId: string | undefined, lot
 
 export async function createWorkGroup(jobIds: string[], creatorId: string) {
     try {
+        const verifiedOp = await requireAuthenticatedOperator();
+        const resolvedCreatorId = verifiedOp.id || creatorId;
         const batch = adminDb.batch();
         const newGroupId = `group-${Date.now()}`;
         const groupRef = adminDb.collection("workGroups").doc(newGroupId);
@@ -1950,7 +1964,7 @@ export async function createWorkGroup(jobIds: string[], creatorId: string) {
             jobOrderPFs: jobPFs,
             status: 'production',
             createdAt: admin.firestore.Timestamp.now(),
-            createdBy: creatorId,
+            createdBy: resolvedCreatorId,
             totalQuantity: totalQty,
             workCycleId: firstJob.workCycleId || '',
             department: firstJob.department,

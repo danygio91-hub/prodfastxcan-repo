@@ -5,13 +5,30 @@ import { revalidatePath } from 'next/cache';
 import { adminDb } from '@/lib/firebase-admin';
 import * as admin from 'firebase-admin';
 import type { Department } from '@/types';
+import { requireAuthenticatedOperator } from '@/lib/server-auth';
+import { isAdminOrSupervisor } from '@/lib/permissions-utils';
 
 const PRIVACY_DOC_ID = "currentPolicy";
 const CONFIG_COLLECTION = "configuration";
 
 
 export async function signPrivacyPolicy(operatorId: string): Promise<{ success: boolean; message: string }> {
-  const operatorRef = adminDb.collection("operators").doc(operatorId);
+  let verifiedOp;
+  try {
+    verifiedOp = await requireAuthenticatedOperator();
+  } catch (authErr: any) {
+    return { success: false, message: authErr?.message || 'Accesso Negato.' };
+  }
+
+  const isSelf =
+    verifiedOp.id === operatorId ||
+    (Boolean(verifiedOp.uid) && verifiedOp.uid === operatorId);
+  if (!isSelf && !isAdminOrSupervisor(verifiedOp)) {
+    return { success: false, message: 'Operazione negata: puoi firmare solo la tua informativa.' };
+  }
+
+  const targetOperatorId = isSelf ? verifiedOp.id : operatorId;
+  const operatorRef = adminDb.collection("operators").doc(targetOperatorId);
   const policyRef = adminDb.collection(CONFIG_COLLECTION).doc(PRIVACY_DOC_ID);
 
   try {
@@ -20,8 +37,10 @@ export async function signPrivacyPolicy(operatorId: string): Promise<{ success: 
     if (!operatorSnap.exists) {
       return { success: false, message: 'Operatore non trovato.' };
     }
-    
-    const policyVersion = policySnap.exists ? (policySnap.data() as any).lastUpdated.toMillis() : 'initial';
+
+    const lastUpdated = policySnap.exists ? (policySnap.data() as any)?.lastUpdated : null;
+    const policyVersion =
+      lastUpdated && typeof lastUpdated.toMillis === 'function' ? lastUpdated.toMillis() : 0;
 
     await operatorRef.update({
       privacySigned: true,

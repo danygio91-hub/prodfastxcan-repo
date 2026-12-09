@@ -304,6 +304,7 @@ export async function getMaterialWithdrawals(range?: { from?: Date; to?: Date })
 }
 
 export async function deleteSelectedWithdrawals(ids: string[]) {
+    await ensureAdmin();
     await adminDb.runTransaction(async (t) => {
         const snaps = await Promise.all(ids.map(id => t.get(adminDb.collection("materialWithdrawals").doc(id))));
         for (const snap of snaps) {
@@ -323,6 +324,7 @@ export async function deleteSelectedWithdrawals(ids: string[]) {
 }
 
 export async function deleteAllWithdrawals() {
+    await ensureAdmin();
     const snap = await adminDb.collection("materialWithdrawals").get();
     return await deleteSelectedWithdrawals(snap.docs.map(d => d.id));
 }

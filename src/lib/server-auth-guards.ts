@@ -3,6 +3,7 @@ import { isExternalPhase, type PhaseTypeConfig } from './phase-utils';
 import {
   canAccessInventory,
   canAccessManualWithdrawal,
+  canAccessMaterialLoading,
   canFastForwardToFinishing,
   canManageGlobalSessions,
   canManagePackingList,
@@ -36,6 +37,17 @@ export function assertAdminOrSupervisor(
   }
 }
 
+export function assertStrictAdmin(
+  operator: OperatorPermissionSubject
+): asserts operator is VerifiedOperatorProfile {
+  assertAuthenticatedOperator(operator);
+  if (operator.role !== 'admin') {
+    throw new Error(
+      'Accesso Negato: Operazione riservata esclusivamente agli Amministratori di sistema.'
+    );
+  }
+}
+
 export function assertCanManagePackingList(operator: OperatorPermissionSubject): void {
   assertAuthenticatedOperator(operator);
   if (!canManagePackingList(operator)) {
@@ -61,6 +73,17 @@ export function assertCanAccessManualWithdrawal(
   if (!canAccessManualWithdrawal(operator)) {
     throw new Error(
       'Permessi insufficienti: non sei abilitato allo Scarico Materiale Manuale.'
+    );
+  }
+}
+
+export function assertCanAccessMaterialLoading(
+  operator: OperatorPermissionSubject
+): void {
+  assertAuthenticatedOperator(operator);
+  if (!canAccessMaterialLoading(operator)) {
+    throw new Error(
+      'Permessi insufficienti: solo il reparto Magazzino o gli Amministratori possono registrare carichi o NC in ingresso.'
     );
   }
 }
@@ -125,8 +148,8 @@ export function assertCanManageMaterialSession(
 
 /**
  * Impedisce privilege escalation nella gestione operatori:
- * - Solo `admin` può creare o promuovere un utente a `role: 'admin'`.
- * - Un `supervisor` non può modificare né eliminare un account esistente con `role: 'admin'`.
+ * - Solo `admin` può creare o promuovere un utente a `role: 'admin' | 'supervisor'`.
+ * - Un `supervisor` non può modificare né eliminare un account esistente con `role: 'admin' | 'supervisor'`.
  */
 export function assertCanManageOperatorTarget(
   actor: OperatorPermissionSubject,
@@ -139,18 +162,20 @@ export function assertCanManageOperatorTarget(
   assertAdminOrSupervisor(actor);
 
   const actorIsAdmin = actor.role === 'admin';
-  const targetIsAdmin = params.targetExistingRole === 'admin';
-  const requestingAdminRole = params.requestedRole === 'admin';
+  const targetIsPrivileged =
+    params.targetExistingRole === 'admin' || params.targetExistingRole === 'supervisor';
+  const requestingPrivilegedRole =
+    params.requestedRole === 'admin' || params.requestedRole === 'supervisor';
 
   if (!actorIsAdmin) {
-    if (requestingAdminRole) {
+    if (requestingPrivilegedRole) {
       throw new Error(
-        'Operazione negata: solo un amministratore può creare o promuovere un account Admin.'
+        'Operazione negata: solo un amministratore può creare o promuovere un account Admin o Supervisore.'
       );
     }
-    if ((params.action === 'update' || params.action === 'delete') && targetIsAdmin) {
+    if ((params.action === 'update' || params.action === 'delete') && targetIsPrivileged) {
       throw new Error(
-        'Operazione negata: un supervisore non può modificare o eliminare un account Admin.'
+        'Operazione negata: un supervisore non può modificare o eliminare un account Admin o Supervisore.'
       );
     }
   }

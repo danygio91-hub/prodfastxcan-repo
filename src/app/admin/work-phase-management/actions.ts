@@ -21,10 +21,7 @@ const workPhaseSchema = z.object({
   departmentCodes: z.array(z.string()).default([]),
   type: z.string({ required_error: 'Specificare il tipo di fase' }),
   tracksTime: z.boolean().default(true).optional(),
-  requiresMaterialScan: z.boolean().default(false).optional(),
-  requiresMaterialSearch: z.boolean().default(false).optional(),
-  requiresMaterialAssociation: z.boolean().default(false).optional(),
-  allowedMaterialTypes: z.array(z.string()).optional(), // Keep as string array
+  allowedMaterialTypes: z.array(z.string()).optional(),
   isIndependent: z.boolean().default(false).optional(),
 });
 
@@ -58,9 +55,6 @@ export async function saveWorkPhaseTemplate(formData: FormData) {
         departmentCodes: formData.getAll('departmentCodes'),
         type: formData.get('type'),
         tracksTime: formData.get('tracksTime') === 'on',
-        requiresMaterialScan: formData.get('requiresMaterialScan') === 'on',
-        requiresMaterialSearch: formData.get('requiresMaterialSearch') === 'on',
-        requiresMaterialAssociation: formData.get('requiresMaterialAssociation') === 'on',
         allowedMaterialTypes: formData.getAll('allowedMaterialTypes'),
         isIndependent: formData.get('isIndependent') === 'on',
     };
@@ -75,7 +69,7 @@ export async function saveWorkPhaseTemplate(formData: FormData) {
         };
     }
 
-    const { id, name, description, departmentCodes, type, tracksTime, requiresMaterialScan, requiresMaterialSearch, requiresMaterialAssociation, allowedMaterialTypes, isIndependent } = validatedFields.data;
+    const { id, name, description, departmentCodes, type, tracksTime, allowedMaterialTypes, isIndependent } = validatedFields.data;
 
     const dataToSave: Partial<WorkPhaseTemplate> = {
         name,
@@ -83,9 +77,6 @@ export async function saveWorkPhaseTemplate(formData: FormData) {
         departmentCodes,
         type,
         tracksTime: tracksTime,
-        requiresMaterialScan: type === 'quality' ? false : requiresMaterialScan,
-        requiresMaterialSearch: type === 'quality' ? false : requiresMaterialSearch,
-        requiresMaterialAssociation: requiresMaterialAssociation,
         allowedMaterialTypes: (allowedMaterialTypes as RawMaterialType[]) || [],
         isIndependent: isIndependent,
     };
@@ -106,12 +97,8 @@ export async function saveWorkPhaseTemplate(formData: FormData) {
             departmentCodes,
             type,
             tracksTime: dataToSave.tracksTime,
-            requiresMaterialScan: dataToSave.requiresMaterialScan,
-            requiresMaterialSearch: dataToSave.requiresMaterialSearch,
-            requiresMaterialAssociation: dataToSave.requiresMaterialAssociation,
             allowedMaterialTypes: dataToSave.allowedMaterialTypes,
             isIndependent: dataToSave.isIndependent,
-            // Sequence removed
         };
         await phaseRef.set(newPhase);
         revalidatePath('/admin/work-phase-management');

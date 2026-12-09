@@ -13,6 +13,7 @@ import {
   type Workstation,
   type Department,
 } from '@/types';
+import { ensureAdmin } from '@/lib/server-auth';
 
 // --- Schemas ---
 const workstationSchema = z.object({
@@ -38,6 +39,7 @@ export async function getDepartments(): Promise<Department[]> {
 }
 
 export async function saveWorkstation(formData: FormData) {
+  await ensureAdmin();
   const rawData = Object.fromEntries(formData.entries());
   const validatedFields = workstationSchema.safeParse(rawData);
 
@@ -73,6 +75,7 @@ export async function saveWorkstation(formData: FormData) {
 
 export async function deleteWorkstation(id: string): Promise<{ success: boolean; message: string }> {
   try {
+    await ensureAdmin();
     await adminDb.collection("workstations").doc(id).delete();
     revalidatePath('/admin/workstation-management');
     return { success: true, message: 'Postazione eliminata con successo.' };

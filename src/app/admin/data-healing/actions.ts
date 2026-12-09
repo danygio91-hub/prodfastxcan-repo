@@ -4,7 +4,7 @@ import { adminDb } from '@/lib/firebase-admin';
 import * as admin from 'firebase-admin';
 import { RawMaterial, InventoryRecord, MaterialWithdrawal, JobOrder, Operator, JobPhase, Article, RawMaterialBatch, PhaseType } from '@/types';
 import { getGlobalSettings } from '@/lib/settings-actions';
-import { ensureAdmin } from '@/lib/server-auth';
+import { ensureStrictAdmin } from '@/lib/server-auth';
 import { recalculateMaterialStock } from '@/lib/stock-sync';
 import { syncJobBOMItems, calculateInventoryMovement } from '@/lib/inventory-utils';
 import { revalidatePath } from 'next/cache';
@@ -12,6 +12,7 @@ import { updateArticleHistoricalTimes } from '@/lib/production-time-server-utils
 
 export async function emergencyRestoreStagingArea(): Promise<{ success: boolean; message: string; count: number; completedCount: number }> {
     try {
+        await ensureStrictAdmin();
         const jobsSnap = await adminDb.collection("jobOrders").get();
         let planCount = 0;
         let completedCount = 0;
@@ -125,6 +126,7 @@ export interface AuditBrokenLot {
  * Identifies anomalies where netWeightKg was erroneously set equal to netQuantity for N/MT materials.
  */
 export async function auditCorruptedInventoryData(): Promise<{ success: boolean; anomalies: AuditAnomaly[]; summary: any }> {
+    await ensureStrictAdmin();
     const anomalies: AuditAnomaly[] = [];
     const globalSettings = await getGlobalSettings();
     
@@ -235,6 +237,7 @@ export async function auditCorruptedInventoryData(): Promise<{ success: boolean;
  * Uses chunks and batch writes for safety.
  */
 export async function applyInventoryDataHealing(uid: string): Promise<{ success: boolean; message: string }> {
+    await ensureStrictAdmin(uid);
     const globalSettings = await getGlobalSettings();
     const startTime = Date.now();
     let totalCorrectedChunks = 0;
@@ -356,6 +359,7 @@ async function auditCoroutineForHeal(globalSettings: any) {
  * ZOMBIE HUNTER: Phase 1 - Audit
  */
 export async function auditZombieSessions(): Promise<{ success: boolean; anomalies: ZombieAnomaly[] }> {
+    await ensureStrictAdmin();
     const anomalies: ZombieAnomaly[] = [];
     const now = new Date();
     const TWENTY_FOUR_HOURS_AGO = new Date(now.getTime() - 24 * 60 * 60 * 1000);
@@ -463,6 +467,7 @@ export async function auditZombieSessions(): Promise<{ success: boolean; anomali
  * ZOMBIE HUNTER: Phase 2 - Healing
  */
 export async function healZombieSessions(ids: string[], uid: string): Promise<{ success: boolean; message: string }> {
+    await ensureStrictAdmin(uid);
     const startTime = Date.now();
     let count = 0;
     
@@ -502,7 +507,9 @@ export async function healZombieSessions(ids: string[], uid: string): Promise<{ 
                 const ref = adminDb.collection("operators").doc(a.entityId);
                 batch.update(ref, { 
                     activeJobId: null, 
+                    activeJobDocId: null,
                     activePhaseName: null, 
+                    activeSessionStart: null,
                     activeMaterialSessions: [],
                     stato: 'inattivo' 
                 });
@@ -534,6 +541,7 @@ export async function healZombieSessions(ids: string[], uid: string): Promise<{ 
  * Finds lots where netQuantity was zeroed out but withdrawals exist.
  */
 export async function auditBrokenBatches(): Promise<{ success: boolean; anomalies: AuditBrokenLot[] }> {
+    await ensureStrictAdmin();
     const anomalies: AuditBrokenLot[] = [];
     try {
         const materialsSnap = await adminDb.collection("rawMaterials").get();
@@ -576,6 +584,7 @@ export async function auditBrokenBatches(): Promise<{ success: boolean; anomalie
 
 export async function healBrokenBatches(operatorId: string): Promise<{ success: boolean; message: string }> {
     try {
+        await ensureStrictAdmin(operatorId);
         const { anomalies } = await auditBrokenBatches();
         if (anomalies.length === 0) return { success: true, message: "Nessun lotto corrotto trovato." };
 
@@ -637,6 +646,7 @@ export async function healBrokenBatches(operatorId: string): Promise<{ success: 
  */
 export async function healDataCasing() {
     try {
+        await ensureStrictAdmin();
         console.log("Starting Data Casing Healing...");
         const [articlesSnap, jobsSnap, materialsSnap] = await Promise.all([
             adminDb.collection("articles").get(),
@@ -718,7 +728,7 @@ export async function healDataCasing() {
 
 export async function migrateAllArticleHistoricalTimes(uid: string): Promise<{ success: boolean; message: string; count: number }> {
     try {
-        await ensureAdmin(uid);
+        await ensureStrictAdmin(uid);
         const articlesSnap = await adminDb.collection("articles").get();
         let count = 0;
         let errorCount = 0;
@@ -771,6 +781,7 @@ export async function migrateAllArticleHistoricalTimes(uid: string): Promise<{ s
  * GROUP HEALING: Phase 1 - Audit Blockers
  */
 export async function auditGroupBlockers(): Promise<{ success: boolean; blockers: GroupBlocker[] }> {
+    await ensureStrictAdmin();
     const groupBlockers: GroupBlocker[] = [];
     try {
         const groupsSnap = await adminDb.collection("workGroups").get();
@@ -848,6 +859,7 @@ import { dissolveWorkGroup } from '@/app/admin/work-group-management/actions';
 
 export async function forceUnlockAndDissolveGroup(groupId: string, operatorId: string): Promise<{ success: boolean; message: string }> {
     try {
+        await ensureStrictAdmin(operatorId);
         const groupRef = adminDb.collection("workGroups").doc(groupId);
         const groupSnap = await groupRef.get();
         if (!groupSnap.exists) throw new Error("Gruppo non trovato.");
@@ -864,7 +876,9 @@ export async function forceUnlockAndDissolveGroup(groupId: string, operatorId: s
 
                 if (op.activeJobId === groupId || memberJobIds.includes(op.activeJobId || '')) {
                     update.activeJobId = null;
+                    update.activeJobDocId = null;
                     update.activePhaseName = null;
+                    update.activeSessionStart = null;
                     update.stato = 'inattivo';
                     modified = true;
                 }
@@ -927,7 +941,7 @@ export async function forceUnlockAndDissolveGroup(groupId: string, operatorId: s
  * Rounds to 3 decimal places (0.001) to ignore floating point noise.
  */
 export async function previewStockSync(uid: string): Promise<{ success: boolean; anomalies: StockSyncAnomaly[] }> {
-    await ensureAdmin(uid);
+    await ensureStrictAdmin(uid);
     const anomalies: StockSyncAnomaly[] = [];
     
     try {
@@ -1000,7 +1014,7 @@ export async function previewStockSync(uid: string): Promise<{ success: boolean;
  * Forces a ricalcolo of stock units ONLY for selected materials.
  */
 export async function resyncAllMaterialStock(materialIds: string[], uid: string): Promise<{ success: boolean; message: string }> {
-    await ensureAdmin(uid);
+    await ensureStrictAdmin(uid);
     const startTime = Date.now();
     let count = 0;
     
@@ -1037,7 +1051,7 @@ export async function resyncAllMaterialStock(materialIds: string[], uid: string)
  */
 export async function fixCorruptedBatchLoads(uid: string): Promise<{ success: boolean; message: string }> {
     try {
-        await ensureAdmin(uid);
+        await ensureStrictAdmin(uid);
         const startTime = Date.now();
         
         // 1. Fetch EVERYTHING needed to avoid read-after-write transaction issues
@@ -1151,7 +1165,7 @@ export async function syncAllJobOrderCommitments(uid: string): Promise<{
     failed: number; 
     errors: string[] 
 }> {
-    await ensureAdmin(uid);
+    await ensureStrictAdmin(uid);
     const startTime = Date.now();
     let processed = 0;
     let failed = 0;
@@ -1310,7 +1324,7 @@ const FINISHED_STATUSES = [
  * Finds jobs in finished status that still have unfulfilled BOM entries.
  */
 export async function auditGhostCommitments(uid: string): Promise<{ success: boolean; anomalies: GhostCommitmentAnomaly[] }> {
-    await ensureAdmin(uid);
+    await ensureStrictAdmin(uid);
     const anomalies: GhostCommitmentAnomaly[] = [];
 
     try {
@@ -1347,7 +1361,7 @@ export async function auditGhostCommitments(uid: string): Promise<{ success: boo
  * Manually marks a BOM item as 'withdrawn' for a specific job using a robust Read-Modify-Write pattern.
  */
 export async function resolveSingleGhostCommitment(jobId: string, materialCode: string, uid: string): Promise<{ success: boolean; message: string }> {
-    await ensureAdmin(uid);
+    await ensureStrictAdmin(uid);
     try {
         const jobRef = adminDb.collection("jobOrders").doc(jobId);
         let resultMessage = "";
@@ -1390,7 +1404,7 @@ export async function resolveSingleGhostCommitment(jobId: string, materialCode: 
  * Mandatory Coupling version.
  */
 export async function resyncSingleMaterialStock(materialId: string, uid: string): Promise<{ success: boolean; message: string }> {
-    await ensureAdmin(uid);
+    await ensureStrictAdmin(uid);
     try {
         // 1. Recalculate Stock
         await recalculateMaterialStock(materialId);
@@ -1437,7 +1451,7 @@ export async function resyncSingleMaterialStock(materialId: string, uid: string)
  * NON tocca le giacenze di magazzino.
  */
 export async function alignBOMFromWithdrawalHistory(uid: string): Promise<{ success: boolean; message: string; jobsProcessed: number }> {
-    await ensureAdmin(uid);
+    await ensureStrictAdmin(uid);
     const startTime = Date.now();
     let jobsProcessed = 0;
     
@@ -1551,7 +1565,7 @@ export async function surgicalBOMSync(
     materialCode: string, 
     uid: string
 ): Promise<{ success: boolean; message: string }> {
-    await ensureAdmin(uid);
+    await ensureStrictAdmin(uid);
     try {
         const sanitizedId = jobId.replace(/\//g, '-');
         const jobRef = adminDb.collection('jobOrders').doc(sanitizedId);
@@ -1603,7 +1617,7 @@ export async function surgicalBOMSync(
  * che riassorbe i prelievi anonimi nei lotti esistenti.
  */
 export async function runMassiveStockRecalculation(uid: string): Promise<{ success: boolean; message: string; processed: number }> {
-    await ensureAdmin(uid);
+    await ensureStrictAdmin(uid);
     try {
         const materialsSnap = await adminDb.collection("rawMaterials").get();
         let processed = 0;
@@ -1635,7 +1649,7 @@ export async function runMassiveStockRecalculation(uid: string): Promise<{ succe
  */
 export async function healCorruptedInventoryBatches(uid: string): Promise<{ success: boolean; message: string }> {
     try {
-        await ensureAdmin(uid);
+        await ensureStrictAdmin(uid);
         const startTime = Date.now();
         const globalSettings = await getGlobalSettings();
         

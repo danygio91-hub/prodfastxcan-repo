@@ -1011,6 +1011,7 @@ export async function getScrapsForMaterial(id: string): Promise<ScrapRecord[]> {
 export async function deleteSingleWithdrawalAndRestoreStock(withdrawalId: string): Promise<{ success: boolean; message: string }> {
     const ref = adminDb.collection("materialWithdrawals").doc(withdrawalId);
     try {
+        await ensureAdmin();
         await adminDb.runTransaction(async (t) => {
             const wSnap = await t.get(ref);
             if (!wSnap.exists) throw new Error("Non trovato.");
