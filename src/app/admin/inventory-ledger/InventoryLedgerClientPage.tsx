@@ -71,6 +71,7 @@ import {
   Unlock,
   Archive,
   PauseCircle,
+  FileSpreadsheet,
 } from 'lucide-react';
 import { useAuth } from '@/components/auth/AuthProvider';
 import { useToast } from '@/hooks/use-toast';
@@ -82,6 +83,10 @@ import {
   getAllowedInventoryInputUnits,
   normInventoryLot,
 } from '@/lib/inventory-ledger-logic';
+import {
+  exportInventoryCampaignToExcel,
+  exportInventorySnapshotToExcel,
+} from '@/lib/inventory-excel-export';
 import {
   LEGACY_ARCHIVE_SESSION_ID,
   buildMaterialLotKey,
@@ -200,6 +205,8 @@ export default function InventoryLedgerClientPage({
   // Dialog state for "Chiudi & Archivia Inventario"
   const [isArchiveModalOpen, setIsArchiveModalOpen] = useState(false);
   const [forceArchiveWithPending, setForceArchiveWithPending] = useState(false);
+  const [autoBackupOnArchive, setAutoBackupOnArchive] = useState(true);
+  const [isExportingExcel, setIsExportingExcel] = useState(false);
 
   // Selections for Tab 2 (Pending Records) and Tab 3 (Unscanned Lots)
   const [selectedRecordIds, setSelectedRecordIds] = useState<string[]>([]);
@@ -461,12 +468,58 @@ export default function InventoryLedgerClientPage({
     }
   };
 
+  const handleExportExcel = async () => {
+    setIsExportingExcel(true);
+    try {
+      if (selectedSession) {
+        const { fileName } = await exportInventoryCampaignToExcel({
+          session: selectedSession,
+          records: sessionEvaluated.sessionRecords,
+          allActiveLots: sessionEvaluated.allActiveLots,
+          unscannedLots: sessionEvaluated.unscannedLots,
+          lastInventoryByLot: data?.lastInventoryByLot || {},
+        });
+        toast({
+          title: 'Export Excel Completato',
+          description: `File "${fileName}" scaricato (5 fogli).`,
+        });
+      } else {
+        const { fileName } = await exportInventorySnapshotToExcel({
+          baseLots: Array.isArray(data?.baseLots) ? data.baseLots : [],
+          lastInventoryByLot: data?.lastInventoryByLot || {},
+        });
+        toast({
+          title: 'Fotografia SSoT Esportata',
+          description: `File "${fileName}" scaricato (3 fogli).`,
+        });
+      }
+    } catch (error) {
+      toast({
+        variant: 'destructive',
+        title: 'Errore Export Excel',
+        description:
+          error instanceof Error
+            ? error.message
+            : 'Impossibile generare il file Excel.',
+      });
+    } finally {
+      setIsExportingExcel(false);
+    }
+  };
+
   const handleArchiveCurrentSession = async () => {
     if (!adminUid || !selectedSession || selectedSession.isVirtual) return;
     setIsMutating(true);
+    const shouldAutoBackup = autoBackupOnArchive;
+    const targetSessionId = selectedSession.id;
+    const fallbackSessionSnapshot: InventoryCountingSession = {
+      ...selectedSession,
+      status: 'CLOSED',
+      closedAt: new Date().toISOString(),
+    };
     try {
       const res = await archiveInventorySession(
-        selectedSession.id,
+        targetSessionId,
         { forceWithPending: forceArchiveWithPending },
         adminUid
       );
@@ -478,7 +531,51 @@ export default function InventoryLedgerClientPage({
       if (res.success) {
         setIsArchiveModalOpen(false);
         setForceArchiveWithPending(false);
-        await refreshData(selectedSession.id);
+        setIsRefreshing(true);
+        let freshData: InventoryLedgerPageData | null = null;
+        try {
+          freshData = await getInventoryLedgerData();
+          setData(freshData);
+          setSelectedSessionId(targetSessionId);
+          setSelectedRecordIds([]);
+          setSelectedUnscannedKeys([]);
+        } catch {
+          await refreshData(targetSessionId);
+        } finally {
+          setIsRefreshing(false);
+        }
+
+        if (shouldAutoBackup) {
+          try {
+            const source = freshData || data;
+            const closedSession =
+              source?.sessions?.find((s) => s.id === targetSessionId) || fallbackSessionSnapshot;
+            const evalClosed = evaluateLotsForInventorySession({
+              baseLots: Array.isArray(source?.baseLots) ? source.baseLots : [],
+              records: Array.isArray(source?.records) ? source.records : [],
+              session: closedSession,
+              includePreviousPending: false,
+            });
+            const { fileName } = await exportInventoryCampaignToExcel({
+              session: closedSession,
+              records: evalClosed.sessionRecords,
+              allActiveLots: evalClosed.allActiveLots,
+              unscannedLots: evalClosed.unscannedLots,
+              lastInventoryByLot: source?.lastInventoryByLot || {},
+            });
+            toast({
+              title: 'Auto-Backup Excel Completato',
+              description: `Backup "${fileName}" scaricato automaticamente.`,
+            });
+          } catch {
+            toast({
+              variant: 'destructive',
+              title: 'Avviso Auto-Backup',
+              description:
+                'Campagna archiviata correttamente, ma non è stato possibile scaricare il file Excel automatico.',
+            });
+          }
+        }
       }
     } finally {
       setIsMutating(false);
@@ -813,7 +910,7 @@ export default function InventoryLedgerClientPage({
             Riconciliazione deterministica per Delta matematico (Δ = Q rilevata − Q teorica) append-only compatibile con il Ledger SSoT.
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <div className="relative w-64">
             <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
             <Input
@@ -830,6 +927,19 @@ export default function InventoryLedgerClientPage({
           >
             <RefreshCw className={cn('mr-2 h-4 w-4', isRefreshing && 'animate-spin')} />
             Aggiorna SSoT
+          </Button>
+          <Button
+            variant="outline"
+            onClick={handleExportExcel}
+            disabled={isExportingExcel || isRefreshing}
+            className="border-emerald-600/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/10"
+          >
+            {isExportingExcel ? (
+              <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+            ) : (
+              <FileSpreadsheet className="mr-2 h-4 w-4" />
+            )}
+            {selectedSession ? 'Esporta Excel' : 'Esporta Fotografia (.xlsx)'}
           </Button>
         </div>
       </div>
@@ -970,6 +1080,7 @@ export default function InventoryLedgerClientPage({
                     size="sm"
                     onClick={() => {
                       setForceArchiveWithPending(false);
+                      setAutoBackupOnArchive(true);
                       setIsArchiveModalOpen(true);
                     }}
                     disabled={isMutating}
@@ -2007,6 +2118,15 @@ export default function InventoryLedgerClientPage({
                 <p>
                   Una volta archiviata, la campagna passerà in <strong>Sola Lettura definitiva</strong> (nessuna modifica, approvazione o storno consentiti).
                 </p>
+                <label className="flex items-center gap-2 rounded-lg border bg-muted/40 p-3 text-xs cursor-pointer select-none">
+                  <Checkbox
+                    checked={autoBackupOnArchive}
+                    onCheckedChange={(checked) => setAutoBackupOnArchive(Boolean(checked))}
+                  />
+                  <span className="font-medium text-foreground">
+                    Scarica automaticamente il backup Excel (.xlsx) alla chiusura
+                  </span>
+                </label>
                 {pendingCountInSelectedSession > 0 && (
                   <div className="rounded-lg border border-amber-500/60 bg-amber-500/10 p-3 space-y-2 text-amber-900 dark:text-amber-200 text-xs">
                     <p className="font-bold flex items-center gap-1.5">

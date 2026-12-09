@@ -139,6 +139,7 @@ export interface AggregatedMaterialLot {
   materialId: string;
   materialCode: string;
   materialDescription: string;
+  materialType?: string;
   uom: UnitOfMeasure;
   conversionFactor?: number | null;
   rapportoKgMt?: number | null;
@@ -192,6 +193,7 @@ export function getAggregatedLotsForMaterial(
         materialId: hydrated.id || '',
         materialCode: hydrated.code || '',
         materialDescription: hydrated.description || '',
+        materialType: hydrated.type || '',
         uom,
         conversionFactor: hydrated.conversionFactor,
         rapportoKgMt: hydrated.rapportoKgMt,
