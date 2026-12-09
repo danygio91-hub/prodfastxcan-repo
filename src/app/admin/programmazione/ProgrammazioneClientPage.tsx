@@ -2720,6 +2720,8 @@ export default function ProgrammazioneClientPage({
             article: updatedArticle,
             workCycles,
             phaseTemplates,
+            departments,
+            phaseTypes: globalSettings?.phaseTypes as PhaseTypeConfig[] | undefined,
           });
 
           let nextBOM = j.billOfMaterials;

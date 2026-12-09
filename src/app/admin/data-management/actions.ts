@@ -19,6 +19,12 @@ import {
     normalizeDepartmentCode,
     resolveDepartmentForNewJob,
 } from '@/lib/department-utils';
+import { buildInitialJobPhasesFromMaster } from '@/lib/article-cycle-sync';
+import {
+    resolveDepartmentDependsOnPreparation,
+    updatePhasesMaterialReadiness,
+    type PhaseTypeConfig,
+} from '@/lib/phase-utils';
 import {
     parseStandardOdl,
     formatStandardOdl,
@@ -60,32 +66,101 @@ function sanitizeFirestoreData(data: any): any {
 }
 
 
-export async function createPhasesFromCycle(cycleId: string, templatesMap?: Map<string, WorkPhaseTemplate>): Promise<JobPhase[]> {
-    if (!cycleId) return [];
-    const cycleSnap = await adminDb.collection("workCycles").doc(cycleId).get();
-    if (!cycleSnap.exists) return [];
-    const cycle = cycleSnap.data() as WorkCycle;
-    const phaseTemplateIds = cycle.phaseTemplateIds;
-    if (!phaseTemplateIds || phaseTemplateIds.length === 0) return [];
+export interface CreatePhasesFromCycleOptions {
+    templatesMap?: Map<string, WorkPhaseTemplate>;
+    templatesList?: WorkPhaseTemplate[];
+    cycle?: WorkCycle | null;
+    cyclesMap?: Map<string, WorkCycle>;
+    article?: Partial<Article> | null;
+    departmentCode?: string | null;
+    departments?: ReadonlyArray<Partial<Department>> | null;
+    phaseTypes?: ReadonlyArray<PhaseTypeConfig> | null;
+    dependsOnPreparation?: boolean;
+    distributeExpectedMinutes?: number;
+    qta?: number;
+}
 
-    let allTemplatesMap = templatesMap;
-    if (!allTemplatesMap) {
-        const templatesSnap = await adminDb.collection("workPhaseTemplates").get();
-        allTemplatesMap = new Map(templatesSnap.docs.map(d => [d.id, d.data() as WorkPhaseTemplate]));
+export async function createPhasesFromCycle(
+    cycleId: string,
+    templatesOrOptions?: Map<string, WorkPhaseTemplate> | CreatePhasesFromCycleOptions
+): Promise<JobPhase[]> {
+    const opts: CreatePhasesFromCycleOptions =
+        templatesOrOptions instanceof Map
+            ? { templatesMap: templatesOrOptions }
+            : (templatesOrOptions || {});
+
+    const cleanCycleId = String(cycleId || '').trim();
+    const hasManualArticleTimes = Boolean(
+        (!cleanCycleId || cleanCycleId === 'manual') &&
+        opts.article?.phaseTimes &&
+        Object.keys(opts.article.phaseTimes).length > 0
+    );
+
+    if (!cleanCycleId && !opts.cycle && !hasManualArticleTimes) {
+        return [];
     }
 
-    return phaseTemplateIds.map((templateId, index): JobPhase | null => {
-        const template = allTemplatesMap!.get(templateId);
-        if (!template) return null;
-        return {
-            id: template.id, name: template.name, status: 'pending' as const, materialReady: template.isIndependent || template.type === 'preparation',
-            workPeriods: [], sequence: index + 1, type: template.type || 'production', tracksTime: template.tracksTime !== false,
-            requiresMaterialScan: template.requiresMaterialScan, requiresMaterialSearch: template.requiresMaterialSearch,
-            requiresMaterialAssociation: template.requiresMaterialAssociation, allowedMaterialTypes: template.allowedMaterialTypes || [],
-            materialConsumptions: [], qualityResult: null, departmentCodes: template.departmentCodes || [], isIndependent: template.isIndependent || false,
-            theoreticalWeight: cycle.phaseWeights?.[index] || 1,
-        };
-    }).filter((p): p is JobPhase => p !== null);
+    let resolvedCycle: Partial<WorkCycle> | null = opts.cycle || null;
+    if (!resolvedCycle && cleanCycleId && cleanCycleId !== 'manual') {
+        if (opts.cyclesMap?.has(cleanCycleId)) {
+            resolvedCycle = opts.cyclesMap.get(cleanCycleId)!;
+        } else {
+            const cycleSnap = await adminDb.collection("workCycles").doc(cleanCycleId).get();
+            if (cycleSnap.exists) {
+                resolvedCycle = { ...(cycleSnap.data() as WorkCycle), id: cycleSnap.id };
+            }
+        }
+    }
+
+    if (
+        (!resolvedCycle || !Array.isArray(resolvedCycle.phaseTemplateIds) || resolvedCycle.phaseTemplateIds.length === 0) &&
+        !hasManualArticleTimes
+    ) {
+        return [];
+    }
+
+    const needsTemplates = !opts.templatesList && !opts.templatesMap;
+    const needsDepts = opts.dependsOnPreparation === undefined && !opts.departments;
+    const needsPhaseTypes = !opts.phaseTypes;
+
+    const [templatesSnap, deptsSnap, settingsSnap] = await Promise.all([
+        needsTemplates ? adminDb.collection("workPhaseTemplates").get() : Promise.resolve(null),
+        needsDepts ? adminDb.collection("departments").get() : Promise.resolve(null),
+        needsPhaseTypes ? adminDb.collection("settings").doc("global").get() : Promise.resolve(null),
+    ]);
+
+    const phaseTemplates: WorkPhaseTemplate[] = opts.templatesList
+        ? opts.templatesList
+        : opts.templatesMap
+            ? Array.from(opts.templatesMap.entries()).map(([id, data]) => ({ ...data, id: data.id || id }))
+            : (templatesSnap?.docs || []).map(d => ({ ...(d.data() as WorkPhaseTemplate), id: d.id }));
+
+    const departments: Department[] | ReadonlyArray<Partial<Department>> =
+        opts.departments ||
+        (deptsSnap?.docs || []).map(d => ({ ...(d.data() as Department), id: d.id }));
+
+    const phaseTypes: ReadonlyArray<PhaseTypeConfig> | undefined =
+        opts.phaseTypes ||
+        (settingsSnap?.exists ? ((settingsSnap.data() as Partial<GlobalSettings>)?.phaseTypes as ReadonlyArray<PhaseTypeConfig> | undefined) : undefined);
+
+    const distributeMins = Number(opts.distributeExpectedMinutes ?? 0);
+    const qtaNum = Number(opts.qta ?? 1) || 1;
+    const historicalAverages = opts.article?.historicalTimes?.averagePhaseTimes || [];
+
+    return buildInitialJobPhasesFromMaster({
+        cycle: resolvedCycle,
+        phaseTemplates,
+        article: opts.article,
+        workCycleId: cleanCycleId,
+        departmentCode: opts.departmentCode,
+        departments,
+        phaseTypes,
+        dependsOnPreparation: opts.dependsOnPreparation,
+        applyTimeDistribution:
+            distributeMins > 0
+                ? (rawPhases) => distributeTheoreticalTimes(distributeMins, rawPhases, historicalAverages, qtaNum)
+                : undefined,
+    });
 }
 
 export async function getJobOrders(): Promise<JobOrder[]> {
@@ -211,17 +286,33 @@ export async function saveManualJobOrder(data: any) {
     }
     const articleData = articleSnap.data() as Article;
 
-    const globalSettingsSnap = await adminDb.collection("settings").doc("global").get();
-    const globalSettings = globalSettingsSnap.exists ? globalSettingsSnap.data() : null;
-
     const compCodes = (articleData.billOfMaterials || []).map(item => item.component.toUpperCase().trim());
-    const rawMaterials = compCodes.length > 0 ? await fetchInChunks<RawMaterial>(
-        adminDb.collection("rawMaterials"),
-        "code",
-        compCodes
-    ) : [];
+    const [globalSettingsSnap, deptsSnap, rawMaterials] = await Promise.all([
+        adminDb.collection("settings").doc("global").get(),
+        adminDb.collection("departments").get(),
+        compCodes.length > 0 ? fetchInChunks<RawMaterial>(
+            adminDb.collection("rawMaterials"),
+            "code",
+            compCodes
+        ) : Promise.resolve([] as RawMaterial[]),
+    ]);
+    const globalSettings = globalSettingsSnap.exists ? globalSettingsSnap.data() : null;
+    const departmentsList = deptsSnap.docs.map(d => ({ ...(d.data() as Department), id: d.id }));
+    const resolvedManualDept = resolveDepartmentForNewJob({
+        explicitDepartment: department,
+        article: articleData,
+        departments: departmentsList,
+        fallback: 'N/D',
+    });
 
-    const phases = await createPhasesFromCycle(workCycleId);
+    const phases = await createPhasesFromCycle(workCycleId || articleData.workCycleId || '', {
+        article: articleData,
+        departmentCode: resolvedManualDept,
+        departments: departmentsList,
+        phaseTypes: (globalSettings as Partial<GlobalSettings> | null)?.phaseTypes as PhaseTypeConfig[] | undefined,
+        distributeExpectedMinutes: articleData.expectedMinutesDefault || 0,
+        qta: Number(qta),
+    });
     const jobBOM: JobBillOfMaterialsItem[] = buildJobBOMItemsFromArticle({
         jobQta: Number(qta),
         articleBOM: articleData.billOfMaterials || [],
@@ -277,11 +368,7 @@ export async function saveManualJobOrder(data: any) {
         phases: phases,
         dataConsegnaFinale: finalDeliveryDate,
         dataFinePreparazione: normalizeDateStr(dataFinePreparazione) || '',
-        department: resolveDepartmentForNewJob({
-            explicitDepartment: department,
-            article: articleData,
-            fallback: 'N/D',
-        }),
+        department: resolvedManualDept,
         workCycleId: workCycleId || '',
         expectedMinutesDefault: articleData.expectedMinutesDefault || 0,
         isoWeek,
@@ -337,9 +424,11 @@ export async function processAndValidateImport(data: any[]): Promise<{
         );
         const templatesMap = new Map(templatesSnap.docs.map(d => [d.id, d.data() as WorkPhaseTemplate]));
 
-        const allowedDepts = deptsSnap.docs
-            .map(d => d.data() as Department)
+        const allDeptsList = deptsSnap.docs.map(d => ({ ...(d.data() as Department), id: d.id }));
+        const allowedDepts = allDeptsList
             .filter(d => d.macroAreas.includes('PRODUZIONE') || d.code === 'MAG');
+        const cyclesByIdMap = new Map(cyclesSnap.docs.map(d => [d.id, { ...d.data(), id: d.id } as WorkCycle]));
+        const templatesList = templatesSnap.docs.map(d => ({ ...(d.data() as WorkPhaseTemplate), id: d.id }));
 
         const allowedDeptIdentifiers = new Set([
             ...allowedDepts.map(d => d.code.toUpperCase().trim()),
@@ -516,7 +605,18 @@ export async function processAndValidateImport(data: any[]): Promise<{
                 continue;
             }
 
-            let phases = await createPhasesFromCycle(workCycleId, templatesMap);
+            const expectedMins = articleData.expectedMinutesDefault;
+            let phases = await createPhasesFromCycle(workCycleId, {
+                templatesMap,
+                templatesList,
+                cyclesMap: cyclesByIdMap,
+                article: articleData,
+                departmentCode: resolvedDepartment,
+                departments: allDeptsList,
+                phaseTypes: (globalSettings as Partial<GlobalSettings> | null)?.phaseTypes as PhaseTypeConfig[] | undefined,
+                distributeExpectedMinutes: expectedMins && expectedMins > 0 ? expectedMins : 0,
+                qta: mappedRow.qta,
+            });
             if (!phases || phases.length === 0) {
                 blockedJobs.push({ row, reason: `Il ciclo di lavoro associato all'articolo "${articleCode}" non contiene fasi di lavorazione valide.` });
                 continue;
@@ -526,13 +626,6 @@ export async function processAndValidateImport(data: any[]): Promise<{
             if (!articleData.billOfMaterials || articleData.billOfMaterials.length === 0) {
                 blockedJobs.push({ row, reason: `Articolo "${articleCode}" privo di Distinta Base (BOM) configurata in Anagrafica.` });
                 continue;
-            }
-
-            // SMART REMAINDER TRIGGER (Import)
-            const expectedMins = articleData.expectedMinutesDefault;
-            if (expectedMins && expectedMins > 0 && phases.length > 0) {
-                const historicalAverages = articleData.historicalTimes?.averagePhaseTimes || [];
-                phases = distributeTheoreticalTimes(expectedMins, phases, historicalAverages, mappedRow.qta);
             }
             const jobBOM: JobBillOfMaterialsItem[] = buildJobBOMItemsFromArticle({
                 jobQta: mappedRow.qta,
@@ -845,18 +938,16 @@ export async function createODL(jobId: string, manualOdlNumberStr?: string): Pro
             }
 
             const targetCycleId = (initialJob.workCycleId || articleData?.workCycleId || '').trim();
-            if (needsPhases && targetCycleId) {
-                const hydratedPhases = await createPhasesFromCycle(targetCycleId);
+            if (needsPhases && (targetCycleId || (articleData?.phaseTimes && Object.keys(articleData.phaseTimes).length > 0))) {
+                const expectedMins = Number(initialJob.expectedMinutesDefault || articleData?.expectedMinutesDefault || 0);
+                const hydratedPhases = await createPhasesFromCycle(targetCycleId, {
+                    article: articleData,
+                    departmentCode: initialJob.department,
+                    distributeExpectedMinutes: expectedMins > 0 ? expectedMins : 0,
+                    qta: Number(initialJob.qta || 1),
+                });
                 if (hydratedPhases.length > 0) {
-                    const expectedMins = Number(initialJob.expectedMinutesDefault || articleData?.expectedMinutesDefault || 0);
-                    fallbackPhases = expectedMins > 0
-                        ? distributeTheoreticalTimes(
-                            expectedMins,
-                            hydratedPhases,
-                            articleData?.historicalTimes?.averagePhaseTimes || [],
-                            Number(initialJob.qta || 1)
-                        )
-                        : hydratedPhases;
+                    fallbackPhases = hydratedPhases;
                 }
             }
 
@@ -1121,7 +1212,13 @@ export async function deleteSelectedJobOrders(ids: string[]) {
 }
 
 export async function updateJobOrderCycle(jobId: string, cycleId: string) {
-    const phases = await createPhasesFromCycle(cycleId);
+    const jobSnap = await adminDb.collection("jobOrders").doc(jobId).get();
+    const jobData = jobSnap.exists ? (jobSnap.data() as JobOrder) : undefined;
+    const phases = await createPhasesFromCycle(cycleId, {
+        departmentCode: jobData?.department,
+        distributeExpectedMinutes: jobData?.expectedMinutesDefault || 0,
+        qta: Number(jobData?.qta || 1),
+    });
     const sanitizedPayload = sanitizeFirestoreData({ workCycleId: cycleId, phases });
     await adminDb.collection("jobOrders").doc(jobId).update(sanitizedPayload);
     await bumpMrpSyncVersion('jobsBom', 'data-management:updateJobOrderCycle');
@@ -1348,10 +1445,22 @@ export async function updateJobOrder(jobId: string, data: {
             }
         }
 
+        const [globalSettingsSnap, deptsSnap] = await Promise.all([
+            adminDb.collection("settings").doc("global").get(),
+            adminDb.collection("departments").get(),
+        ]);
+        const globalSettings = globalSettingsSnap.exists ? globalSettingsSnap.data() : null;
+        const departmentsList = deptsSnap.docs.map(d => ({ ...(d.data() as Department), id: d.id }));
+        const phaseTypesList = (globalSettings as Partial<GlobalSettings> | null)?.phaseTypes as PhaseTypeConfig[] | undefined;
+
         if (data.workCycleId && data.workCycleId !== job.workCycleId) {
             console.log(`Cycle changed from ${job.workCycleId} to ${data.workCycleId}. Regenerating phases...`);
             updatePayload.workCycleId = data.workCycleId;
-            updatePayload.phases = await createPhasesFromCycle(data.workCycleId);
+            updatePayload.phases = await createPhasesFromCycle(data.workCycleId, {
+                departmentCode: updatePayload.department || job.department,
+                departments: departmentsList,
+                phaseTypes: phaseTypesList,
+            });
         }
 
         // SMART REMAINDER TRIGGER: If total time changed or phases were regenerated
@@ -1375,9 +1484,19 @@ export async function updateJobOrder(jobId: string, data: {
             updatePayload.expectedMinutesDefault = parseSafeDecimal(newExpectedMinutes, 0);
         }
 
+        const phasesForReadiness = updatePayload.phases || (normalizedDept !== job.department ? job.phases : null);
+        if (Array.isArray(phasesForReadiness) && phasesForReadiness.length > 0) {
+            const dependsOnPrep = resolveDepartmentDependsOnPreparation(
+                updatePayload.department || job.department,
+                departmentsList
+            );
+            updatePayload.phases = updatePhasesMaterialReadiness(phasesForReadiness, {
+                dependsOnPreparation: dependsOnPrep,
+                phaseTypes: phaseTypesList,
+            });
+        }
+
         // Recalculate/Synchronize BOM when updating the job (to reflect new quantity or material settings)
-        const globalSettingsSnap = await adminDb.collection("settings").doc("global").get();
-        const globalSettings = globalSettingsSnap.exists ? globalSettingsSnap.data() : null;
 
         const targetArtCodeForBOM = (finalArticle || oldArticle).toUpperCase().trim();
         let articleForBOM: Article | null = null;
@@ -1609,18 +1728,30 @@ export async function saveSmartJobOrder(data: {
 
         // 1. Prepare Article and Phases
         const articleRef = adminDb.collection("articles").doc(articleCode.toUpperCase().trim());
-        const articleSnap = await articleRef.get();
+        const [articleSnap, globalSettingsSnap, deptsSnap] = await Promise.all([
+            articleRef.get(),
+            adminDb.collection("settings").doc("global").get(),
+            adminDb.collection("departments").get(),
+        ]);
         const article = articleSnap.exists ? articleSnap.data() as Article : null;
+        const globalSettings = globalSettingsSnap.exists ? globalSettingsSnap.data() : null;
+        const departmentsList = deptsSnap.docs.map(d => ({ ...(d.data() as Department), id: d.id }));
+        const resolvedSmartDept = resolveDepartmentForNewJob({
+            explicitDepartment: department,
+            article,
+            departments: departmentsList,
+            fallback: "CP",
+        });
 
-        // Create phases and distribute times
-        let phases = await createPhasesFromCycle(workCycleId);
-
-        if (expectedMinutes && expectedMinutes > 0) {
-            console.log(`[SAVE_SMART] Triggering distribution for ${expectedMinutes} mins`);
-            const historicalAverages = article?.historicalTimes?.averagePhaseTimes || [];
-            phases = distributeTheoreticalTimes(expectedMinutes, phases, historicalAverages, qta);
-            console.log(`[SAVE_SMART] Post-distribution phases[0]:`, JSON.stringify(phases[0], null, 2));
-        }
+        // Create phases and distribute times + readiness SSoT
+        let phases = await createPhasesFromCycle(workCycleId, {
+            article,
+            departmentCode: resolvedSmartDept,
+            departments: departmentsList,
+            phaseTypes: (globalSettings as Partial<GlobalSettings> | null)?.phaseTypes as PhaseTypeConfig[] | undefined,
+            distributeExpectedMinutes: expectedMinutes && expectedMinutes > 0 ? expectedMinutes : 0,
+            qta,
+        });
 
         // Generate phaseTimes map for the Article
         const phaseTimes: Record<string, any> = {};
@@ -1663,9 +1794,6 @@ export async function saveSmartJobOrder(data: {
             await articleRef.update(existingArticleUpdate);
         }
 
-        const globalSettingsSnap = await adminDb.collection("settings").doc("global").get();
-        const globalSettings = globalSettingsSnap.exists ? globalSettingsSnap.data() : null;
-
         const compCodes = effectiveBomForJob.map(item => item.component.toUpperCase().trim());
         const rawMaterials = compCodes.length > 0 ? await fetchInChunks<RawMaterial>(
             adminDb.collection("rawMaterials"),
@@ -1702,11 +1830,7 @@ export async function saveSmartJobOrder(data: {
             cliente: cliente,
             qta: qta,
             details: articleCode.toUpperCase().trim(),
-            department: resolveDepartmentForNewJob({
-                explicitDepartment: department,
-                article,
-                fallback: phases[0]?.departmentCodes[0] || "PRODUZIONE",
-            }),
+            department: resolvedSmartDept,
             postazioneLavoro: "Da Assegnare",
             phases: phases,
             billOfMaterials: jobBOM,
@@ -2115,16 +2239,20 @@ export async function saveSmartPastedJobOrders(data: {
     department: string;
 }[]) {
     try {
-        const [articlesSnap, cyclesSnap, templatesSnap, globalSettingsSnap, rawMaterialsSnap] = await Promise.all([
+        const [articlesSnap, cyclesSnap, templatesSnap, deptsSnap, globalSettingsSnap, rawMaterialsSnap] = await Promise.all([
             adminDb.collection("articles").get(),
             adminDb.collection("workCycles").get(),
             adminDb.collection("workPhaseTemplates").get(),
+            adminDb.collection("departments").get(),
             adminDb.collection("settings").doc("global").get(),
             adminDb.collection("rawMaterials").get()
         ]);
 
         const globalSettings = globalSettingsSnap.exists ? globalSettingsSnap.data() : null;
         const rawMaterialsList = rawMaterialsSnap.docs.map(doc => doc.data() as RawMaterial);
+        const departmentsList = deptsSnap.docs.map(d => ({ ...(d.data() as Department), id: d.id }));
+        const cyclesByIdMap = new Map(cyclesSnap.docs.map(d => [d.id, { ...(d.data() as WorkCycle), id: d.id }]));
+        const templatesList = templatesSnap.docs.map(d => ({ ...(d.data() as WorkPhaseTemplate), id: d.id }));
 
         const articlesMap = new Map(articlesSnap.docs
             .map(d => {
@@ -2168,14 +2296,26 @@ export async function saveSmartPastedJobOrders(data: {
             }
 
             const workCycleId = articleData.workCycleId || '';
-            let phases = workCycleId ? await createPhasesFromCycle(workCycleId, templatesMap) : [];
-
-            // 2. Propagazione Tempi (phaseTimes)
+            const resolvedSmartPasteDept = resolveDepartmentForNewJob({
+                explicitDepartment: row.department,
+                article: articleData,
+                departments: departmentsList,
+                fallback: 'CP',
+            });
             const expectedMins = articleData.expectedMinutesDefault;
-            if (expectedMins && expectedMins > 0 && phases.length > 0) {
-                const historicalAverages = articleData.historicalTimes?.averagePhaseTimes || [];
-                phases = distributeTheoreticalTimes(expectedMins, phases, historicalAverages, row.qta);
-            }
+            let phases = (workCycleId || (articleData.phaseTimes && Object.keys(articleData.phaseTimes).length > 0))
+                ? await createPhasesFromCycle(workCycleId, {
+                    templatesMap,
+                    templatesList,
+                    cyclesMap: cyclesByIdMap,
+                    article: articleData,
+                    departmentCode: resolvedSmartPasteDept,
+                    departments: departmentsList,
+                    phaseTypes: (globalSettings as Partial<GlobalSettings> | null)?.phaseTypes as PhaseTypeConfig[] | undefined,
+                    distributeExpectedMinutes: expectedMins && expectedMins > 0 ? expectedMins : 0,
+                    qta: row.qta,
+                })
+                : [];
 
             const jobBOM: JobBillOfMaterialsItem[] = buildJobBOMItemsFromArticle({
                 jobQta: row.qta,
@@ -2211,11 +2351,7 @@ export async function saveSmartPastedJobOrders(data: {
                 phases: phases,
                 dataConsegnaFinale: row.dataConsegnaFinale,
                 dataFinePreparazione: row.dataFinePreparazione,
-                department: resolveDepartmentForNewJob({
-                    explicitDepartment: row.department,
-                    article: articleData,
-                    fallback: 'CP',
-                }),
+                department: resolvedSmartPasteDept,
                 workCycleId: workCycleId,
                 expectedMinutesDefault: articleData.expectedMinutesDefault || 0,
                 isoWeek,

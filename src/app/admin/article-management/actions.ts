@@ -12,6 +12,7 @@ import { findMaterialTypeConfig } from '@/lib/settings-types';
 import { updateArticleHistoricalTimes } from '@/lib/production-time-server-utils';
 import { getWorkPhaseTemplates } from '../work-phase-management/actions';
 import { isJobEligibleForArticleSync, computeArticleCycleSyncForJob } from '@/lib/article-cycle-sync';
+import type { PhaseTypeConfig } from '@/lib/phase-utils';
 import { bumpMrpSyncVersion } from '@/lib/mrp-sync';
 import { normalizeDepartmentCode } from '@/lib/department-utils';
 import { optionalCutLengthMmSchema, optionalScrapPercentageSchema } from '@/lib/bom-import-utils';
@@ -258,11 +259,16 @@ export async function saveArticle(data: any): Promise<{ success: boolean; messag
                 expectedMinutesDefault !== undefined ||
                 expectedMinutesSecondary !== undefined;
 
-            const [linkedJobDocs, workCycles, phaseTemplates] = await Promise.all([
+            const [linkedJobDocs, workCycles, phaseTemplates, deptsSnap] = await Promise.all([
                 fetchJobDocsByArticleKeys(docId, canonicalCode),
                 shouldSyncCycles ? getWorkCycles() : Promise.resolve([] as WorkCycle[]),
                 shouldSyncCycles ? getWorkPhaseTemplates() : Promise.resolve([]),
+                shouldSyncCycles ? adminDb.collection('departments').get() : Promise.resolve(null),
             ]);
+            const departmentsList = deptsSnap
+                ? deptsSnap.docs.map(d => ({ ...(d.data() as Department), id: d.id }))
+                : [];
+            const phaseTypes = (globalSettings as { phaseTypes?: PhaseTypeConfig[] } | null)?.phaseTypes;
 
             const plannedJobDocs = linkedJobDocs.filter(doc =>
                 isJobEligibleForArticleSync(doc.data() as JobOrder)
@@ -338,6 +344,8 @@ export async function saveArticle(data: any): Promise<{ success: boolean; messag
                                 article: mergedArticle,
                                 workCycles,
                                 phaseTemplates,
+                                departments: departmentsList,
+                                phaseTypes,
                             });
                             updatePayload.phases = cycleSync.phases;
                             updatePayload.workCycleId = cycleSync.workCycleId;
@@ -581,12 +589,15 @@ export async function commitUnifiedArticlesImport(
             );
 
             if (eligibleJobs.length > 0) {
-                const [updatedArticleSnaps, globalSettings, workCycles, phaseTemplates] = await Promise.all([
+                const [updatedArticleSnaps, globalSettings, workCycles, phaseTemplates, deptsSnap] = await Promise.all([
                     articleDocRefs.length > 0 ? adminDb.getAll(...articleDocRefs) : Promise.resolve([]),
                     getGlobalSettings(),
                     getWorkCycles(),
                     getWorkPhaseTemplates(),
+                    adminDb.collection('departments').get(),
                 ]);
+                const departmentsList = deptsSnap.docs.map((d) => ({ ...(d.data() as Department), id: d.id }));
+                const phaseTypes = globalSettings?.phaseTypes as PhaseTypeConfig[] | undefined;
 
                 const mergedArticleByKey = new Map<string, Article>();
                 updatedArticleSnaps.forEach((snap) => {
@@ -680,6 +691,8 @@ export async function commitUnifiedArticlesImport(
                             article: matchedArticle,
                             workCycles,
                             phaseTemplates,
+                            departments: departmentsList,
+                            phaseTypes,
                         });
                         updatePayload.phases = cycleSync.phases;
                         updatePayload.workCycleId = cycleSync.workCycleId;
@@ -753,11 +766,15 @@ export async function saveArticleStandardTimes(articleId: string, data: Partial<
         // --- FASE 95: PROPAGAZIONE GLOBALE TEMPI/CICLI SU TUTTE LE COMMESSE ATTIVE ---
         // Esclude solo le commesse "Conclusa" e inietta con Hard-Override l'intero array fasi e il ricalcolo ore.
         try {
-            const [articleDoc, phaseTemplates, workCycles] = await Promise.all([
+            const [articleDoc, phaseTemplates, workCycles, deptsSnap, globalSettings] = await Promise.all([
                 adminDb.collection('articles').doc(articleId).get(),
                 getWorkPhaseTemplates(),
                 getWorkCycles(),
+                adminDb.collection('departments').get(),
+                getGlobalSettings(),
             ]);
+            const departmentsList = deptsSnap.docs.map((d) => ({ ...(d.data() as Department), id: d.id }));
+            const phaseTypes = globalSettings?.phaseTypes as PhaseTypeConfig[] | undefined;
             const articleDocData = articleDoc.data() || {};
             const articleCode = (data.code || articleDocData.code || articleId || '').toString().trim().toUpperCase();
             resolvedArticleCode = articleCode;
@@ -798,6 +815,8 @@ export async function saveArticleStandardTimes(articleId: string, data: Partial<
                             article: mergedArticle,
                             workCycles,
                             phaseTemplates,
+                            departments: departmentsList,
+                            phaseTypes,
                         });
 
                         const updatePayload: Record<string, any> = {

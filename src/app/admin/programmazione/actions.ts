@@ -56,6 +56,7 @@ export type { DayCapacityConfigData };
 import { hydrateMaterialWithWithdrawals } from '@/lib/stock-logic';
 import { bumpMrpSyncVersion, readMrpSyncMeta, DEFAULT_MRP_SYNC_META, type MrpSyncMeta } from '@/lib/mrp-sync';
 import { resolveDepartmentForNewJob } from '@/lib/department-utils';
+import { type PhaseTypeConfig } from '@/lib/phase-utils';
 import { ensureAdmin } from '@/lib/server-auth';
 import {
     buildPropagatedWeekPayload,
@@ -72,7 +73,7 @@ import {
     extractJobArticleCandidateCodes,
     isJobEligibleForBomResync,
 } from '@/lib/job-bom-resync';
-import type { JobOrder, JobPhase, Department, RawMaterial, PurchaseOrder, Article, WorkCycle, JobBillOfMaterialsItem, MaterialWithdrawal } from '@/types';
+import type { JobOrder, JobPhase, Department, RawMaterial, PurchaseOrder, Article, WorkCycle, WorkPhaseTemplate, JobBillOfMaterialsItem, MaterialWithdrawal } from '@/types';
 import type { GlobalSettings } from '@/lib/settings-types';
 
 /**
@@ -1196,26 +1197,13 @@ export async function saveQuickJobOrder(data: {
         if (artSnap.exists) {
             const artData = artSnap.data() as Article;
             workCycleId = artData.workCycleId || '';
-            targetDept = resolveDepartmentForNewJob({
-                explicitDepartment: department,
-                article: artData,
-                fallback: 'CP',
-            });
             expectedMinutesDefault = artData.expectedMinutesDefault || 0;
 
-            // 1. Eredita Ciclo e Fasi con ripartizione tempi teorici
-            if (workCycleId) {
-                phases = await createPhasesFromCycle(workCycleId);
-                if (expectedMinutesDefault > 0 && phases.length > 0) {
-                    const historicalAverages = artData.historicalTimes?.averagePhaseTimes || [];
-                    phases = distributeTheoreticalTimes(expectedMinutesDefault, phases, historicalAverages, Number(qta));
-                }
-            }
-
-            // 2. Eredita BOM (Distinta Base) con calcolo fabbisogno materiali
+            // Eredita BOM (Distinta Base), Reparti e GlobalSettings in parallelo
             const compCodes = (artData.billOfMaterials || []).map(item => item.component.toUpperCase().trim());
-            const [globalSettingsSnap, rawMaterials] = await Promise.all([
+            const [globalSettingsSnap, deptsSnap, rawMaterials] = await Promise.all([
                 adminDb.collection("settings").doc("global").get(),
+                adminDb.collection("departments").get(),
                 compCodes.length > 0 ? fetchInChunks<RawMaterial>(
                     adminDb.collection("rawMaterials"),
                     "code",
@@ -1223,6 +1211,27 @@ export async function saveQuickJobOrder(data: {
                 ) : Promise.resolve([])
             ]);
             const globalSettings = globalSettingsSnap.exists ? globalSettingsSnap.data() : null;
+            const departmentsList = deptsSnap.docs.map(d => ({ ...(d.data() as any), id: d.id }));
+            const phaseTypes = (globalSettings as Partial<GlobalSettings> | null)?.phaseTypes as PhaseTypeConfig[] | undefined;
+
+            targetDept = resolveDepartmentForNewJob({
+                explicitDepartment: department,
+                article: artData,
+                departments: departmentsList,
+                fallback: 'CP',
+            });
+
+            // 1. Eredita Ciclo e Fasi con metadati live e materialReady SSoT
+            if (workCycleId || (artData.phaseTimes && Object.keys(artData.phaseTimes).length > 0)) {
+                phases = await createPhasesFromCycle(workCycleId, {
+                    article: artData,
+                    departmentCode: targetDept,
+                    departments: departmentsList,
+                    phaseTypes,
+                    distributeExpectedMinutes: expectedMinutesDefault > 0 ? expectedMinutesDefault : 0,
+                    qta: Number(qta),
+                });
+            }
 
             jobBOM = buildJobBOMItemsFromArticle({
                 jobQta: Number(qta),
@@ -1426,15 +1435,22 @@ export async function saveManualMultiJobOrders(items: {
             });
         });
 
-        const [globalSettingsSnap, rawMaterials] = await Promise.all([
+        const [globalSettingsSnap, rawMaterials, cyclesSnap, templatesSnap, deptsSnap] = await Promise.all([
             adminDb.collection("settings").doc("global").get(),
             allCompCodes.size > 0 ? fetchInChunks<RawMaterial>(
                 adminDb.collection("rawMaterials"),
                 "code",
                 [...allCompCodes]
-            ) : Promise.resolve([])
+            ) : Promise.resolve([]),
+            adminDb.collection("workCycles").get(),
+            adminDb.collection("workPhaseTemplates").get(),
+            adminDb.collection("departments").get(),
         ]);
         const globalSettings = globalSettingsSnap.exists ? globalSettingsSnap.data() : null;
+        const phaseTypes = (globalSettings as Partial<GlobalSettings> | null)?.phaseTypes as PhaseTypeConfig[] | undefined;
+        const cyclesByIdMap = new Map<string, WorkCycle>(cyclesSnap.docs.map(d => [d.id, { ...(d.data() as WorkCycle), id: d.id }]));
+        const templatesList: WorkPhaseTemplate[] = templatesSnap.docs.map(d => ({ ...(d.data() as WorkPhaseTemplate), id: d.id }));
+        const departmentsList = deptsSnap.docs.map(d => ({ ...(d.data() as any), id: d.id }));
 
         // 7. Costruzione oggetti JobOrder completi
         const now = new Date();
@@ -1452,19 +1468,25 @@ export async function saveManualMultiJobOrders(items: {
             const targetDept = resolveDepartmentForNewJob({
                 explicitDepartment: row.department,
                 article: artData,
+                departments: departmentsList,
                 fallback: 'CP',
             });
             const expectedMinutesDefault = artData.expectedMinutesDefault || 0;
 
             // Ciclo e fasi: Regola di Tolleranza (Verde/Warning) - non blocca
             let phases: any[] = [];
-            if (workCycleId) {
+            if (workCycleId || (artData.phaseTimes && Object.keys(artData.phaseTimes).length > 0)) {
                 try {
-                    phases = await createPhasesFromCycle(workCycleId);
-                    if (expectedMinutesDefault > 0 && phases.length > 0) {
-                        const historicalAverages = artData.historicalTimes?.averagePhaseTimes || [];
-                        phases = distributeTheoreticalTimes(expectedMinutesDefault, phases, historicalAverages, qtaNum);
-                    }
+                    phases = await createPhasesFromCycle(workCycleId, {
+                        templatesList,
+                        cyclesMap: cyclesByIdMap,
+                        article: artData,
+                        departmentCode: targetDept,
+                        departments: departmentsList,
+                        phaseTypes,
+                        distributeExpectedMinutes: expectedMinutesDefault > 0 ? expectedMinutesDefault : 0,
+                        qta: qtaNum,
+                    });
                 } catch (cycleErr) {
                     console.warn(`Avviso creazione fasi ciclo ${workCycleId}:`, cycleErr);
                     phases = [];
@@ -3131,6 +3153,15 @@ export async function splitJobOrder(
         const qtyOrig = Number(newQuantityOriginal);
         const qtyChild = Number(newQuantityChild);
 
+        const [deptsSnapForSplit, settingsSnapForSplit] = await Promise.all([
+            adminDb.collection('departments').get(),
+            adminDb.collection('settings').doc('global').get(),
+        ]);
+        const departmentsForSplit = deptsSnapForSplit.docs.map(d => ({ ...(d.data() as any), id: d.id }));
+        const phaseTypesForSplit = settingsSnapForSplit.exists
+            ? ((settingsSnapForSplit.data() as Partial<GlobalSettings>)?.phaseTypes as PhaseTypeConfig[] | undefined)
+            : undefined;
+
         const txResult = await adminDb.runTransaction(async (transaction): Promise<SplitJobOrderResponse> => {
             // 1. Lettura commessa originale in transazione
             const { jobRef, jobSnap } = await getJobOrderRefAndSnap(adminDb, cleanJobId, transaction);
@@ -3202,6 +3233,8 @@ export async function splitJobOrder(
                 newQuantityChild: qtyChild,
                 childId: childDocId,
                 childOrdinePF,
+                departments: departmentsForSplit,
+                phaseTypes: phaseTypesForSplit,
             });
 
             if (!splitComputation.valid || !splitComputation.originalUpdatePayload || !splitComputation.childJobPayload) {

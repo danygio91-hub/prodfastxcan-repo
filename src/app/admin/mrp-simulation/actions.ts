@@ -9,6 +9,8 @@ import { buildJobBOMItemsFromArticle } from '@/lib/inventory-utils';
 import { fetchInChunks } from '@/lib/firestore-utils';
 import { getGlobalSettings } from '@/lib/settings-actions';
 import { ensureAdmin } from '@/lib/server-auth';
+import { createPhasesFromCycle } from '@/app/admin/data-management/actions';
+import type { PhaseTypeConfig } from '@/lib/phase-utils';
 
 function sanitizeDocumentId(id: string): string {
   return id.replace(/\//g, '-');
@@ -55,30 +57,6 @@ export async function deleteDraft(id: string) {
     }
 }
 
-async function createPhasesFromCycle(cycleId: string): Promise<JobPhase[]> {
-    if (!cycleId) return [];
-    const cycleSnap = await adminDb.collection("workCycles").doc(cycleId).get();
-    if (!cycleSnap.exists) return [];
-    const cycle = cycleSnap.data() as WorkCycle;
-    const phaseTemplateIds = cycle.phaseTemplateIds;
-    if (!phaseTemplateIds || phaseTemplateIds.length === 0) return [];
-    
-    const templatesSnap = await adminDb.collection("workPhaseTemplates").get();
-    const allTemplatesMap = new Map(templatesSnap.docs.map(d => [d.id, d.data() as WorkPhaseTemplate]));
-
-    return phaseTemplateIds.map((templateId, index): JobPhase | null => {
-        const template = allTemplatesMap.get(templateId);
-        if (!template) return null;
-        return {
-            id: template.id, name: template.name, status: 'pending' as const, materialReady: template.isIndependent || template.type === 'preparation',
-            workPeriods: [], sequence: index + 1, type: template.type || 'production', tracksTime: template.tracksTime !== false, 
-            requiresMaterialScan: template.requiresMaterialScan, requiresMaterialSearch: template.requiresMaterialSearch,
-            requiresMaterialAssociation: template.requiresMaterialAssociation, allowedMaterialTypes: template.allowedMaterialTypes || [],
-            materialConsumptions: [], qualityResult: null, departmentCodes: template.departmentCodes || [], isIndependent: template.isIndependent || false,
-        };
-    }).filter((p): p is JobPhase => p !== null);
-}
-
 export async function convertDraftToJobOrder(draftId: string, customJobId?: string) {
     try {
         await ensureAdmin();
@@ -100,11 +78,22 @@ export async function convertDraftToJobOrder(draftId: string, customJobId?: stri
         const compCodes = Array.from(
             new Set((articleData.billOfMaterials || []).map(i => (i.component || '').toUpperCase().trim()).filter(Boolean))
         );
-        const [phases, globalSettings, rawMaterials] = await Promise.all([
-            workCycleId ? createPhasesFromCycle(workCycleId) : Promise.resolve([]),
+        const [globalSettings, rawMaterials, deptsSnap] = await Promise.all([
             getGlobalSettings(),
             compCodes.length > 0 ? fetchInChunks<RawMaterial>(adminDb.collection("rawMaterials"), "code", compCodes) : Promise.resolve([] as RawMaterial[]),
+            adminDb.collection("departments").get(),
         ]);
+        const departmentsList = deptsSnap.docs.map(d => ({ ...(d.data() as any), id: d.id }));
+        const phases = (workCycleId || (articleData.phaseTimes && Object.keys(articleData.phaseTimes).length > 0))
+            ? await createPhasesFromCycle(workCycleId, {
+                article: articleData,
+                departmentCode: articleData.defaultDepartmentCode || articleData.defaultDepartmentId || articleData.department || 'N/D',
+                departments: departmentsList,
+                phaseTypes: globalSettings?.phaseTypes as PhaseTypeConfig[] | undefined,
+                distributeExpectedMinutes: articleData.expectedMinutesDefault || 0,
+                qta: Number(draft.quantity),
+            })
+            : [];
         const jobBOM: JobBillOfMaterialsItem[] = buildJobBOMItemsFromArticle({
             jobQta: Number(draft.quantity),
             articleBOM: articleData.billOfMaterials || [],

@@ -1,5 +1,11 @@
-import type { Article, JobBillOfMaterialsItem, JobOrder, JobPhase } from '@/types';
+import type { Article, Department, JobBillOfMaterialsItem, JobOrder, JobPhase } from '@/types';
 import { calculateJobHours } from '@/lib/time-reliability';
+import {
+  isPreparationPhase,
+  resolveDepartmentDependsOnPreparation,
+  updatePhasesMaterialReadiness,
+  type PhaseTypeConfig,
+} from '@/lib/phase-utils';
 
 /**
  * Normalizza l'ordinePF figlio per ottenere l'ID documento Firestore (es. "779/PF.2_1" -> "779-PF.2_1").
@@ -71,9 +77,15 @@ export function computeNextChildOrdinePF(
  *   la azzera per la commessa figlia riportando status a 'pending' e pulendo
  *   startDate, endDate, operatorId, workPeriods e i metrics interni.
  */
-export function mapPhasesForSplitChild(phases: JobPhase[] = []): JobPhase[] {
+export function mapPhasesForSplitChild(
+  phases: JobPhase[] = [],
+  options?: {
+    dependsOnPreparation?: boolean;
+    phaseTypes?: ReadonlyArray<PhaseTypeConfig> | null;
+  }
+): JobPhase[] {
   if (!Array.isArray(phases)) return [];
-  return phases.map((p, idx) => {
+  const mapped = phases.map((p, idx) => {
     if (p.status === 'completed') {
       return JSON.parse(JSON.stringify(p)) as JobPhase;
     }
@@ -86,7 +98,7 @@ export function mapPhasesForSplitChild(phases: JobPhase[] = []): JobPhase[] {
       qualityResult: null,
       forced: false,
       workstationScannedAndVerified: false,
-      materialReady: Boolean(p.isIndependent || p.type === 'preparation'),
+      materialReady: Boolean(p.isIndependent || isPreparationPhase(p.type, options?.phaseTypes)),
       sequence: typeof p.sequence === 'number' ? p.sequence : idx + 1,
     };
 
@@ -105,6 +117,11 @@ export function mapPhasesForSplitChild(phases: JobPhase[] = []): JobPhase[] {
     delete cloned.metrics;
 
     return cloned as JobPhase;
+  });
+
+  return updatePhasesMaterialReadiness(mapped, {
+    dependsOnPreparation: options?.dependsOnPreparation,
+    phaseTypes: options?.phaseTypes,
   });
 }
 
@@ -161,6 +178,9 @@ export interface ComputeSplitJobParams {
   childId: string;
   childOrdinePF: string;
   article?: Article;
+  departments?: ReadonlyArray<Partial<Department>> | null;
+  phaseTypes?: ReadonlyArray<PhaseTypeConfig> | null;
+  dependsOnPreparation?: boolean;
 }
 
 export interface ComputeSplitJobResult {
@@ -185,6 +205,9 @@ export function computeSplitJobPayloads(params: ComputeSplitJobParams): ComputeS
     childId,
     childOrdinePF,
     article,
+    departments,
+    phaseTypes,
+    dependsOnPreparation,
   } = params;
 
   const vecchiQta = Number(originalJob.qta ?? originalJob.qtaRichiesta ?? 0);
@@ -263,6 +286,11 @@ export function computeSplitJobPayloads(params: ComputeSplitJobParams): ComputeS
   delete clonedBase.numberOfPackages;
   delete clonedBase.lastStatusChange;
 
+  const resolvedDependsOnPrep =
+    typeof dependsOnPreparation === 'boolean'
+      ? dependsOnPreparation
+      : resolveDepartmentDependsOnPreparation(originalJob.department, departments);
+
   const childJobPayload: JobOrder = {
     ...(clonedBase as JobOrder),
     id: childId,
@@ -272,7 +300,10 @@ export function computeSplitJobPayloads(params: ComputeSplitJobParams): ComputeS
     qtaRichiesta: newQuantityChild,
     orePreviste: orePrevisteChild,
     status: 'Pianificata',
-    phases: mapPhasesForSplitChild(originalJob.phases || []),
+    phases: mapPhasesForSplitChild(originalJob.phases || [], {
+      dependsOnPreparation: resolvedDependsOnPrep,
+      phaseTypes,
+    }),
     billOfMaterials: childBOM ?? [],
     numeroODL: null,
     numeroODLInterno: null,

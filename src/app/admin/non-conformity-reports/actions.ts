@@ -11,7 +11,6 @@ import { resolveStrictWeightFactor, stripDerivedBatchFields } from '@/lib/stock-
 import { bumpMrpSyncVersion } from '@/lib/mrp-sync';
 import { buildJobBOMItemsFromArticle } from '@/lib/inventory-utils';
 import { resolveDepartmentForNewJob } from '@/lib/department-utils';
-import { distributeTheoreticalTimes } from '@/lib/production-time-server-utils';
 import {
     checkJobOrderExists,
     fetchInChunks,
@@ -34,6 +33,11 @@ import { getGlobalSettings } from '@/lib/settings-actions';
 import type { GlobalSettings } from '@/lib/settings-types';
 import { createPhasesFromCycle } from '@/app/admin/data-management/actions';
 import { invalidateOdlArticleMemoCache } from '@/app/admin/programmazione/actions';
+import {
+    resolveDepartmentDependsOnPreparation,
+    updatePhasesMaterialReadiness,
+    type PhaseTypeConfig,
+} from '@/lib/phase-utils';
 import type {
     Article,
     Department,
@@ -896,38 +900,54 @@ export async function createProductionJobFromNc(
             )
         );
 
-        const [globalSettings, rawMaterials, basePhases] = await Promise.all([
+        const [globalSettings, deptsSnap, rawMaterials] = await Promise.all([
             getGlobalSettings(),
+            adminDb.collection('departments').get(),
             compCodes.length > 0
                 ? fetchInChunks<RawMaterial>(adminDb.collection('rawMaterials'), 'code', compCodes)
                 : Promise.resolve([] as RawMaterial[]),
-            createPhasesFromCycle(articleData.workCycleId || ''),
         ]);
+        const departmentsList = deptsSnap.docs.map((d) => ({ ...(d.data() as Department), id: d.id }));
+        const resolvedDept = resolveDepartmentForNewJob({
+            explicitDepartment: payload.department,
+            article: articleData,
+            departments: departmentsList,
+            fallback: 'N/D',
+        });
+        const phaseTypes = globalSettings?.phaseTypes as PhaseTypeConfig[] | undefined;
 
-        // Applica tempi fase da articolo (se presenti) oppure distribuzione teorica da expectedMinutesDefault
-        let phases = basePhases.map((phase) => {
-            const artPhaseTime =
-                articleData.phaseTimes?.[phase.id] ||
-                articleData.phaseTimes?.[phase.name];
-            if (artPhaseTime && Number(artPhaseTime.expectedMinutesPerPiece) > 0) {
-                return {
-                    ...phase,
-                    expectedMinutesPerPiece: Number(artPhaseTime.expectedMinutesPerPiece),
-                    detectedMinutesPerPiece: Number(artPhaseTime.detectedMinutesPerPiece || 0),
-                    isEstimated: false,
-                };
-            }
-            return phase;
+        let phases = await createPhasesFromCycle(articleData.workCycleId || '', {
+            article: articleData,
+            departmentCode: resolvedDept,
+            departments: departmentsList,
+            phaseTypes,
+            distributeExpectedMinutes:
+                Number(articleData.expectedMinutesDefault || 0) > 0
+                    ? Number(articleData.expectedMinutesDefault)
+                    : 0,
+            qta: quantity,
         });
 
         const hasExplicitPhaseTimes = phases.some((p) => (p.expectedMinutesPerPiece || 0) > 0);
-        if (!hasExplicitPhaseTimes && Number(articleData.expectedMinutesDefault || 0) > 0 && phases.length > 0) {
-            phases = distributeTheoreticalTimes(
-                Number(articleData.expectedMinutesDefault),
-                phases,
-                articleData.historicalTimes?.averagePhaseTimes || [],
-                quantity
-            );
+        if (hasExplicitPhaseTimes && phases.length > 0) {
+            phases = phases.map((phase) => {
+                const artPhaseTime =
+                    articleData.phaseTimes?.[phase.id] ||
+                    articleData.phaseTimes?.[phase.name];
+                if (artPhaseTime && Number(artPhaseTime.expectedMinutesPerPiece) > 0) {
+                    return {
+                        ...phase,
+                        expectedMinutesPerPiece: Number(artPhaseTime.expectedMinutesPerPiece),
+                        detectedMinutesPerPiece: Number(artPhaseTime.detectedMinutesPerPiece || 0),
+                        isEstimated: false,
+                    };
+                }
+                return phase;
+            });
+            phases = updatePhasesMaterialReadiness(phases, {
+                dependsOnPreparation: resolveDepartmentDependsOnPreparation(resolvedDept, departmentsList),
+                phaseTypes,
+            });
         }
 
         const jobBOM: JobBillOfMaterialsItem[] = buildJobBOMItemsFromArticle({
@@ -946,12 +966,6 @@ export async function createProductionJobFromNc(
             weekYear = getISOWeekYear(deliveryDateObj);
             targetWeek = `${weekYear}-W${String(isoWeek).padStart(2, '0')}`;
         }
-
-        const resolvedDept = resolveDepartmentForNewJob({
-            explicitDepartment: payload.department,
-            article: articleData,
-            fallback: 'N/D',
-        });
 
         const newJobDoc: Record<string, any> = {
             id: compositeId,

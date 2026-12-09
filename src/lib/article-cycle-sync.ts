@@ -1,4 +1,10 @@
-import type { Article, ArticlePhaseTime, JobOrder, JobPhase, WorkCycle, WorkPhaseTemplate } from '@/types';
+import type { Article, ArticlePhaseTime, Department, JobOrder, JobPhase, WorkCycle, WorkPhaseTemplate } from '@/types';
+import {
+  isPreparationPhase,
+  resolveDepartmentDependsOnPreparation,
+  updatePhasesMaterialReadiness,
+  type PhaseTypeConfig,
+} from './phase-utils';
 
 const CONCLUDED_OR_CLOSED_STATUSES = new Set([
   'FINE_PRODUZIONE',
@@ -54,30 +60,40 @@ export function createJobPhaseFromTemplate(
     theoreticalWeight?: number;
     expectedMinutesPerPiece?: number;
     materialReady?: boolean;
+    isEstimated?: boolean;
     existingPhase?: JobPhase;
+    phaseTypes?: ReadonlyArray<PhaseTypeConfig> | null;
   }
 ): JobPhase {
   const existing = options?.existingPhase;
-  return {
+  const tplTracksTimeRaw =
+    (template as any).tracksTime !== undefined
+      ? (template as any).tracksTime
+      : (template as any).enableTimeTracking;
+  const phaseType = template.type || 'production';
+  const defaultReady = Boolean(
+    template.isIndependent || isPreparationPhase(phaseType, options?.phaseTypes)
+  );
+
+  const built: JobPhase = {
     id: template.id,
     name: template.name,
     status: existing?.status || 'pending',
-    materialReady: Boolean(
-      options?.materialReady ?? existing?.materialReady ?? (template.isIndependent || template.type === 'preparation')
-    ),
+    materialReady:
+      typeof options?.materialReady === 'boolean' ? options.materialReady : defaultReady,
     workPeriods: Array.isArray(existing?.workPeriods) ? existing!.workPeriods : [],
     sequence,
-    type: template.type || 'production',
-    tracksTime: template.tracksTime !== false,
+    type: phaseType,
+    tracksTime: tplTracksTimeRaw !== false,
     requiresMaterialScan: Boolean(template.requiresMaterialScan),
     requiresMaterialSearch: Boolean(template.requiresMaterialSearch),
     requiresMaterialAssociation: Boolean(template.requiresMaterialAssociation),
     allowedMaterialTypes: Array.isArray(template.allowedMaterialTypes)
-      ? template.allowedMaterialTypes
+      ? [...template.allowedMaterialTypes]
       : [],
     materialConsumptions: Array.isArray(existing?.materialConsumptions) ? existing!.materialConsumptions : [],
     qualityResult: existing?.qualityResult ?? null,
-    departmentCodes: Array.isArray(template.departmentCodes) ? template.departmentCodes : [],
+    departmentCodes: Array.isArray(template.departmentCodes) ? [...template.departmentCodes] : [],
     isIndependent: Boolean(template.isIndependent),
     theoreticalWeight:
       typeof options?.theoreticalWeight === 'number' && !isNaN(options.theoreticalWeight)
@@ -88,6 +104,141 @@ export function createJobPhaseFromTemplate(
         ? options.expectedMinutesPerPiece
         : 0,
   };
+
+  if (existing?.materialStatus !== undefined) {
+    built.materialStatus = existing.materialStatus;
+  }
+  if (existing?.forced !== undefined) {
+    built.forced = existing.forced;
+  }
+  if (existing?.postponed !== undefined) {
+    built.postponed = existing.postponed;
+  }
+  if (existing?.workstationScannedAndVerified !== undefined) {
+    built.workstationScannedAndVerified = existing.workstationScannedAndVerified;
+  }
+  if (typeof options?.isEstimated === 'boolean') {
+    built.isEstimated = options.isEstimated;
+  } else if (existing?.isEstimated !== undefined) {
+    built.isEstimated = existing.isEstimated;
+  }
+
+  return built;
+}
+
+export interface BuildInitialJobPhasesParams {
+  cycle?: Partial<WorkCycle> | null;
+  phaseTemplates: ReadonlyArray<WorkPhaseTemplate>;
+  article?: Partial<Article> | null;
+  workCycleId?: string | null;
+  departmentCode?: string | null;
+  departments?: ReadonlyArray<Partial<Department>> | null;
+  phaseTypes?: ReadonlyArray<PhaseTypeConfig> | null;
+  dependsOnPreparation?: boolean;
+  applyTimeDistribution?: (phases: JobPhase[]) => JobPhase[];
+}
+
+/**
+ * SSoT unica per la costruzione iniziale delle fasi di una nuova commessa a partire
+ * dai template live e dal ciclo/anagrafica articolo:
+ * - applica sempre i flag strutturali aggiornati da `workPhaseTemplates`
+ * - eredita eventuali tempi granulari configurati su `article.phaseTimes`
+ * - esegue sempre `updatePhasesMaterialReadiness(..., { dependsOnPreparation, phaseTypes })`
+ */
+export function buildInitialJobPhasesFromMaster({
+  cycle,
+  phaseTemplates,
+  article,
+  workCycleId,
+  departmentCode,
+  departments,
+  phaseTypes,
+  dependsOnPreparation,
+  applyTimeDistribution,
+}: BuildInitialJobPhasesParams): JobPhase[] {
+  const templatesById = new Map(phaseTemplates.map((t) => [t.id, t]));
+  const secondaryId = String(article?.secondaryWorkCycleId || '').trim();
+  const normalizedCycleId = String(workCycleId || cycle?.id || '').trim();
+  const useSecondary = Boolean(
+    secondaryId && secondaryId !== 'manual' && normalizedCycleId && normalizedCycleId === secondaryId
+  );
+  const articlePhaseTimes = useSecondary ? article?.phaseTimesSecondary : article?.phaseTimes;
+
+  const resolveConfiguredMinutes = (tpl: WorkPhaseTemplate): { minutes: number; explicit: boolean } => {
+    const entry = articlePhaseTimes?.[tpl.id] ?? articlePhaseTimes?.[tpl.name];
+    if (entry !== undefined && entry !== null) {
+      const parsed = parseMinutesValue(entry.expectedMinutesPerPiece);
+      if (parsed !== null && parsed > 0) {
+        return { minutes: parsed, explicit: true };
+      }
+    }
+    return { minutes: 0, explicit: false };
+  };
+
+  let rawPhases: JobPhase[] = [];
+
+  if (cycle && Array.isArray(cycle.phaseTemplateIds) && cycle.phaseTemplateIds.length > 0) {
+    let seq = 0;
+    rawPhases = cycle.phaseTemplateIds
+      .map((tplId, idx) => {
+        const tpl = templatesById.get(tplId);
+        if (!tpl) return null;
+        seq += 1;
+        const { minutes, explicit } = resolveConfiguredMinutes(tpl);
+        return createJobPhaseFromTemplate(tpl, seq, {
+          theoreticalWeight: cycle.phaseWeights?.[idx] ?? 1,
+          expectedMinutesPerPiece: minutes,
+          ...(explicit ? { isEstimated: false } : {}),
+          phaseTypes,
+        });
+      })
+      .filter((p): p is JobPhase => p !== null);
+  } else if (
+    (!normalizedCycleId || normalizedCycleId === 'manual') &&
+    articlePhaseTimes &&
+    typeof articlePhaseTimes === 'object' &&
+    Object.keys(articlePhaseTimes).length > 0
+  ) {
+    const enabledTemplates = phaseTemplates
+      .filter((tpl) => {
+        const entry = articlePhaseTimes[tpl.id];
+        return Boolean(entry && entry.enabled !== false);
+      })
+      .sort((a, b) => {
+        const seqA = typeof a.sequence === 'number' ? a.sequence : Number.MAX_SAFE_INTEGER;
+        const seqB = typeof b.sequence === 'number' ? b.sequence : Number.MAX_SAFE_INTEGER;
+        if (seqA !== seqB) return seqA - seqB;
+        return (a.name || '').localeCompare(b.name || '');
+      });
+
+    rawPhases = enabledTemplates.map((tpl, idx) => {
+      const { minutes, explicit } = resolveConfiguredMinutes(tpl);
+      return createJobPhaseFromTemplate(tpl, idx + 1, {
+        theoreticalWeight: 1,
+        expectedMinutesPerPiece: minutes,
+        ...(explicit ? { isEstimated: false } : {}),
+        phaseTypes,
+      });
+    });
+  }
+
+  if (rawPhases.length === 0) return [];
+
+  const withTimes = applyTimeDistribution ? applyTimeDistribution(rawPhases) : rawPhases;
+  const resolvedDeptCode =
+    departmentCode ??
+    article?.defaultDepartmentCode ??
+    article?.defaultDepartmentId ??
+    article?.department;
+  const resolvedDependsOnPrep =
+    typeof dependsOnPreparation === 'boolean'
+      ? dependsOnPreparation
+      : resolveDepartmentDependsOnPreparation(resolvedDeptCode, departments);
+
+  return updatePhasesMaterialReadiness(withTimes, {
+    dependsOnPreparation: resolvedDependsOnPrep,
+    phaseTypes,
+  });
 }
 
 function parseMinutesValue(raw: unknown): number | null {
@@ -122,6 +273,9 @@ export interface ArticleCycleSyncInput {
   article: Partial<Article>;
   workCycles: WorkCycle[];
   phaseTemplates: WorkPhaseTemplate[];
+  departments?: ReadonlyArray<Partial<Department>> | null;
+  phaseTypes?: ReadonlyArray<PhaseTypeConfig> | null;
+  dependsOnPreparation?: boolean;
 }
 
 export interface ArticleCycleSyncResult {
@@ -143,6 +297,9 @@ export function computeArticleCycleSyncForJob({
   article,
   workCycles,
   phaseTemplates,
+  departments,
+  phaseTypes,
+  dependsOnPreparation,
 }: ArticleCycleSyncInput): ArticleCycleSyncResult {
   const existingPhases = Array.isArray(job.phases) ? job.phases : [];
   const secondaryId = (article.secondaryWorkCycleId || '').trim();
@@ -211,8 +368,8 @@ export function computeArticleCycleSyncForJob({
         return createJobPhaseFromTemplate(tpl, seq, {
           theoreticalWeight: selectedCycle.phaseWeights?.[idx] ?? 1,
           expectedMinutesPerPiece: resolvePhaseExpectedMinutes(tpl, existing),
-          materialReady: existing?.materialReady,
           existingPhase: existing,
+          phaseTypes,
         });
       })
       .filter((p): p is JobPhase => p !== null);
@@ -236,23 +393,67 @@ export function computeArticleCycleSyncForJob({
         return createJobPhaseFromTemplate(tpl, idx + 1, {
           theoreticalWeight: existing?.theoreticalWeight ?? 1,
           expectedMinutesPerPiece: resolvePhaseExpectedMinutes(tpl, existing),
-          materialReady: existing?.materialReady,
           existingPhase: existing,
+          phaseTypes,
         });
       });
     } else if (existingPhases.length > 0) {
-      nextPhases = existingPhases;
+      nextPhases = existingPhases.map((p) => {
+        if (p.status === 'completed' || p.status === 'skipped') return p;
+        const tpl =
+          templatesById.get(p.id) ||
+          templatesByNameUpper.get((p.name || '').toUpperCase().trim());
+        if (!tpl) return p;
+        return {
+          ...p,
+          type: tpl.type || p.type || 'production',
+          isIndependent: Boolean(tpl.isIndependent),
+          departmentCodes: Array.isArray(tpl.departmentCodes) ? [...tpl.departmentCodes] : [],
+          allowedMaterialTypes: Array.isArray(tpl.allowedMaterialTypes) ? [...tpl.allowedMaterialTypes] : [],
+          tracksTime: tpl.tracksTime !== false,
+          requiresMaterialScan: Boolean(tpl.requiresMaterialScan),
+          requiresMaterialSearch: Boolean(tpl.requiresMaterialSearch),
+          requiresMaterialAssociation: Boolean(tpl.requiresMaterialAssociation),
+        };
+      });
     }
-  } else if (existingPhases.length > 0 && targetPhaseTimes) {
+  } else if (existingPhases.length > 0) {
     nextPhases = existingPhases.map((p) => {
+      if (p.status === 'completed' || p.status === 'skipped') return p;
       const tpl =
         templatesById.get(p.id) ||
         templatesByNameUpper.get((p.name || '').toUpperCase().trim());
       if (!tpl) return p;
-      const expectedMinutesPerPiece = resolvePhaseExpectedMinutes(tpl, p);
-      return { ...p, expectedMinutesPerPiece };
+      const expectedMinutesPerPiece = targetPhaseTimes
+        ? resolvePhaseExpectedMinutes(tpl, p)
+        : (p.expectedMinutesPerPiece ?? 0);
+      return {
+        ...p,
+        type: tpl.type || p.type || 'production',
+        isIndependent: Boolean(tpl.isIndependent),
+        departmentCodes: Array.isArray(tpl.departmentCodes) ? [...tpl.departmentCodes] : [],
+        allowedMaterialTypes: Array.isArray(tpl.allowedMaterialTypes) ? [...tpl.allowedMaterialTypes] : [],
+        tracksTime: tpl.tracksTime !== false,
+        requiresMaterialScan: Boolean(tpl.requiresMaterialScan),
+        requiresMaterialSearch: Boolean(tpl.requiresMaterialSearch),
+        requiresMaterialAssociation: Boolean(tpl.requiresMaterialAssociation),
+        expectedMinutesPerPiece,
+      };
     });
   }
+
+  // FASE 134: Ricalcola sempre `materialReady` con SSoT unica in base al reparto della commessa
+  const resolvedDependsOnPrep =
+    typeof dependsOnPreparation === 'boolean'
+      ? dependsOnPreparation
+      : resolveDepartmentDependsOnPreparation(
+          job.department ?? article.defaultDepartmentCode ?? article.defaultDepartmentId ?? article.department,
+          departments
+        );
+  nextPhases = updatePhasesMaterialReadiness(nextPhases, {
+    dependsOnPreparation: resolvedDependsOnPrep,
+    phaseTypes,
+  });
 
   // FASE 95: Somma dei tempi per pezzo del nuovo ciclo
   const sumCycleMinutes = nextPhases.reduce(

@@ -9,7 +9,16 @@ import { useToast } from '@/hooks/use-toast';
 import * as XLSX from 'xlsx';
 
 import { type WorkPhaseTemplate, type Department, type MacroArea } from '@/types';
-import { getWorkPhaseTemplates, saveWorkPhaseTemplate, deleteWorkPhaseTemplate, getDepartments, deleteSelectedWorkPhaseTemplates } from './actions';
+import {
+  getWorkPhaseTemplates,
+  saveWorkPhaseTemplate,
+  deleteWorkPhaseTemplate,
+  getDepartments,
+  deleteSelectedWorkPhaseTemplates,
+  previewOpenJobsPhaseTemplateSync,
+  applyOpenJobsPhaseTemplateSync,
+  type OpenJobsPhaseTemplateSyncPreview,
+} from './actions';
 import { getGlobalSettings } from '@/lib/settings-actions';
 import { DEFAULT_GLOBAL_SETTINGS, GlobalSettings } from '@/lib/settings-types';
 import { isPreparationPhase, resolvePhaseMacroArea } from '@/lib/phase-utils';
@@ -27,7 +36,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { Badge } from '@/components/ui/badge';
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Switch } from '@/components/ui/switch';
-import { Workflow, PlusCircle, Edit, Trash2, Download, Loader2, Check, X, Timer } from 'lucide-react';
+import { Workflow, PlusCircle, Edit, Trash2, Download, Loader2, Check, X, Timer, RefreshCw, CheckCircle2, ArrowRight } from 'lucide-react';
 import AppShell from '@/components/layout/AppShell';
 import AdminAuthGuard from '@/components/AdminAuthGuard';
 
@@ -58,6 +67,12 @@ export default function WorkPhaseManagementClientPage() {
   const [selectedRows, setSelectedRows] = useState<string[]>([]);
   const [isPending, setIsPending] = useState(false);
   const [enableProductionMaterials, setEnableProductionMaterials] = useState(false);
+
+  // FASE 134: Modale Riallinea Commesse Aperte (Dry-Run + Apply)
+  const [isSyncModalOpen, setIsSyncModalOpen] = useState(false);
+  const [isLoadingSyncPreview, setIsLoadingSyncPreview] = useState(false);
+  const [isApplyingSync, setIsApplyingSync] = useState(false);
+  const [syncPreview, setSyncPreview] = useState<OpenJobsPhaseTemplateSyncPreview | null>(null);
 
   const availableMaterialTypes = React.useMemo(() => {
     const map = new Map<string, string>();
@@ -152,10 +167,14 @@ export default function WorkPhaseManagementClientPage() {
 
 
     setIsPending(true);
+    const isEditingExisting = Boolean(values.id);
     const result = await saveWorkPhaseTemplate(formData);
     toast({
         title: result.success ? "Successo" : "Errore",
-        description: result.message,
+        description:
+          result.success && isEditingExisting
+            ? 'Fase aggiornata. Se vuoi applicare la modifica anche alle commesse già aperte, usa «Riallinea Commesse Aperte».'
+            : result.message,
         variant: result.success ? "default" : "destructive",
     });
 
@@ -164,6 +183,29 @@ export default function WorkPhaseManagementClientPage() {
         handleCloseDialog();
     }
     setIsPending(false);
+  };
+
+  const handleOpenSyncModal = async () => {
+    setIsSyncModalOpen(true);
+    setIsLoadingSyncPreview(true);
+    setSyncPreview(null);
+    const res = await previewOpenJobsPhaseTemplateSync();
+    setSyncPreview(res);
+    setIsLoadingSyncPreview(false);
+  };
+
+  const handleApplyOpenJobsSync = async () => {
+    setIsApplyingSync(true);
+    const res = await applyOpenJobsPhaseTemplateSync();
+    toast({
+      title: res.success ? 'Riallineamento completato' : 'Errore riallineamento',
+      description: res.message,
+      variant: res.success ? 'default' : 'destructive',
+    });
+    setIsApplyingSync(false);
+    if (res.success) {
+      setIsSyncModalOpen(false);
+    }
   };
 
   const handleDelete = async (id: string) => {
@@ -246,7 +288,16 @@ export default function WorkPhaseManagementClientPage() {
 
                     </p>
                 </header>
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
+                    <Button
+                      onClick={handleOpenSyncModal}
+                      variant="outline"
+                      disabled={isLoading}
+                      title="Analizza e riallinea i metadati delle fasi sulle commesse aperte non concluse"
+                    >
+                      <RefreshCw className="mr-2 h-4 w-4" />
+                      Riallinea Commesse Aperte
+                    </Button>
                     <Button onClick={handleExport} variant="outline" disabled={isLoading || phases.length === 0}>
                         <Download className="mr-2 h-4 w-4" />
                         Esporta
@@ -681,6 +732,171 @@ export default function WorkPhaseManagementClientPage() {
                 </form>
                 </Form>
             </DialogContent>
+            </Dialog>
+
+            {/* MODALE RIALLINEA COMMESSE APERTE (DRY-RUN + APPLY) */}
+            <Dialog open={isSyncModalOpen} onOpenChange={(open) => !isApplyingSync && setIsSyncModalOpen(open)}>
+              <DialogContent className="sm:max-w-2xl max-h-[90vh] flex flex-col">
+                <DialogHeader>
+                  <DialogTitle className="flex items-center gap-2">
+                    <RefreshCw className="h-5 w-5 text-primary" />
+                    Riallineamento Fasi su Commesse Aperte
+                  </DialogTitle>
+                  <DialogDescription>
+                    Analisi preventiva (Dry-Run) delle sole commesse e gruppi di lavoro non conclusi. Le fasi già completate o saltate e tutte le timbrature (<code>workPeriods</code>) non vengono mai modificate.
+                  </DialogDescription>
+                </DialogHeader>
+
+                {isLoadingSyncPreview ? (
+                  <div className="flex flex-col items-center justify-center py-10 gap-2 text-sm text-muted-foreground">
+                    <Loader2 className="h-6 w-6 animate-spin text-primary" />
+                    <span>Scansione commesse aperte in corso (sola lettura)...</span>
+                  </div>
+                ) : syncPreview?.success ? (
+                  <div className="space-y-4 py-2 overflow-y-auto pr-1">
+                    <div className="grid grid-cols-2 gap-3">
+                      <div className="rounded-md border p-3 bg-muted/20">
+                        <div className="text-[11px] uppercase tracking-wider text-muted-foreground font-semibold">
+                          Commesse Aperte Analizzate
+                        </div>
+                        <div className="text-xl font-bold font-mono mt-0.5">
+                          {syncPreview.totalOpenJobsScanned}
+                        </div>
+                      </div>
+                      <div className="rounded-md border p-3 bg-muted/20">
+                        <div className="text-[11px] uppercase tracking-wider text-muted-foreground font-semibold">
+                          Commesse da Riallineare
+                        </div>
+                        <div className="text-xl font-bold font-mono mt-0.5 text-primary">
+                          {syncPreview.jobsNeedingSyncCount}
+                        </div>
+                      </div>
+                    </div>
+
+                    {syncPreview.jobsNeedingSyncCount === 0 ? (
+                      <div className="flex items-center gap-2 text-xs text-emerald-600 dark:text-emerald-400 bg-emerald-500/10 border border-emerald-500/30 rounded-md p-3">
+                        <CheckCircle2 className="h-4 w-4 shrink-0" />
+                        <span>Nessun disallineamento rilevato: tutte le commesse aperte ereditano già i parametri correnti dei template fase.</span>
+                      </div>
+                    ) : (
+                      <>
+                        {Object.keys(syncPreview.changesByField).length > 0 && (
+                          <div className="rounded-md border p-3 space-y-2">
+                            <div className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
+                              Dettaglio Campi Coinvolti
+                            </div>
+                            <div className="flex flex-wrap gap-2">
+                              {Object.entries(syncPreview.changesByField).map(([field, count]) => {
+                                const labelMap: Record<string, string> = {
+                                  isIndependent: 'Lavorazione Indipendente',
+                                  materialReady: 'Sblocco Fasi (materialReady)',
+                                  departmentCodes: 'Reparti di Competenza',
+                                  allowedMaterialTypes: 'Materiali Ammessi',
+                                  type: 'Tipo Fase',
+                                  tracksTime: 'Traccia Tempo',
+                                  enableTimeTracking: 'Traccia Tempo',
+                                  isExternalRouting: 'Conto Lavoro Esterno',
+                                };
+                                return (
+                                  <Badge key={field} variant="secondary" className="text-xs gap-1.5 font-mono">
+                                    <span>{labelMap[field] || field}:</span>
+                                    <strong>{count}</strong>
+                                  </Badge>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+
+                        {syncPreview.sampleOrders.length > 0 && (
+                          <div className="rounded-md border overflow-hidden">
+                            <div className="px-3 py-2 bg-muted/40 border-b text-xs font-semibold flex items-center justify-between">
+                              <span>Anteprima Ordini Coinvolti</span>
+                              <span className="text-[11px] font-normal text-muted-foreground">
+                                Primi {syncPreview.sampleOrders.length} di {syncPreview.jobsNeedingSyncCount}
+                              </span>
+                            </div>
+                            <div className="max-h-[240px] overflow-y-auto">
+                              <Table>
+                                <TableHeader>
+                                  <TableRow>
+                                    <TableHead className="text-xs">Ordine PF</TableHead>
+                                    <TableHead className="text-xs">Rep.</TableHead>
+                                    <TableHead className="text-xs">Campi Aggiornati</TableHead>
+                                    <TableHead className="text-xs">Effetto Stato MAG/Prod.</TableHead>
+                                  </TableRow>
+                                </TableHeader>
+                                <TableBody>
+                                  {syncPreview.sampleOrders.map((ord) => (
+                                    <TableRow key={`${ord.collection}-${ord.id}`}>
+                                      <TableCell className="font-mono text-xs font-semibold">
+                                        {ord.ordinePF}
+                                      </TableCell>
+                                      <TableCell className="text-xs font-mono">
+                                        {ord.department}
+                                      </TableCell>
+                                      <TableCell className="text-xs">
+                                        <div className="flex flex-wrap gap-1">
+                                          {ord.changedFields.map((f) => (
+                                            <Badge key={f} variant="outline" className="text-[10px] font-mono px-1.5 py-0">
+                                              {f}
+                                            </Badge>
+                                          ))}
+                                        </div>
+                                      </TableCell>
+                                      <TableCell className="text-xs">
+                                        {ord.prevBadgeHint && ord.nextBadgeHint && ord.prevBadgeHint !== ord.nextBadgeHint ? (
+                                          <span className="inline-flex items-center gap-1 font-medium text-[11px]">
+                                            <span className="text-muted-foreground">{ord.prevBadgeHint}</span>
+                                            <ArrowRight className="h-3 w-3 text-primary" />
+                                            <span className="text-primary font-semibold">{ord.nextBadgeHint}</span>
+                                          </span>
+                                        ) : ord.nextBadgeHint ? (
+                                          <span className="text-[11px] text-muted-foreground">{ord.nextBadgeHint}</span>
+                                        ) : (
+                                          <span className="text-[11px] text-muted-foreground">-</span>
+                                        )}
+                                      </TableCell>
+                                    </TableRow>
+                                  ))}
+                                </TableBody>
+                              </Table>
+                            </div>
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </div>
+                ) : (
+                  <div className="text-sm text-destructive py-4">
+                    {syncPreview?.message || 'Impossibile completare la scansione delle commesse aperte.'}
+                  </div>
+                )}
+
+                <DialogFooter>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={() => setIsSyncModalOpen(false)}
+                    disabled={isApplyingSync}
+                  >
+                    Chiudi
+                  </Button>
+                  <Button
+                    type="button"
+                    onClick={handleApplyOpenJobsSync}
+                    disabled={
+                      isLoadingSyncPreview ||
+                      isApplyingSync ||
+                      !syncPreview?.success ||
+                      syncPreview.jobsNeedingSyncCount === 0
+                    }
+                  >
+                    {isApplyingSync && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+                    Applica Riallineamento
+                  </Button>
+                </DialogFooter>
+              </DialogContent>
             </Dialog>
         </div>
     </AppShell>
