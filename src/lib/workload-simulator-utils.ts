@@ -2,6 +2,7 @@ import { addDays, getISOWeek, getISOWeekYear, startOfISOWeek } from 'date-fns';
 import type { Article, ArticlePhaseTime, JobOrder, JobPhase } from '@/types';
 import {
   EMPTY_CAPACITY_BUCKET,
+  HOURS_PER_WORKER_DAY,
   getJobDepartmentGroup,
   isJobOpenForCapacity,
   resolveBucketWithBaseline,
@@ -121,6 +122,7 @@ export interface WorkloadSimulationInput {
   capacityBuckets: Record<string, DayCapacityConfigData>;
   defaultCapacities?: Partial<Record<SimulatorDept, DefaultCapacityBaselineData>>;
   companyClosures?: ReadonlyArray<CompanyClosure>;
+  simulatedClosures?: ReadonlyArray<CompanyClosure>;
 }
 
 export interface WorkloadSimulationResult {
@@ -238,26 +240,46 @@ export function computeRealCapacityForDateRange(params: {
   capacityBuckets: Record<string, DayCapacityConfigData>;
   defaultCapacities?: Partial<Record<SimulatorDept, DefaultCapacityBaselineData>>;
   companyClosures?: ReadonlyArray<CompanyClosure>;
+  simulatedClosures?: ReadonlyArray<CompanyClosure>;
   whatIfByDept?: Partial<Record<SimulatorDept, Partial<WhatIfAdjustment>>>;
 }): RangeCapacityResult {
   const {
     startDate,
     endDate,
     depts = ['CP', 'CG', 'BF'],
-    hoursPerDayPerOperator = 8,
+    hoursPerDayPerOperator = HOURS_PER_WORKER_DAY,
     capacityBuckets,
     defaultCapacities,
     companyClosures = [],
+    simulatedClosures = [],
     whatIfByDept = {},
   } = params;
 
   const safeHoursPerDay =
     Number.isFinite(hoursPerDayPerOperator) && hoursPerDayPerOperator > 0
       ? hoursPerDayPerOperator
-      : 8;
+      : HOURS_PER_WORKER_DAY;
 
-  const breakdown = getWorkingDaysBreakdown(startDate, endDate, companyClosures);
-  const workingDates = breakdown.workingDates;
+  const officialClosures: CompanyClosure[] = (companyClosures || []).map((c) => ({
+    ...c,
+    isSimulated: false,
+  }));
+  const simOnlyClosures: CompanyClosure[] = (simulatedClosures || []).map((c) => ({
+    ...c,
+    isSimulated: true,
+  }));
+  const hasSimClosures = simOnlyClosures.length > 0;
+  const mergedClosures: CompanyClosure[] = hasSimClosures
+    ? [...officialClosures, ...simOnlyClosures]
+    : officialClosures;
+
+  // FASE 133-BIS: Breakdown reale (solo ufficiali) vs breakdown simulato (ufficiali + ipotesi What-If)
+  const realBreakdown = getWorkingDaysBreakdown(startDate, endDate, officialClosures);
+  const simBreakdown = hasSimClosures
+    ? getWorkingDaysBreakdown(startDate, endDate, mergedClosures)
+    : realBreakdown;
+
+  const workingDates = simBreakdown.workingDates;
   const workingDaysCount = workingDates.length;
 
   // Raggruppiamo sia i giorni lavorativi sia i festivi feriali dell'intervallo per settimana ISO
@@ -269,14 +291,16 @@ export function computeRealCapacityForDateRange(params: {
       weekYear: number;
       isoWeek: number;
       sampleDate: Date;
-      workingDates: string[];
+      realWorkingDates: string[];
+      simWorkingDates: string[];
       excludedHolidays: ExcludedHolidayEntry[];
     }
   >();
 
-  const workingDateSet = new Set(workingDates);
+  const realWorkingDateSet = new Set(realBreakdown.workingDates);
+  const simWorkingDateSet = new Set(simBreakdown.workingDates);
   const excludedMap = new Map<string, ExcludedHolidayEntry>();
-  for (const h of breakdown.excludedHolidays) {
+  for (const h of simBreakdown.excludedHolidays) {
     excludedMap.set(h.date, h);
   }
 
@@ -292,14 +316,18 @@ export function computeRealCapacityForDateRange(params: {
         weekYear,
         isoWeek,
         sampleDate: d,
-        workingDates: [],
+        realWorkingDates: [],
+        simWorkingDates: [],
         excludedHolidays: [],
       };
       weekDateMap.set(weekKey, entry);
       weekOrderKeys.push(weekKey);
     }
-    if (workingDateSet.has(dStr)) {
-      entry.workingDates.push(dStr);
+    if (realWorkingDateSet.has(dStr)) {
+      entry.realWorkingDates.push(dStr);
+    }
+    if (simWorkingDateSet.has(dStr)) {
+      entry.simWorkingDates.push(dStr);
     }
     const ex = excludedMap.get(dStr);
     if (ex) {
@@ -313,21 +341,33 @@ export function computeRealCapacityForDateRange(params: {
       weekYear: e.weekYear,
       isoWeek: e.isoWeek,
       weekKey: wkKey,
-      workingDaysCount: e.workingDates.length,
+      workingDaysCount: e.simWorkingDates.length,
       excludedHolidays: e.excludedHolidays,
     };
   });
 
-  // Pre-calcoliamo quanti giorni lavorativi effettivi esistono nell'intera settimana ISO (Mon–Fri)
-  const fullWeekEffectiveWorkingCountByKey = new Map<string, number>();
+  // Pre-calcoliamo i giorni lavorativi effettivi nell'intera settimana ISO (separatamente reale vs simulato)
+  const fullWeekRealWorkingCountByKey = new Map<string, number>();
+  const fullWeekSimWorkingCountByKey = new Map<string, number>();
   for (const [wkKey, entry] of weekDateMap.entries()) {
     const bounds = getIsoWeekDateBounds(entry.sampleDate);
-    const fullWeekBreakdown = getWorkingDaysBreakdown(
+    const fullReal = getWorkingDaysBreakdown(
       bounds.weekStartStr,
       bounds.weekEndStr,
-      companyClosures
+      officialClosures
     );
-    fullWeekEffectiveWorkingCountByKey.set(wkKey, fullWeekBreakdown.workingDates.length);
+    fullWeekRealWorkingCountByKey.set(wkKey, fullReal.workingDates.length);
+
+    if (hasSimClosures) {
+      const fullSim = getWorkingDaysBreakdown(
+        bounds.weekStartStr,
+        bounds.weekEndStr,
+        mergedClosures
+      );
+      fullWeekSimWorkingCountByKey.set(wkKey, fullSim.workingDates.length);
+    } else {
+      fullWeekSimWorkingCountByKey.set(wkKey, fullReal.workingDates.length);
+    }
   }
 
   const allDepts: SimulatorDept[] = ['CP', 'CG', 'BF', 'MAG'];
@@ -350,6 +390,7 @@ export function computeRealCapacityForDateRange(params: {
     }
 
     let rawRealTotal = 0;
+    let rawSimBaseTotal = 0;
     const byWeek: RangeCapacityDepartmentResult['byWeek'] = {};
 
     for (const wkKey of weekOrderKeys) {
@@ -361,55 +402,79 @@ export function computeRealCapacityForDateRange(params: {
           undefined,
           defaultCapacities?.[dept],
           wkInfo.weekYear,
-          wkInfo.isoWeek
+          wkInfo.isoWeek,
+          officialClosures
         ) ||
         EMPTY_CAPACITY_BUCKET;
 
-      let wkOrdinaryHours = 0;
-      for (const dStr of wkInfo.workingDates) {
+      let wkRealOrdinaryHours = 0;
+      for (const dStr of wkInfo.realWorkingDates) {
         const d = parseLocalIsoDate(dStr);
         if (!d) continue;
         const dayKey = jsDayToCapacityKey(d.getDay());
         if (!dayKey) continue;
         const workers = Math.max(0, Number(resolvedBucket[dayKey]) || 0);
-        wkOrdinaryHours += workers * safeHoursPerDay;
+        wkRealOrdinaryHours += workers * safeHoursPerDay;
       }
 
-      const includedWorkingDaysInWeek = wkInfo.workingDates.length;
-      const totalEffectiveWorkingDaysInWeek =
-        fullWeekEffectiveWorkingCountByKey.get(wkKey) || 0;
-      const weeklyOvertime = Math.max(0, Number(resolvedBucket.overtime) || 0);
-      const proratedOvertime =
-        totalEffectiveWorkingDaysInWeek > 0 && includedWorkingDaysInWeek > 0
-          ? weeklyOvertime * (includedWorkingDaysInWeek / totalEffectiveWorkingDaysInWeek)
-          : 0;
+      let wkSimOrdinaryHours = wkRealOrdinaryHours;
+      if (hasSimClosures) {
+        wkSimOrdinaryHours = 0;
+        for (const dStr of wkInfo.simWorkingDates) {
+          const d = parseLocalIsoDate(dStr);
+          if (!d) continue;
+          const dayKey = jsDayToCapacityKey(d.getDay());
+          if (!dayKey) continue;
+          const workers = Math.max(0, Number(resolvedBucket[dayKey]) || 0);
+          wkSimOrdinaryHours += workers * safeHoursPerDay;
+        }
+      }
 
-      const rawWeekReal = wkOrdinaryHours + proratedOvertime;
+      const weeklyOvertime = Math.max(0, Number(resolvedBucket.overtime) || 0);
+
+      const includedRealDays = wkInfo.realWorkingDates.length;
+      const totalRealWeekDays = fullWeekRealWorkingCountByKey.get(wkKey) || 0;
+      const realProratedOvertime =
+        totalRealWeekDays > 0 && includedRealDays > 0
+          ? weeklyOvertime * (includedRealDays / totalRealWeekDays)
+          : 0;
+      const rawWeekReal = wkRealOrdinaryHours + realProratedOvertime;
       rawRealTotal += rawWeekReal;
 
+      const includedSimDays = wkInfo.simWorkingDates.length;
+      const totalSimWeekDays = fullWeekSimWorkingCountByKey.get(wkKey) || 0;
+      const simProratedOvertime = hasSimClosures
+        ? totalSimWeekDays > 0 && includedSimDays > 0
+          ? weeklyOvertime * (includedSimDays / totalSimWeekDays)
+          : 0
+        : realProratedOvertime;
+      const rawWeekSimBase = wkSimOrdinaryHours + simProratedOvertime;
+      rawSimBaseTotal += rawWeekSimBase;
+
       const weekExtraProRata =
-        workingDaysCount > 0 && includedWorkingDaysInWeek > 0
-          ? extraHours * (includedWorkingDaysInWeek / workingDaysCount)
+        workingDaysCount > 0 && includedSimDays > 0
+          ? extraHours * (includedSimDays / workingDaysCount)
           : 0;
       const weekSim = Math.max(
         0,
-        rawWeekReal +
-          deltaOperators * safeHoursPerDay * includedWorkingDaysInWeek +
+        rawWeekSimBase +
+          deltaOperators * safeHoursPerDay * includedSimDays +
           weekExtraProRata
       );
 
       byWeek[wkKey] = {
         realCapacity: round1(rawWeekReal),
         simulatedCapacity: round1(weekSim),
-        workingDaysCount: includedWorkingDaysInWeek,
+        workingDaysCount: includedSimDays,
       };
     }
 
     const realCapacity = round1(rawRealTotal);
+    const simulatedBase = round1(rawSimBaseTotal);
     const simulatedCapacity = round1(
       Math.max(
         0,
-        realCapacity + deltaOperators * safeHoursPerDay * workingDaysCount + extraHours
+        simulatedBase + deltaOperators * safeHoursPerDay * workingDaysCount + extraHours
       )
     );
 
@@ -425,7 +490,7 @@ export function computeRealCapacityForDateRange(params: {
   return {
     workingDates,
     workingDaysCount,
-    excludedHolidays: breakdown.excludedHolidays,
+    excludedHolidays: simBreakdown.excludedHolidays,
     weekMetaList,
     byDept,
   };
@@ -688,7 +753,7 @@ export function simulateWorkloadReport(
     includeMag = false,
     includeOverdue = true,
     hoursMode = 'RESIDUAL',
-    hoursPerDayPerOperator = 8,
+    hoursPerDayPerOperator = HOURS_PER_WORKER_DAY,
     whatIfByDept = {},
     jobs = [],
     articles = [],
@@ -696,12 +761,13 @@ export function simulateWorkloadReport(
     capacityBuckets = {},
     defaultCapacities,
     companyClosures = [],
+    simulatedClosures = [],
   } = input;
 
   const safeHoursPerDay =
     Number.isFinite(hoursPerDayPerOperator) && hoursPerDayPerOperator > 0
       ? hoursPerDayPerOperator
-      : 8;
+      : HOURS_PER_WORKER_DAY;
 
   const cleanProdDepts = SIMULATOR_PRODUCTION_DEPTS.filter((d) =>
     selectedProductionDepts.includes(d)
@@ -739,6 +805,7 @@ export function simulateWorkloadReport(
     capacityBuckets,
     defaultCapacities,
     companyClosures,
+    simulatedClosures,
     whatIfByDept,
   });
 
@@ -1008,7 +1075,10 @@ export function simulateWorkloadReport(
         workingDaysCount: wkMeta.workingDaysCount,
         excludedHolidaysCount: wkMeta.excludedHolidays.length,
         excludedHolidaysLabels: wkMeta.excludedHolidays.map(
-          (h) => `${h.date.slice(8, 10)}/${h.date.slice(5, 7)} ${h.label}`
+          (h) =>
+            `${h.date.slice(8, 10)}/${h.date.slice(5, 7)} ${h.label}${
+              h.isSimulated ? ' [Simulazione What-If]' : ''
+            }`
         ),
         realCapacity: capWeek.realCapacity,
         simulatedCapacity: capWeek.simulatedCapacity,

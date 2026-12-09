@@ -8,6 +8,7 @@ export interface CompanyClosure {
   startDate: string; // YYYY-MM-DD
   endDate: string; // YYYY-MM-DD
   type: CompanyClosureType;
+  isSimulated?: boolean;
 }
 
 export interface ItalianHolidayItem {
@@ -18,12 +19,14 @@ export interface ItalianHolidayItem {
 export interface NonWorkingDayReason {
   label: string;
   source: 'NATIONAL' | 'COMPANY';
+  isSimulated?: boolean;
 }
 
 export interface ExcludedHolidayEntry {
   date: string;
   label: string;
   source: 'NATIONAL' | 'COMPANY';
+  isSimulated?: boolean;
 }
 
 export interface WorkingDaysBreakdown {
@@ -131,9 +134,9 @@ export function getNonWorkingDayReason(
   if (!parsed) return null;
   const cleanDate = formatLocalIsoDate(parsed);
 
-  // 1. Controlla prima eventuali chiusure aziendali / festività extra
+  // 1. Chiusure aziendali ufficiali (!isSimulated)
   for (const closure of closures || []) {
-    if (!closure) continue;
+    if (!closure || closure.isSimulated) continue;
     const start = (closure.startDate || '').trim();
     const end = (closure.endDate || closure.startDate || '').trim();
     if (!isValidIsoDateString(start) || !isValidIsoDateString(end)) continue;
@@ -145,7 +148,7 @@ export function getNonWorkingDayReason(
     }
   }
 
-  // 2. Controlla le festività nazionali italiane dell'anno
+  // 2. Festività nazionali italiane dell'anno
   const holidays = getItalianNationalHolidays(parsed.getFullYear());
   const matchedHoliday = holidays.find((h) => h.date === cleanDate);
   if (matchedHoliday) {
@@ -155,7 +158,88 @@ export function getNonWorkingDayReason(
     };
   }
 
+  // 3. Chiusure ipotetiche What-If (isSimulated === true)
+  for (const closure of closures || []) {
+    if (!closure || !closure.isSimulated) continue;
+    const start = (closure.startDate || '').trim();
+    const end = (closure.endDate || closure.startDate || '').trim();
+    if (!isValidIsoDateString(start) || !isValidIsoDateString(end)) continue;
+    if (cleanDate >= start && cleanDate <= end) {
+      return {
+        label: String(closure.label || 'Chiusura Ipotetica').trim() || 'Chiusura Ipotetica',
+        source: 'COMPANY',
+        isSimulated: true,
+      };
+    }
+  }
+
   return null;
+}
+
+export type IsoWeekdaySlotKey = 'L' | 'M' | 'Me' | 'G' | 'V';
+
+export interface IsoWeekWeekdaySlot {
+  dayKey: IsoWeekdaySlotKey;
+  isoDate: string;
+  nonWorkingReason: NonWorkingDayReason | null;
+}
+
+const ISO_WEEKDAY_KEYS: readonly IsoWeekdaySlotKey[] = ['L', 'M', 'Me', 'G', 'V'];
+
+/**
+ * Restituisce i 5 slot feriali Lun–Ven di una settimana ISO `(year, week)`
+ * con data YYYY-MM-DD esatta ed eventuale motivazione festività/chiusura.
+ */
+export function getIsoWeekWeekdaySlots(
+  year: number,
+  week: number,
+  closures: ReadonlyArray<CompanyClosure> = []
+): IsoWeekWeekdaySlot[] {
+  const safeYear = Math.floor(Number(year) || new Date().getFullYear());
+  const safeWeek = Math.max(1, Math.floor(Number(week) || 1));
+  // Per definizione ISO-8601 il 4 gennaio appartiene sempre alla settimana ISO 1
+  const jan4 = new Date(safeYear, 0, 4, 12, 0, 0, 0);
+  const week1Monday = startOfISOWeek(jan4);
+  const targetMonday = addDays(week1Monday, (safeWeek - 1) * 7);
+
+  return ISO_WEEKDAY_KEYS.map((dayKey, idx) => {
+    const isoDate = formatLocalIsoDate(addDays(targetMonday, idx));
+    return {
+      dayKey,
+      isoDate,
+      nonWorkingReason: getNonWorkingDayReason(isoDate, closures),
+    };
+  });
+}
+
+/**
+ * Forza a `0` i giorni Lun–Ven che cadono in una festività nazionale o chiusura aziendale,
+ * lasciando intatti gli altri giorni della settimana e gli straordinari.
+ */
+export function applyCalendarClosuresToWeekConfig<
+  T extends Record<IsoWeekdaySlotKey, number>,
+>(
+  config: T,
+  year: number,
+  week: number,
+  closures: ReadonlyArray<CompanyClosure> = []
+): { config: T; changed: boolean; zeroedDays: IsoWeekdaySlotKey[] } {
+  const slots = getIsoWeekWeekdaySlots(year, week, closures);
+  const next = { ...config };
+  const zeroedDays: IsoWeekdaySlotKey[] = [];
+  let changed = false;
+
+  for (const slot of slots) {
+    if (slot.nonWorkingReason !== null) {
+      zeroedDays.push(slot.dayKey);
+      if (Number(next[slot.dayKey]) !== 0) {
+        (next as Record<string, number>)[slot.dayKey] = 0;
+        changed = true;
+      }
+    }
+  }
+
+  return { config: next, changed, zeroedDays };
 }
 
 export function enumerateIsoDates(startDate: string, endDate: string): string[] {
@@ -205,6 +289,7 @@ export function getWorkingDaysBreakdown(
         date: dateStr,
         label: reason.label,
         source: reason.source,
+        ...(reason.isSimulated ? { isSimulated: true } : {}),
       });
     } else {
       workingDates.push(dateStr);

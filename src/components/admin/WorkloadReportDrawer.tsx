@@ -9,6 +9,14 @@ import {
   SheetTitle,
 } from '@/components/ui/sheet';
 import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
+import {
   Tooltip,
   TooltipContent,
   TooltipProvider,
@@ -33,17 +41,22 @@ import {
   RotateCcw,
   Search,
   Sparkles,
+  Trash2,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import type { Article, JobOrder } from '@/types';
 import type { PhaseTypeConfig } from '@/lib/phase-utils';
-import type {
-  DayCapacityConfigData,
-  DefaultCapacityBaselineData,
+import {
+  HOURS_PER_WORKER_DAY,
+  type DayCapacityConfigData,
+  type DefaultCapacityBaselineData,
 } from '@/lib/capacity-utils';
 import {
   getDateRangeForPreset,
+  getWorkingDaysBreakdown,
+  isValidIsoDateString,
   type CompanyClosure,
+  type CompanyClosureType,
   type DateRangePresetKey,
 } from '@/lib/company-calendar-utils';
 import {
@@ -56,11 +69,7 @@ import {
   type WhatIfAdjustment,
 } from '@/lib/workload-simulator-utils';
 import { exportWorkloadReportToExcel } from '@/lib/workload-report-excel-export';
-import {
-  getCapacityBucketsForWeeks,
-  getCompanyCalendarSettings,
-} from '@/app/admin/programmazione/actions';
-import { CompanyClosuresDialog } from './CompanyClosuresDialog';
+import { getCapacityBucketsForWeeks } from '@/app/admin/programmazione/actions';
 
 interface WorkloadReportDrawerProps {
   isOpen: boolean;
@@ -69,8 +78,7 @@ interface WorkloadReportDrawerProps {
   articles: Article[];
   phaseTypes?: PhaseTypeConfig[] | null;
   capacitiesByBucket: Record<string, DayCapacityConfigData>;
-  initialCompanyClosures?: CompanyClosure[];
-  onCompanyClosuresChange?: (closures: CompanyClosure[]) => void;
+  officialClosures?: CompanyClosure[];
 }
 
 const PRESET_OPTIONS: Array<{ key: DateRangePresetKey; label: string }> = [
@@ -99,8 +107,7 @@ export function WorkloadReportDrawer({
   articles,
   phaseTypes,
   capacitiesByBucket,
-  initialCompanyClosures = [],
-  onCompanyClosuresChange,
+  officialClosures = [],
 }: WorkloadReportDrawerProps) {
   const { toast } = useToast();
 
@@ -118,14 +125,23 @@ export function WorkloadReportDrawer({
   const [includeMag, setIncludeMag] = useState(false);
   const [includeOverdue, setIncludeOverdue] = useState(true);
   const [hoursMode, setHoursMode] = useState<SimulatorHoursMode>('RESIDUAL');
-  const [hoursPerDayPerOperator, setHoursPerDayPerOperator] = useState<number>(8);
+  // Costante aziendale allineata a Capacity & Addetti (7.6 h/gg per addetto)
+  const [hoursPerDayPerOperator, setHoursPerDayPerOperator] = useState<number>(HOURS_PER_WORKER_DAY);
 
-  // Simulazione What-If locale (100% non distruttiva)
+  // Stato What-If 100% temporaneo in memoria (zero scritture su Firestore)
   const [whatIfByDept, setWhatIfByDept] = useState<
     Partial<Record<SimulatorDept, WhatIfAdjustment>>
   >({});
+  const [simulatedClosures, setSimulatedClosures] = useState<CompanyClosure[]>([]);
+  const [isWhatIfClosuresModalOpen, setIsWhatIfClosuresModalOpen] = useState(false);
 
-  // Cache lazy multi-settimana capacità + baseline reparti + chiusure aziendali
+  // Campi form aggiunta chiusura ipotetica nella modale leggera
+  const [simClosureLabel, setSimClosureLabel] = useState('');
+  const [simClosureStart, setSimClosureStart] = useState('');
+  const [simClosureEnd, setSimClosureEnd] = useState('');
+  const [simClosureType, setSimClosureType] = useState<CompanyClosureType>('COMPANY_CLOSURE');
+
+  // Cache lazy multi-settimana capacità + baseline reparti (sola lettura)
   const [extraBuckets, setExtraBuckets] = useState<Record<string, DayCapacityConfigData>>({});
   const [defaultCapacities, setDefaultCapacities] = useState<
     Partial<Record<SimulatorDept, DefaultCapacityBaselineData>>
@@ -133,40 +149,21 @@ export function WorkloadReportDrawer({
   const loadedWeekKeysRef = useRef<Set<string>>(new Set());
   const [isLoadingCapacity, setIsLoadingCapacity] = useState(false);
 
-  const [closures, setClosures] = useState<CompanyClosure[]>(initialCompanyClosures);
-  const hasLoadedClosuresRef = useRef(false);
-  const [isClosuresDialogOpen, setIsClosuresDialogOpen] = useState(false);
-
   // Tabs dettagli + ricerca commesse + stato export
   const [bottomTab, setBottomTab] = useState<'WEEKLY' | 'JOBS'>('WEEKLY');
   const [jobSearch, setJobSearch] = useState('');
   const [jobDeptFilter, setJobDeptFilter] = useState<'ALL' | SimulatorDept>('ALL');
   const [isExporting, setIsExporting] = useState(false);
 
+  // Se le chiusure ufficiali salvate cambiano in WeeklyCapacityDrawer, ricarica le settimane già caricate
+  const officialClosuresFingerprint = useMemo(
+    () => officialClosures.map((c) => `${c.id}:${c.startDate}:${c.endDate}`).join(','),
+    [officialClosures]
+  );
   useEffect(() => {
-    setClosures(initialCompanyClosures);
-  }, [initialCompanyClosures]);
-
-  // Carica chiusure aggiornate all'apertura (una sola volta finché non salvate manualmente)
-  useEffect(() => {
-    if (!isOpen || hasLoadedClosuresRef.current) return;
-    let cancelled = false;
-    getCompanyCalendarSettings()
-      .then((res) => {
-        if (cancelled) return;
-        hasLoadedClosuresRef.current = true;
-        if (Array.isArray(res?.closures)) {
-          setClosures(res.closures);
-          onCompanyClosuresChange?.(res.closures);
-        }
-      })
-      .catch((err) => {
-        console.error('[WorkloadReportDrawer] Errore caricamento chiusure:', err);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [isOpen, onCompanyClosuresChange]);
+    loadedWeekKeysRef.current.clear();
+    setExtraBuckets({});
+  }, [officialClosuresFingerprint]);
 
   // Caricamento lazy multi-settimana per tutte le settimane toccate da [startDate, endDate]
   useEffect(() => {
@@ -212,7 +209,7 @@ export function WorkloadReportDrawer({
     return () => {
       cancelled = true;
     };
-  }, [isOpen, startDate, endDate, toast]);
+  }, [isOpen, startDate, endDate, officialClosuresFingerprint, toast]);
 
   const mergedCapacityBuckets = useMemo(
     () => ({
@@ -224,10 +221,10 @@ export function WorkloadReportDrawer({
 
   const safeHoursPerDay = useMemo(() => {
     const parsed = Number(hoursPerDayPerOperator);
-    return Number.isFinite(parsed) && parsed > 0 ? Math.min(24, parsed) : 8;
+    return Number.isFinite(parsed) && parsed > 0 ? Math.min(24, parsed) : HOURS_PER_WORKER_DAY;
   }, [hoursPerDayPerOperator]);
 
-  // Esecuzione reattiva simulazione pura
+  // Esecuzione reattiva simulazione pura (zero scritture DB)
   const simulationResult = useMemo(() => {
     const validStart = startDate || getDateRangeForPreset('NEXT_15_DAYS').startDate;
     const validEnd = endDate && endDate >= validStart ? endDate : validStart;
@@ -246,7 +243,8 @@ export function WorkloadReportDrawer({
       phaseTypes,
       capacityBuckets: mergedCapacityBuckets,
       defaultCapacities,
-      companyClosures: closures,
+      companyClosures: officialClosures,
+      simulatedClosures,
     });
   }, [
     startDate,
@@ -262,18 +260,26 @@ export function WorkloadReportDrawer({
     phaseTypes,
     mergedCapacityBuckets,
     defaultCapacities,
-    closures,
+    officialClosures,
+    simulatedClosures,
   ]);
+
+  const officialHolidaysInPeriod = useMemo(() => {
+    const validStart = startDate || getDateRangeForPreset('NEXT_15_DAYS').startDate;
+    const validEnd = endDate && endDate >= validStart ? endDate : validStart;
+    return getWorkingDaysBreakdown(validStart, validEnd, officialClosures).excludedHolidays;
+  }, [startDate, endDate, officialClosures]);
 
   const activeHeadlineSummary =
     simulationResult.totalWithMag ?? simulationResult.productionSubtotal;
 
   const hasWhatIfChanges = useMemo(
     () =>
+      simulatedClosures.length > 0 ||
       Object.values(whatIfByDept).some(
         (adj) => adj && (adj.deltaOperators !== 0 || adj.extraHours !== 0)
       ),
-    [whatIfByDept]
+    [whatIfByDept, simulatedClosures]
   );
 
   const handleSelectPreset = useCallback((preset: DateRangePresetKey) => {
@@ -322,18 +328,51 @@ export function WorkloadReportDrawer({
     });
   }, []);
 
+  const handleAddSimulatedClosure = () => {
+    const label = simClosureLabel.trim();
+    if (!label) {
+      toast({
+        variant: 'destructive',
+        title: 'Descrizione mancante',
+        description: 'Inserisci un nome per la chiusura ipotetica (es. Ponte 24/12 (Ipotesi)).',
+      });
+      return;
+    }
+    const start = simClosureStart.trim();
+    const end = (simClosureEnd.trim() || start).trim();
+    if (!isValidIsoDateString(start) || !isValidIsoDateString(end) || end < start) {
+      toast({
+        variant: 'destructive',
+        title: 'Intervallo date non valido',
+        description: 'Inserisci una data inizio valida (e data fine >= inizio se presente).',
+      });
+      return;
+    }
+    const nextEntry: CompanyClosure = {
+      id: `sim-closure-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      label,
+      startDate: start,
+      endDate: end,
+      type: simClosureType,
+      isSimulated: true,
+    };
+    setSimulatedClosures((prev) =>
+      [...prev, nextEntry].sort((a, b) => a.startDate.localeCompare(b.startDate))
+    );
+    setSimClosureLabel('');
+    setSimClosureStart('');
+    setSimClosureEnd('');
+    setSimClosureType('COMPANY_CLOSURE');
+  };
+
+  const handleRemoveSimulatedClosure = (id: string) => {
+    setSimulatedClosures((prev) => prev.filter((c) => c.id !== id));
+  };
+
   const handleResetWhatIf = useCallback(() => {
     setWhatIfByDept({});
+    setSimulatedClosures([]);
   }, []);
-
-  const handleClosuresSaved = useCallback(
-    (saved: CompanyClosure[]) => {
-      setClosures(saved);
-      hasLoadedClosuresRef.current = true;
-      onCompanyClosuresChange?.(saved);
-    },
-    [onCompanyClosuresChange]
-  );
 
   const handleExportExcel = async () => {
     setIsExporting(true);
@@ -394,8 +433,8 @@ export function WorkloadReportDrawer({
                   )}
                 </div>
                 <SheetDescription className="text-xs mt-0.5">
-                  Confronta ore residue di lavoro e capacità reale su finestra date personalizzata,
-                  escludendo festività italiane e chiusure aziendali.
+                  Confronta ore residue di lavoro e capacità reale ({HOURS_PER_WORKER_DAY}h/gg) su
+                  finestra date personalizzata. Le simulazioni restano solo in memoria.
                 </SheetDescription>
               </div>
 
@@ -404,14 +443,20 @@ export function WorkloadReportDrawer({
                   type="button"
                   variant="outline"
                   size="sm"
-                  onClick={() => setIsClosuresDialogOpen(true)}
-                  className="h-8 px-3 text-xs font-semibold gap-1.5 cursor-pointer"
+                  onClick={() => setIsWhatIfClosuresModalOpen(true)}
+                  className={cn(
+                    'h-8 px-3 text-xs font-semibold gap-1.5 cursor-pointer',
+                    simulatedClosures.length > 0 &&
+                      'border-indigo-500/50 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300'
+                  )}
                 >
                   <CalendarOff className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
-                  <span>Festività &amp; Chiusure</span>
-                  <Badge variant="secondary" className="text-[10px] px-1.5 py-0 font-mono">
-                    {closures.length}
-                  </Badge>
+                  <span>Simula Chiusure (What-If)</span>
+                  {simulatedClosures.length > 0 && (
+                    <Badge className="text-[10px] px-1.5 py-0 font-mono bg-indigo-600 text-white">
+                      +{simulatedClosures.length}
+                    </Badge>
+                  )}
                 </Button>
 
                 <Button
@@ -588,10 +633,15 @@ export function WorkloadReportDrawer({
                       type="number"
                       min={1}
                       max={24}
-                      step={0.5}
+                      step={0.1}
                       value={hoursPerDayPerOperator}
-                      onChange={(e) => setHoursPerDayPerOperator(Number(e.target.value) || 8)}
-                      className="h-7 w-14 text-xs font-mono text-center px-1"
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        setHoursPerDayPerOperator(
+                          Number.isFinite(val) && val > 0 ? val : HOURS_PER_WORKER_DAY
+                        );
+                      }}
+                      className="h-7 w-16 text-xs font-mono text-center px-1"
                     />
                   </div>
                 </div>
@@ -625,11 +675,16 @@ export function WorkloadReportDrawer({
                         </Badge>
                       </TooltipTrigger>
                       <TooltipContent side="bottom" className="max-w-xs text-xs space-y-1">
-                        <div className="font-bold">Feriali esclusi dal calcolo capacità:</div>
+                        <div className="font-bold">Feriali esclusi dal calcolo:</div>
                         {simulationResult.excludedHolidays.map((ex) => (
                           <div key={ex.date} className="font-mono text-[11px]">
                             {formatDateIt(ex.date)} · {ex.label} (
-                            {ex.source === 'NATIONAL' ? 'Nazionale' : 'Azienda'})
+                            {ex.isSimulated
+                              ? 'Simulazione What-If'
+                              : ex.source === 'NATIONAL'
+                                ? 'Nazionale'
+                                : 'Azienda'}
+                            )
                           </div>
                         ))}
                       </TooltipContent>
@@ -763,7 +818,7 @@ export function WorkloadReportDrawer({
                     Simulatore Interattivo What-If per Reparto
                   </span>
                   <span className="text-[11px] text-muted-foreground">
-                    Simulazione temporanea — non modifica la capacità salvata su Firestore
+                    Simulazione temporanea — non modifica né capacità né calendario su Firestore
                   </span>
                 </div>
                 {hasWhatIfChanges && (
@@ -1271,16 +1326,216 @@ export function WorkloadReportDrawer({
         </SheetContent>
       </Sheet>
 
-      <CompanyClosuresDialog
-        isOpen={isClosuresDialogOpen}
-        onClose={() => setIsClosuresDialogOpen(false)}
-        closures={closures}
-        onClosuresSaved={handleClosuresSaved}
-        defaultYear={
-          startDate ? Number(startDate.slice(0, 4)) || new Date().getFullYear() : undefined
-        }
-      />
+      {/* MODALE LEGGERA CHIUSURE IPOTETICHE WHAT-IF (SOLO IN MEMORIA) */}
+      <Dialog
+        open={isWhatIfClosuresModalOpen}
+        onOpenChange={(open) => !open && setIsWhatIfClosuresModalOpen(false)}
+      >
+        <DialogContent className="sm:max-w-[680px] max-h-[88vh] flex flex-col p-0 gap-0 overflow-hidden">
+          <DialogHeader className="px-5 py-3.5 border-b bg-muted/30">
+            <div className="flex items-center gap-2">
+              <Sparkles className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+              <DialogTitle className="text-base font-bold">
+                Simula Chiusure (What-If)
+              </DialogTitle>
+            </div>
+            <DialogDescription className="text-xs">
+              Solo simulazione — non modifica i dati salvati. Le chiusure ufficiali si gestiscono
+              in <strong>Capacità &amp; Addetti</strong>.
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+            <div className="rounded-md border border-indigo-500/40 bg-indigo-500/10 px-3 py-2 text-xs text-indigo-900 dark:text-indigo-200 flex items-center gap-2">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-indigo-600 dark:text-indigo-400" />
+              <span>
+                <strong>Solo simulazione — non modifica i dati salvati:</strong> l&apos;aggiunta o
+                rimozione di ponti ipotetici incide solo sulla <strong>Capacità Simulata</strong>{' '}
+                e scompare con <em>Ripristina Reali</em>.
+              </span>
+            </div>
+
+            {/* FESTIVITA & CHIUSURE UFFICIALI IN SOLA LETTURA NEL PERIODO */}
+            <div className="border rounded-md p-3 bg-muted/15 space-y-2">
+              <div className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
+                Festività &amp; Chiusure Ufficiali nel Periodo ({officialHolidaysInPeriod.length})
+              </div>
+              {officialHolidaysInPeriod.length === 0 ? (
+                <div className="text-xs text-muted-foreground">
+                  Nessuna festività o chiusura ufficiale feriale tra {formatDateIt(startDate)} e{' '}
+                  {formatDateIt(endDate)}.
+                </div>
+              ) : (
+                <div className="flex flex-wrap gap-1.5">
+                  {officialHolidaysInPeriod.map((h) => (
+                    <Badge key={h.date} variant="outline" className="text-[11px] font-mono gap-1">
+                      <span>{formatDateIt(h.date)}</span>
+                      <span>· {h.label}</span>
+                      <span className="text-[10px] text-muted-foreground">
+                        ({h.source === 'NATIONAL' ? 'Nazionale' : 'Ufficiale'})
+                      </span>
+                    </Badge>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* FORM AGGIUNTA IPOTESI */}
+            <div className="border rounded-md p-3 bg-card space-y-2.5">
+              <div className="text-xs font-bold uppercase tracking-wider">
+                Aggiungi Chiusura / Ponte Ipotetico (in memoria)
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div className="sm:col-span-2 space-y-1">
+                  <Label htmlFor="sim-closure-label" className="text-[11px]">
+                    Descrizione
+                  </Label>
+                  <Input
+                    id="sim-closure-label"
+                    value={simClosureLabel}
+                    onChange={(e) => setSimClosureLabel(e.target.value)}
+                    placeholder="es. Ponte 24/12 (Ipotesi), Manutenzione Linea..."
+                    className="h-8 text-xs"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <Label htmlFor="sim-closure-start" className="text-[11px]">
+                    Dal
+                  </Label>
+                  <Input
+                    id="sim-closure-start"
+                    type="date"
+                    value={simClosureStart}
+                    onChange={(e) => setSimClosureStart(e.target.value)}
+                    className="h-8 text-xs font-mono"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <Label htmlFor="sim-closure-end" className="text-[11px]">
+                    Al (opzionale)
+                  </Label>
+                  <Input
+                    id="sim-closure-end"
+                    type="date"
+                    value={simClosureEnd}
+                    min={simClosureStart || undefined}
+                    onChange={(e) => setSimClosureEnd(e.target.value)}
+                    className="h-8 text-xs font-mono"
+                  />
+                </div>
+              </div>
+              <div className="flex items-center justify-between gap-2 pt-1 flex-wrap">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setSimClosureType('COMPANY_CLOSURE')}
+                    className={cn(
+                      'px-2.5 py-1 rounded text-[11px] font-semibold border cursor-pointer',
+                      simClosureType === 'COMPANY_CLOSURE'
+                        ? 'bg-indigo-500/15 border-indigo-500/60 text-indigo-800 dark:text-indigo-300'
+                        : 'bg-background border-border text-muted-foreground'
+                    )}
+                  >
+                    Chiusura Ipotetica
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSimClosureType('EXTRA_HOLIDAY')}
+                    className={cn(
+                      'px-2.5 py-1 rounded text-[11px] font-semibold border cursor-pointer',
+                      simClosureType === 'EXTRA_HOLIDAY'
+                        ? 'bg-purple-500/15 border-purple-500/60 text-purple-800 dark:text-purple-300'
+                        : 'bg-background border-border text-muted-foreground'
+                    )}
+                  >
+                    Festa Extra (Ipotesi)
+                  </button>
+                </div>
+
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={handleAddSimulatedClosure}
+                  className="h-8 px-3 text-xs font-semibold gap-1 cursor-pointer"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>Aggiungi Ipotesi</span>
+                </Button>
+              </div>
+            </div>
+
+            {/* ELENCO CHIUSURE IPOTETICHE ATTIVE */}
+            <div className="border rounded-md p-3 bg-muted/10 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold uppercase tracking-wider">
+                  Chiusure What-If Attive ({simulatedClosures.length})
+                </span>
+                {simulatedClosures.length > 0 && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => setSimulatedClosures([])}
+                    className="h-6 px-2 text-[11px] text-destructive hover:text-destructive"
+                  >
+                    Svuota tutte
+                  </Button>
+                )}
+              </div>
+
+              {simulatedClosures.length === 0 ? (
+                <div className="text-xs text-muted-foreground py-4 text-center border border-dashed rounded">
+                  Nessuna chiusura ipotetica inserita.
+                </div>
+              ) : (
+                <div className="space-y-1.5 max-h-[160px] overflow-y-auto">
+                  {simulatedClosures.map((sc) => (
+                    <div
+                      key={sc.id}
+                      className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded border bg-background text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="font-semibold truncate">{sc.label}</span>
+                          <Badge className="text-[10px] px-1.5 py-0 bg-indigo-600 text-white">
+                            Simulazione What-If
+                          </Badge>
+                        </div>
+                        <div className="text-[11px] font-mono text-muted-foreground">
+                          {sc.startDate === sc.endDate
+                            ? formatDateIt(sc.startDate)
+                            : `${formatDateIt(sc.startDate)} → ${formatDateIt(sc.endDate)}`}
+                        </div>
+                      </div>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon"
+                        onClick={() => handleRemoveSimulatedClosure(sc.id)}
+                        className="h-7 w-7 text-destructive hover:text-destructive shrink-0"
+                        title="Rimuovi ipotesi"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+
+          <DialogFooter className="px-5 py-3 border-t bg-muted/20">
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => setIsWhatIfClosuresModalOpen(false)}
+              className="h-8 text-xs font-bold"
+            >
+              Applica alla Simulazione
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </TooltipProvider>
   );
 }
-

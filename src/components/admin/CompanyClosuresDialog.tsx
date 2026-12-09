@@ -34,12 +34,16 @@ import {
   type CompanyClosureType,
 } from '@/lib/company-calendar-utils';
 import { saveCompanyCalendarClosures } from '@/app/admin/programmazione/actions';
+import type { DayCapacityConfigData } from '@/lib/capacity-utils';
 
 interface CompanyClosuresDialogProps {
   isOpen: boolean;
   onClose: () => void;
   closures: CompanyClosure[];
-  onClosuresSaved: (saved: CompanyClosure[]) => void;
+  onClosuresSaved: (
+    saved: CompanyClosure[],
+    updatedBuckets?: Record<string, DayCapacityConfigData>
+  ) => void;
   defaultYear?: number;
 }
 
@@ -168,7 +172,7 @@ export function CompanyClosuresDialog({
       }
 
       const finalClosures = res.closures ?? validation.closures;
-      onClosuresSaved(finalClosures);
+      onClosuresSaved(finalClosures, res.updatedBuckets);
       toast({
         title: 'Calendario aziendale salvato',
         description: res.message,

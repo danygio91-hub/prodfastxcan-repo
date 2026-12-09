@@ -2,6 +2,11 @@ import { describe, expect, it } from 'vitest';
 import type { Article, JobOrder, JobPhase } from '@/types';
 import type { DayCapacityConfigData, DefaultCapacityBaselineData } from './capacity-utils';
 import {
+  HOURS_PER_WORKER_DAY,
+  calculateWeeklyAvailableHours,
+} from './capacity-utils';
+import type { CompanyClosure } from './company-calendar-utils';
+import {
   computeRealCapacityForDateRange,
   simulateWorkloadReport,
 } from './workload-simulator-utils';
@@ -186,6 +191,7 @@ describe('workload-simulator-utils', () => {
       endDate: '2026-05-15',
       selectedProductionDepts: ['CP'],
       includeOverdue: true,
+      hoursPerDayPerOperator: 8,
       jobs,
       capacityBuckets: { CP_2026_W20: { L: 1, M: 1, Me: 1, G: 1, V: 1, overtime: 0 } }, // 40h
     });
@@ -205,6 +211,7 @@ describe('workload-simulator-utils', () => {
       endDate: '2026-05-15',
       selectedProductionDepts: ['CP'],
       includeOverdue: false,
+      hoursPerDayPerOperator: 8,
       jobs,
       capacityBuckets: { CP_2026_W20: { L: 1, M: 1, Me: 1, G: 1, V: 1, overtime: 0 } },
     });
@@ -284,21 +291,21 @@ describe('workload-simulator-utils', () => {
       jobs,
       articles,
       capacityBuckets: {
-        CP_2026_W20: { L: 1, M: 1, Me: 1, G: 1, V: 1, overtime: 0 }, // 40h
-        MAG_2026_W20: { L: 1, M: 1, Me: 1, G: 1, V: 1, overtime: 0 }, // 40h
+        CP_2026_W20: { L: 1, M: 1, Me: 1, G: 1, V: 1, overtime: 0 }, // 38h (5 * 7.6)
+        MAG_2026_W20: { L: 1, M: 1, Me: 1, G: 1, V: 1, overtime: 0 }, // 38h (5 * 7.6)
       },
     });
 
     // Produzione CP usa calculateJobHours (expectedMinutesDefault 600 * 60 / 60 = 600h, separato dal MAG)
     expect(res.productionSubtotal.totalLoadHours).toBe(600);
-    expect(res.productionSubtotal.realCapacity).toBe(40);
+    expect(res.productionSubtotal.realCapacity).toBe(38);
 
     // MAG ignora expectedMinutesDefault (600) e usa SOLO i tempi granulari Prep (1.5h) + Imballo (0.5h) = 2h
     const magRow = res.departments.find((d) => d.dept === 'MAG');
     expect(magRow?.totalLoadHours).toBe(2);
     expect(magRow?.missingTimeCount).toBe(0);
     expect(res.totalWithMag?.totalLoadHours).toBe(602);
-    expect(res.totalWithMag?.realCapacity).toBe(80);
+    expect(res.totalWithMag?.realCapacity).toBe(76);
 
     // Verifica ulteriore: senza tempi granulari MAG, anche con expectedMinutesDefault = 600 il carico MAG resta 0 e segnala missingTime
     const missingMagRes = simulateWorkloadReport({
@@ -384,5 +391,109 @@ describe('workload-simulator-utils', () => {
     expect(firstDataRow?.getCell(7).value).toBe(12);
     expect(typeof firstDataRow?.getCell(11).value).toBe('number');
     expect(firstDataRow?.getCell(11).value).toBe(1);
+  });
+
+  it('matches Programmazione weekly capacity at 7.6 h/day (5 operators x 3 days = 114.0 h prod, 342.0 h total, 91.2 h MAG)', () => {
+    expect(HOURS_PER_WORKER_DAY).toBe(7.6);
+
+    const buckets: Record<string, DayCapacityConfigData> = {
+      CP_2026_W50: { L: 5, M: 0, Me: 5, G: 5, V: 5, overtime: 0 },
+      CG_2026_W50: { L: 5, M: 0, Me: 5, G: 5, V: 5, overtime: 0 },
+      BF_2026_W50: { L: 5, M: 0, Me: 5, G: 5, V: 5, overtime: 0 },
+      MAG_2026_W50: { L: 4, M: 0, Me: 4, G: 4, V: 4, overtime: 0 },
+    };
+
+    // Mercoledì 09/12/2026 -> Venerdì 11/12/2026 (3 giorni lavorativi residui nella Sett. 50/2026)
+    const wedDec9 = new Date(2026, 11, 9, 12, 0, 0);
+    const progCp = calculateWeeklyAvailableHours(buckets.CP_2026_W50, 2026, 50, wedDec9, []);
+    const progMag = calculateWeeklyAvailableHours(buckets.MAG_2026_W50, 2026, 50, wedDec9, []);
+
+    expect(progCp.remainingHours).toBe(114);
+    expect(progMag.remainingHours).toBe(91.2);
+
+    // Report senza specificare hoursPerDayPerOperator -> usa default 7.6 h/gg identico a Programmazione
+    const reportSim = simulateWorkloadReport({
+      startDate: '2026-12-09',
+      endDate: '2026-12-13',
+      selectedProductionDepts: ['CP', 'CG', 'BF'],
+      includeMag: true,
+      jobs: [],
+      capacityBuckets: buckets,
+    });
+
+    expect(reportSim.hoursPerDayPerOperator).toBe(7.6);
+    expect(reportSim.workingDaysCount).toBe(3);
+
+    const cpRow = reportSim.departments.find((d) => d.dept === 'CP');
+    const magRow = reportSim.departments.find((d) => d.dept === 'MAG');
+    expect(cpRow?.realCapacity).toBe(progCp.remainingHours); // 114.0 h
+    expect(magRow?.realCapacity).toBe(progMag.remainingHours); // 91.2 h
+    expect(reportSim.productionSubtotal.realCapacity).toBe(342); // 114 * 3
+  });
+
+  it('applies simulatedClosures in memory without mutating officialClosures or realCapacity, marks [Simulazione What-If], and resets cleanly', () => {
+    const buckets: Record<string, DayCapacityConfigData> = {
+      CP_2026_W50: { L: 5, M: 0, Me: 5, G: 5, V: 5, overtime: 0 },
+    };
+    const officialClosures: CompanyClosure[] = [];
+    const officialBefore = JSON.stringify(officialClosures);
+
+    const simulatedClosures: CompanyClosure[] = [
+      {
+        id: 'sim-ponte',
+        label: 'Ponte 11/12 (Ipotesi)',
+        startDate: '2026-12-11',
+        endDate: '2026-12-11',
+        type: 'COMPANY_CLOSURE',
+        isSimulated: true,
+      },
+    ];
+
+    const withSimClosure = simulateWorkloadReport({
+      startDate: '2026-12-09',
+      endDate: '2026-12-13',
+      selectedProductionDepts: ['CP'],
+      jobs: [],
+      capacityBuckets: buckets,
+      companyClosures: officialClosures,
+      simulatedClosures,
+    });
+
+    // Official closures intatte, Capacità Reale intatta (114.0 h), Capacità Simulata ridotta a 2 gg = 76.0 h
+    expect(JSON.stringify(officialClosures)).toBe(officialBefore);
+    expect(withSimClosure.workingDaysCount).toBe(2);
+    expect(withSimClosure.productionSubtotal.realCapacity).toBe(114);
+    expect(withSimClosure.productionSubtotal.simulatedCapacity).toBe(76);
+    expect(withSimClosure.excludedHolidays).toEqual([
+      {
+        date: '2026-12-11',
+        label: 'Ponte 11/12 (Ipotesi)',
+        source: 'COMPANY',
+        isSimulated: true,
+      },
+    ]);
+    expect(withSimClosure.weeklyBreakdown[0].excludedHolidaysLabels[0]).toContain('[Simulazione What-If]');
+
+    // Export Excel contrassegna [Simulazione What-If]
+    const wb = buildWorkloadReportWorkbook(withSimClosure, new Date(2026, 11, 9, 9, 0));
+    const wsSummary = wb.getWorksheet('Riepilogo & Simulazione');
+    const summaryText = JSON.stringify(wsSummary?.getSheetValues());
+    expect(summaryText).toContain('[Simulazione What-If]');
+
+    // Reset What-If (Ripristina Reali)
+    const afterReset = simulateWorkloadReport({
+      startDate: '2026-12-09',
+      endDate: '2026-12-13',
+      selectedProductionDepts: ['CP'],
+      jobs: [],
+      capacityBuckets: buckets,
+      companyClosures: officialClosures,
+      simulatedClosures: [],
+      whatIfByDept: {},
+    });
+    expect(afterReset.workingDaysCount).toBe(3);
+    expect(afterReset.productionSubtotal.simulatedCapacity).toBe(
+      afterReset.productionSubtotal.realCapacity
+    );
   });
 });

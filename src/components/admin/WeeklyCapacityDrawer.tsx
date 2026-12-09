@@ -38,6 +38,7 @@ import {
   Loader2,
   CheckCircle2,
   AlertTriangle,
+  CalendarOff,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import type { Department } from '@/types';
@@ -53,6 +54,11 @@ import {
   type ProductionDepartmentCode,
 } from '@/lib/capacity-utils';
 import {
+  applyCalendarClosuresToWeekConfig,
+  getIsoWeekWeekdaySlots,
+  type CompanyClosure,
+} from '@/lib/company-calendar-utils';
+import {
   computeDepartmentAndAggregatePreview,
   getIsoWeeksInYear,
   getRemainingIsoWeeksInYear,
@@ -63,6 +69,7 @@ import {
   propagateWeeklyCapacityToYearEnd,
   saveWeeklyCapacitiesBatch,
 } from '@/app/admin/programmazione/actions';
+import { CompanyClosuresDialog } from './CompanyClosuresDialog';
 
 export interface WeeklyCapacityDrawerProps {
   isOpen: boolean;
@@ -78,7 +85,12 @@ export interface WeeklyCapacityDrawerProps {
   openLoadByDepartment: Record<string, number>;
   magLoadBreakdown?: { prepHours: number; finishingHours: number };
   highlightedDept?: ProductionDepartmentCode | 'MAG' | null;
+  companyClosures?: CompanyClosure[];
   onCapacitiesUpdated: (updatedBuckets: Record<string, DayCapacityConfigData>) => void;
+  onCompanyClosuresUpdated?: (
+    saved: CompanyClosure[],
+    updatedBuckets?: Record<string, DayCapacityConfigData>
+  ) => void;
 }
 
 const DAY_COLUMN_LABELS: Record<CapacityDayKey, string> = {
@@ -103,10 +115,13 @@ export function WeeklyCapacityDrawer({
   openLoadByDepartment,
   magLoadBreakdown,
   highlightedDept = null,
+  companyClosures = [],
   onCapacitiesUpdated,
+  onCompanyClosuresUpdated,
 }: WeeklyCapacityDrawerProps) {
   const { user } = useAuth();
   const { toast } = useToast();
+  const [isClosuresDialogOpen, setIsClosuresDialogOpen] = useState(false);
 
   // Elenco ordinato dei reparti produttivi usati da BILANCIO REPARTI PRODUTTIVI (CP, CG, BF)
   const productionDepts = useMemo(() => {
@@ -138,10 +153,16 @@ export function WeeklyCapacityDrawer({
     const draft: Record<string, DayCapacityConfigData> = {};
     allTrackedDeptCodes.forEach((code) => {
       const key = `${code}_${year}_W${week}`;
-      draft[code] = sanitizeCapacityConfig(capacitiesByBucket[key] || EMPTY_CAPACITY_BUCKET);
+      const sanitized = sanitizeCapacityConfig(capacitiesByBucket[key] || EMPTY_CAPACITY_BUCKET);
+      draft[code] = applyCalendarClosuresToWeekConfig(
+        sanitized,
+        year,
+        week,
+        companyClosures
+      ).config;
     });
     return draft;
-  }, [allTrackedDeptCodes, year, week, capacitiesByBucket]);
+  }, [allTrackedDeptCodes, year, week, capacitiesByBucket, companyClosures]);
 
   const [draftByDept, setDraftByDept] = useState<Record<string, DayCapacityConfigData>>(() =>
     buildDraftFromStore()
@@ -158,15 +179,19 @@ export function WeeklyCapacityDrawer({
   const periodKey = `${year}_W${week}`;
   const [loadedPeriodKey, setLoadedPeriodKey] = useState<string>(periodKey);
 
-  // Sincronizza il draft all'apertura, al cambio settimana oppure quando arrivano dati freschi da Firestore (se non sporco)
+  // Sincronizza il draft all'apertura, al cambio settimana oppure quando arrivano dati freschi da Firestore o chiusure (se non sporco)
   const storeWeekFingerprint = useMemo(() => {
-    return allTrackedDeptCodes
+    const bucketFp = allTrackedDeptCodes
       .map((code) => {
         const cap = capacitiesByBucket[`${code}_${year}_W${week}`] || EMPTY_CAPACITY_BUCKET;
         return `${code}:${cap.L},${cap.M},${cap.Me},${cap.G},${cap.V},${cap.overtime}`;
       })
       .join('|');
-  }, [allTrackedDeptCodes, capacitiesByBucket, year, week]);
+    const closuresFp = companyClosures
+      .map((c) => `${c.id}:${c.startDate}:${c.endDate}`)
+      .join(',');
+    return `${bucketFp}#${closuresFp}`;
+  }, [allTrackedDeptCodes, capacitiesByBucket, year, week, companyClosures]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -192,10 +217,23 @@ export function WeeklyCapacityDrawer({
     }
   }, [isOpen]);
 
-  // Stato temporale dei giorni (passato / oggi / futuro) coerente con calculateWeeklyAvailableHours
+  // Slot feriali Lun–Ven con festività nazionali / chiusure aziendali della settimana corrente
+  const weekDaySlots = useMemo(
+    () => getIsoWeekWeekdaySlots(year, week, companyClosures),
+    [year, week, companyClosures]
+  );
+  const slotByDayKey = useMemo(() => {
+    const map: Partial<Record<CapacityDayKey, (typeof weekDaySlots)[number]>> = {};
+    for (const s of weekDaySlots) {
+      map[s.dayKey] = s;
+    }
+    return map;
+  }, [weekDaySlots]);
+
+  // Stato temporale dei giorni + festivi/chiusure coerente con calculateWeeklyAvailableHours
   const weekTemporalInfo = useMemo(
-    () => calculateWeeklyAvailableHours(EMPTY_CAPACITY_BUCKET, year, week),
-    [year, week]
+    () => calculateWeeklyAvailableHours(EMPTY_CAPACITY_BUCKET, year, week, new Date(), companyClosures),
+    [year, week, companyClosures]
   );
 
   // Calcolo anteprima live per ogni reparto produttivo + riga Aggregato Aziendale (esclusivamente CP + CG + BF)
@@ -209,9 +247,9 @@ export function WeeklyCapacityDrawer({
       rows,
       openLoadByDepartment,
       HOURS_PER_WORKER_DAY,
-      { targetYear: year, targetWeek: week }
+      { targetYear: year, targetWeek: week, closures: companyClosures }
     );
-  }, [productionDepts, draftByDept, openLoadByDepartment, year, week]);
+  }, [productionDepts, draftByDept, openLoadByDepartment, year, week, companyClosures]);
 
   // Calcolo live separato per la riga MAG (Logistica & Finitura)
   const magPreview = useMemo(() => {
@@ -225,9 +263,9 @@ export function WeeklyCapacityDrawer({
       ],
       openLoadByDepartment,
       HOURS_PER_WORKER_DAY,
-      { targetYear: year, targetWeek: week }
+      { targetYear: year, targetWeek: week, closures: companyClosures }
     ).departments[0];
-  }, [magDeptInfo.name, draftByDept, openLoadByDepartment, year, week]);
+  }, [magDeptInfo.name, draftByDept, openLoadByDepartment, year, week, companyClosures]);
 
   const lastWeekOfYear = useMemo(() => getIsoWeeksInYear(year), [year]);
   const remainingWeeks = useMemo(() => getRemainingIsoWeeksInYear(week, year), [week, year]);
@@ -237,6 +275,9 @@ export function WeeklyCapacityDrawer({
     field: keyof DayCapacityConfigData,
     rawValue: string
   ) => {
+    if (field !== 'overtime' && weekTemporalInfo.closedDays[field]) {
+      return;
+    }
     const parsed = field === 'overtime' ? parseFloat(rawValue) : parseInt(rawValue, 10);
     const safeVal = Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
 
@@ -501,23 +542,53 @@ export function WeeklyCapacityDrawer({
                       {CAPACITY_DAY_KEYS.map((day) => {
                         const isPast = weekTemporalInfo.pastDays[day];
                         const isToday = weekTemporalInfo.todayDayKey === day;
+                        const slot = slotByDayKey[day];
+                        const holidayReason = weekTemporalInfo.holidayReasons[day];
+                        const isClosed = Boolean(holidayReason);
+                        const shortHolidayLabel = holidayReason
+                          ? holidayReason.label.length > 10
+                            ? `${holidayReason.label.slice(0, 9)}…`
+                            : holidayReason.label
+                          : null;
+
                         return (
                           <th
                             key={day}
                             className={cn(
-                              'py-2.5 px-1.5 text-center font-bold w-[60px]',
-                              isPast && 'line-through opacity-50',
-                              isToday && 'text-blue-600 dark:text-blue-400 bg-blue-500/10'
+                              'py-2 px-1 text-center font-bold w-[68px] align-top',
+                              isClosed && 'bg-amber-500/15 text-amber-800 dark:text-amber-300',
+                              !isClosed && isPast && 'line-through opacity-50',
+                              !isClosed && isToday && 'text-blue-600 dark:text-blue-400 bg-blue-500/10'
                             )}
                             title={
-                              isPast
-                                ? `${DAY_COLUMN_LABELS[day]} già trascorso (escluso dalle ore residue)`
-                                : isToday
-                                  ? `Oggi (${DAY_COLUMN_LABELS[day]})`
-                                  : DAY_COLUMN_LABELS[day]
+                              holidayReason
+                                ? `${DAY_COLUMN_LABELS[day]} (${slot?.isoDate || ''}): ${holidayReason.label} (${holidayReason.source === 'NATIONAL' ? 'Festività Nazionale' : 'Chiusura Aziendale'}) — impostato a 0`
+                                : isPast
+                                  ? `${DAY_COLUMN_LABELS[day]} già trascorso (escluso dalle ore residue)`
+                                  : isToday
+                                    ? `Oggi (${DAY_COLUMN_LABELS[day]})`
+                                    : DAY_COLUMN_LABELS[day]
                             }
                           >
-                            {DAY_COLUMN_LABELS[day]}
+                            <div>{DAY_COLUMN_LABELS[day]}</div>
+                            {holidayReason && (
+                              <Tooltip>
+                                <TooltipTrigger asChild>
+                                  <span className="mt-0.5 inline-block max-w-[62px] truncate rounded border border-amber-500/40 bg-amber-500/15 px-1 py-0 text-[9px] font-semibold normal-case text-amber-800 dark:text-amber-300 cursor-help">
+                                    {shortHolidayLabel}
+                                  </span>
+                                </TooltipTrigger>
+                                <TooltipContent side="bottom" className="text-xs max-w-[230px]">
+                                  <div className="font-bold">{holidayReason.label}</div>
+                                  <div className="text-[11px] text-muted-foreground">
+                                    {slot?.isoDate} ·{' '}
+                                    {holidayReason.source === 'NATIONAL'
+                                      ? 'Festività Nazionale'
+                                      : 'Chiusura Aziendale'}
+                                  </div>
+                                </TooltipContent>
+                              </Tooltip>
+                            )}
                           </th>
                         );
                       })}
@@ -559,12 +630,15 @@ export function WeeklyCapacityDrawer({
                           {CAPACITY_DAY_KEYS.map((day) => {
                             const isPast = weekTemporalInfo.pastDays[day];
                             const isToday = weekTemporalInfo.todayDayKey === day;
+                            const holidayReason = weekTemporalInfo.holidayReasons[day];
+                            const isClosed = Boolean(holidayReason);
                             return (
                               <td
                                 key={day}
                                 className={cn(
                                   'py-2 px-1 text-center',
-                                  isToday && 'bg-blue-500/5'
+                                  isClosed && 'bg-amber-500/10',
+                                  !isClosed && isToday && 'bg-blue-500/5'
                                 )}
                               >
                                 <input
@@ -572,13 +646,22 @@ export function WeeklyCapacityDrawer({
                                   min={0}
                                   max={100}
                                   step={1}
+                                  disabled={isClosed}
+                                  readOnly={isClosed}
+                                  title={
+                                    holidayReason
+                                      ? `${holidayReason.label}: giorno non lavorativo (forzato a 0)`
+                                      : undefined
+                                  }
                                   aria-label={`${row.dept} ${DAY_COLUMN_LABELS[day]}`}
-                                  value={row.config[day]}
+                                  value={isClosed ? 0 : row.config[day]}
                                   onFocus={(e) => e.currentTarget.select()}
                                   onChange={(e) => handleCellChange(row.dept, day, e.target.value)}
                                   className={cn(
                                     'w-12 h-8 text-center font-mono font-bold text-xs rounded border bg-background focus:outline-none focus:ring-2 focus:ring-primary/70 transition-shadow [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none',
-                                    isPast && 'opacity-55 bg-muted/40'
+                                    isClosed &&
+                                      'opacity-70 bg-amber-500/15 border-amber-500/40 text-amber-800 dark:text-amber-300 cursor-not-allowed',
+                                    !isClosed && isPast && 'opacity-55 bg-muted/40'
                                   )}
                                 />
                               </td>
@@ -659,7 +742,7 @@ export function WeeklyCapacityDrawer({
                       </td>
                       {CAPACITY_DAY_KEYS.map((day) => (
                         <td key={day} className="py-3 px-1 text-center font-mono text-xs text-slate-100">
-                          {preview.aggregate.config[day]}
+                          {weekTemporalInfo.closedDays[day] ? 0 : preview.aggregate.config[day]}
                         </td>
                       ))}
                       <td className="py-3 px-1 text-center font-mono text-xs text-slate-100">
@@ -746,12 +829,15 @@ export function WeeklyCapacityDrawer({
                         {CAPACITY_DAY_KEYS.map((day) => {
                           const isPast = weekTemporalInfo.pastDays[day];
                           const isToday = weekTemporalInfo.todayDayKey === day;
+                          const holidayReason = weekTemporalInfo.holidayReasons[day];
+                          const isClosed = Boolean(holidayReason);
                           return (
                             <td
                               key={`MAG-${day}`}
                               className={cn(
                                 'py-2 px-1 text-center',
-                                isToday && 'bg-blue-500/5'
+                                isClosed && 'bg-amber-500/10',
+                                !isClosed && isToday && 'bg-blue-500/5'
                               )}
                             >
                               <input
@@ -759,13 +845,22 @@ export function WeeklyCapacityDrawer({
                                 min={0}
                                 max={100}
                                 step={1}
+                                disabled={isClosed}
+                                readOnly={isClosed}
+                                title={
+                                  holidayReason
+                                    ? `${holidayReason.label}: giorno non lavorativo (forzato a 0)`
+                                    : undefined
+                                }
                                 aria-label={`MAG ${DAY_COLUMN_LABELS[day]}`}
-                                value={magPreview.config[day]}
+                                value={isClosed ? 0 : magPreview.config[day]}
                                 onFocus={(e) => e.currentTarget.select()}
                                 onChange={(e) => handleCellChange('MAG', day, e.target.value)}
                                 className={cn(
                                   'w-12 h-8 text-center font-mono font-bold text-xs rounded border bg-background focus:outline-none focus:ring-2 focus:ring-purple-500/70 transition-shadow [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none',
-                                  isPast && 'opacity-55 bg-muted/40'
+                                  isClosed &&
+                                    'opacity-70 bg-amber-500/15 border-amber-500/40 text-amber-800 dark:text-amber-300 cursor-not-allowed',
+                                  !isClosed && isPast && 'opacity-55 bg-muted/40'
                                 )}
                               />
                             </td>
@@ -858,14 +953,29 @@ export function WeeklyCapacityDrawer({
 
           {/* FOOTER AZIONI */}
           <div className="p-4 border-t bg-muted/20 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2">
-            <Button
-              type="button"
-              variant="outline"
-              onClick={onClose}
-              disabled={isSaving || isPropagating}
-            >
-              Chiudi
-            </Button>
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                onClick={onClose}
+                disabled={isSaving || isPropagating}
+              >
+                Chiudi
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setIsClosuresDialogOpen(true)}
+                disabled={isSaving || isPropagating}
+                className="gap-1.5 border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300 hover:bg-amber-500/20"
+              >
+                <CalendarOff className="h-4 w-4" />
+                <span>Festività &amp; Chiusure</span>
+                <Badge variant="secondary" className="text-[10px] px-1.5 py-0 font-mono">
+                  {companyClosures.length}
+                </Badge>
+              </Button>
+            </div>
 
             <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
               <Button
@@ -987,6 +1097,19 @@ export function WeeklyCapacityDrawer({
           </DialogFooter>
         </DialogContent>
       </Dialog>
+      <CompanyClosuresDialog
+        isOpen={isClosuresDialogOpen}
+        onClose={() => setIsClosuresDialogOpen(false)}
+        closures={companyClosures}
+        defaultYear={year}
+        onClosuresSaved={(savedClosures, updatedBuckets) => {
+          onCompanyClosuresUpdated?.(savedClosures, updatedBuckets);
+          if (updatedBuckets && Object.keys(updatedBuckets).length > 0) {
+            onCapacitiesUpdated(updatedBuckets);
+          }
+          setIsDirty(false);
+        }}
+      />
     </>
   );
 }

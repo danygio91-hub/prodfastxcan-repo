@@ -7,6 +7,7 @@ import {
   type CapacityDayKey,
   type DayCapacityConfigData,
 } from './capacity-utils';
+import { getIsoWeekWeekdaySlots, type CompanyClosure } from './company-calendar-utils';
 
 function round1(value: number): number {
   const rounded = Math.round(value * 10) / 10;
@@ -108,6 +109,7 @@ export interface CapacityPreviewTemporalOptions {
   targetYear?: number;
   targetWeek?: number;
   referenceDate?: Date;
+  closures?: ReadonlyArray<CompanyClosure>;
 }
 
 function computeAvailableHoursWithRate(
@@ -117,15 +119,29 @@ function computeAvailableHoursWithRate(
 ): { dispHours: number; fullWeekHours: number } {
   const safeRate = Number.isFinite(hoursPerDay) && hoursPerDay >= 0 ? hoursPerDay : HOURS_PER_WORKER_DAY;
   const clean = sanitizeCapacityConfig(config);
-  const fullWeekWorkers = clean.L + clean.M + clean.Me + clean.G + clean.V;
-  const fullWeekHours = round1(fullWeekWorkers * safeRate + clean.overtime);
 
   if (
     typeof temporal?.targetYear !== 'number' ||
     typeof temporal?.targetWeek !== 'number'
   ) {
+    const fullWeekWorkers = clean.L + clean.M + clean.Me + clean.G + clean.V;
+    const fullWeekHours = round1(fullWeekWorkers * safeRate + clean.overtime);
     return { dispHours: fullWeekHours, fullWeekHours };
   }
+
+  const slots = getIsoWeekWeekdaySlots(
+    temporal.targetYear,
+    temporal.targetWeek,
+    temporal.closures || []
+  );
+  const closedDaySet = new Set<CapacityDayKey>(
+    slots.filter((s) => s.nonWorkingReason !== null).map((s) => s.dayKey)
+  );
+  const openWeekWorkers = CAPACITY_DAY_KEYS.reduce(
+    (sum, day) => (closedDaySet.has(day) ? sum : sum + clean[day]),
+    0
+  );
+  const fullWeekHours = round1(openWeekWorkers * safeRate + clean.overtime);
 
   const refDate = temporal.referenceDate || new Date();
   const weekState = getWeekTemporalState(temporal.targetYear, temporal.targetWeek, refDate);
@@ -139,7 +155,9 @@ function computeAvailableHoursWithRate(
 
   const jsDay = refDate.getDay();
   const isoDay = jsDay === 0 ? 7 : jsDay;
-  const activeDays: CapacityDayKey[] = CAPACITY_DAY_KEYS.filter((_, idx) => idx + 1 >= isoDay);
+  const activeDays: CapacityDayKey[] = CAPACITY_DAY_KEYS.filter(
+    (day, idx) => idx + 1 >= isoDay && !closedDaySet.has(day)
+  );
   const remainingWorkers = activeDays.reduce((sum, day) => sum + clean[day], 0);
   const dispHours = round1(remainingWorkers * safeRate + clean.overtime);
   return { dispHours, fullWeekHours };
@@ -225,3 +243,4 @@ export function computeDepartmentAndAggregatePreview(
     },
   };
 }
+

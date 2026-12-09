@@ -222,8 +222,12 @@ export function buildWorkloadReportWorkbook(
     for (const h of result.excludedHolidays) {
       wsSummary.addRow({
         label: formatShortDateIt(h.date),
-        realCapacity: h.label,
-        deltaOperators: h.source === 'COMPANY' ? 'Chiusura Aziendale' : 'Festività Nazionale',
+        realCapacity: h.isSimulated ? `${h.label} [Simulazione What-If]` : h.label,
+        deltaOperators: h.isSimulated
+          ? 'Chiusura Ipotetica [Simulazione What-If]'
+          : h.source === 'COMPANY'
+            ? 'Chiusura Aziendale'
+            : 'Festività Nazionale',
       });
     }
   }

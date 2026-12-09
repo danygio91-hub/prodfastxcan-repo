@@ -229,6 +229,7 @@ import {
   updateExternalizedMaterials,
   getOdlPrintData,
   resyncJobsBomFromCatalog,
+  getCompanyCalendarSettings,
   type DayCapacityConfigData
 } from './actions';
 import {
@@ -3230,6 +3231,21 @@ export default function ProgrammazioneClientPage({
     }
   };
 
+  // Caricamento aggiornato chiusure aziendali al mount client (senza toccare UI)
+  useEffect(() => {
+    let active = true;
+    getCompanyCalendarSettings()
+      .then((res) => {
+        if (active && Array.isArray(res?.closures)) {
+          setCompanyClosures(res.closures);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
   // Caricamento asincrono capacità al cambio settimana (FASE 91: silenziatore errori rete + keepPreviousData)
   useEffect(() => {
     let isMounted = true;
@@ -3894,6 +3910,7 @@ export default function ProgrammazioneClientPage({
       getJobHours: resolveJobHours,
       getJobWeek: (job) => getJobEffectiveWeek(job, todayRefDate),
       referenceDate: todayRefDate,
+      companyClosures,
     });
   }, [
     jobs,
@@ -3904,6 +3921,7 @@ export default function ProgrammazioneClientPage({
     capacitiesByBucket,
     resolveJobHours,
     todayRefDate,
+    companyClosures,
   ]);
 
   // FASE 126-TER: Carico aperto settimanale del Magazzino (Prep + Finitura, separato da CP+CG+BF)
@@ -3981,7 +3999,8 @@ export default function ProgrammazioneClientPage({
       magBucketCap,
       selectedYear,
       selectedWeekNumber,
-      todayRefDate
+      todayRefDate,
+      companyClosures
     );
     const availableHours = magAvail.remainingHours;
     const totalLoadHours = magWeeklyLoadBreakdown.totalHours;
@@ -8878,11 +8897,18 @@ export default function ProgrammazioneClientPage({
             finishingHours: magWeeklyLoadBreakdown.finishingHours,
           }}
           highlightedDept={capacityDrawerHighlightDept}
+          companyClosures={companyClosures}
           onCapacitiesUpdated={handleCapacitiesUpdatedFromDrawer}
+          onCompanyClosuresUpdated={(savedClosures, updatedBuckets) => {
+            setCompanyClosures(savedClosures);
+            if (updatedBuckets && Object.keys(updatedBuckets).length > 0) {
+              handleCapacitiesUpdatedFromDrawer(updatedBuckets);
+            }
+          }}
         />
 
         {/* =========================================================================
-            7-TER. DRAWER REPORT & SIMULATORE CARICHI DA DESTRA (FASE 133)
+            7-TER. DRAWER REPORT & SIMULATORE CARICHI DA DESTRA (FASE 133 / 133-BIS)
         ========================================================================== */}
         <WorkloadReportDrawer
           isOpen={isWorkloadReportOpen}
@@ -8891,8 +8917,7 @@ export default function ProgrammazioneClientPage({
           articles={articles}
           phaseTypes={globalSettings?.phaseTypes as PhaseTypeConfig[] | undefined}
           capacitiesByBucket={capacitiesByBucket}
-          initialCompanyClosures={companyClosures}
-          onCompanyClosuresChange={setCompanyClosures}
+          officialClosures={companyClosures}
         />
 
         {/* =========================================================================

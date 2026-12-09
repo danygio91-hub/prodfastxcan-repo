@@ -1,6 +1,12 @@
 import { getISOWeek, getISOWeekYear } from 'date-fns';
 import type { JobOrder } from '@/types';
 import { getJobDisplayStatus } from './job-status';
+import {
+  applyCalendarClosuresToWeekConfig,
+  getIsoWeekWeekdaySlots,
+  type CompanyClosure,
+  type NonWorkingDayReason,
+} from './company-calendar-utils';
 
 export type MacroDepartmentCode = 'ALL' | 'CP' | 'CG' | 'BF' | 'MAG';
 export type JobDepartmentGroup = 'CP' | 'CG' | 'BF' | 'MAG' | 'OTHER';
@@ -185,29 +191,48 @@ export interface WeeklyAvailableHoursBreakdown {
   overtimeHours: number;
   activeDays: CapacityDayKey[];
   pastDays: Record<CapacityDayKey, boolean>;
+  closedDays: Record<CapacityDayKey, boolean>;
+  holidayReasons: Partial<Record<CapacityDayKey, NonWorkingDayReason>>;
   todayDayKey: CapacityDayKey | null;
 }
 
 /**
- * FASE 102 — Calcolo disponibilità dinamica giorno per giorno (Lunedì–Venerdì + Straordinari):
- * - Settimane future: somma tutti e 5 i giorni (L, M, Me, G, V) * 7.6 h + straordinari.
- * - Settimana corrente: somma solo i giorni lavorativi da oggi (incluso) a Venerdì * 7.6 h + straordinari
- *   (Sabato/Domenica -> ore ordinarie residue = 0 + eventuali straordinari).
+ * FASE 102 & 133-BIS — Calcolo disponibilità dinamica giorno per giorno (Lunedì–Venerdì + Straordinari):
+ * - Esclude sempre eventuali giorni feriali festivi (nazionali italiani) o chiusure aziendali ufficiali.
+ * - Settimane future: somma i soli giorni lavorativi (non festivi/chiusi) * 7.6 h + straordinari.
+ * - Settimana corrente: somma i soli giorni lavorativi da oggi (incluso) a Venerdì * 7.6 h + straordinari.
  * - Settimane passate: ore disponibili residue = 0.0 h (capacità originaria preservata in fullWeekHours).
  */
 export function calculateWeeklyAvailableHours(
   capacity: DayCapacityConfigData | undefined,
   targetYear: number,
   targetWeek: number,
-  referenceDate: Date = new Date()
+  referenceDate: Date = new Date(),
+  closures: ReadonlyArray<CompanyClosure> = []
 ): WeeklyAvailableHoursBreakdown {
   const safeCap = capacity || EMPTY_CAPACITY_BUCKET;
+  const slots = getIsoWeekWeekdaySlots(targetYear, targetWeek, closures);
+  const closedDays: Record<CapacityDayKey, boolean> = {
+    L: false,
+    M: false,
+    Me: false,
+    G: false,
+    V: false,
+  };
+  const holidayReasons: Partial<Record<CapacityDayKey, NonWorkingDayReason>> = {};
+  for (const slot of slots) {
+    if (slot.nonWorkingReason) {
+      closedDays[slot.dayKey] = true;
+      holidayReasons[slot.dayKey] = slot.nonWorkingReason;
+    }
+  }
+
   const dayWorkers: Record<CapacityDayKey, number> = {
-    L: Math.max(0, Number(safeCap.L) || 0),
-    M: Math.max(0, Number(safeCap.M) || 0),
-    Me: Math.max(0, Number(safeCap.Me) || 0),
-    G: Math.max(0, Number(safeCap.G) || 0),
-    V: Math.max(0, Number(safeCap.V) || 0),
+    L: closedDays.L ? 0 : Math.max(0, Number(safeCap.L) || 0),
+    M: closedDays.M ? 0 : Math.max(0, Number(safeCap.M) || 0),
+    Me: closedDays.Me ? 0 : Math.max(0, Number(safeCap.Me) || 0),
+    G: closedDays.G ? 0 : Math.max(0, Number(safeCap.G) || 0),
+    V: closedDays.V ? 0 : Math.max(0, Number(safeCap.V) || 0),
   };
   const overtimeHours = round1(Math.max(0, Number(safeCap.overtime) || 0));
 
@@ -225,8 +250,10 @@ export function calculateWeeklyAvailableHours(
       fullWeekHours,
       ordinaryRemainingHours,
       overtimeHours,
-      activeDays: [...CAPACITY_DAY_KEYS],
+      activeDays: CAPACITY_DAY_KEYS.filter((day) => !closedDays[day]),
       pastDays: { L: false, M: false, Me: false, G: false, V: false },
+      closedDays,
+      holidayReasons,
       todayDayKey: null,
     };
   }
@@ -240,6 +267,8 @@ export function calculateWeeklyAvailableHours(
       overtimeHours,
       activeDays: [],
       pastDays: { L: true, M: true, Me: true, G: true, V: true },
+      closedDays,
+      holidayReasons,
       todayDayKey: null,
     };
   }
@@ -256,7 +285,7 @@ export function calculateWeeklyAvailableHours(
     V: 5 < isoDay,
   };
 
-  const activeDays = CAPACITY_DAY_KEYS.filter((day) => !pastDays[day]);
+  const activeDays = CAPACITY_DAY_KEYS.filter((day) => !pastDays[day] && !closedDays[day]);
   const todayDayKey: CapacityDayKey | null =
     isoDay >= 1 && isoDay <= 5 ? CAPACITY_DAY_KEYS[isoDay - 1] : null;
 
@@ -272,24 +301,29 @@ export function calculateWeeklyAvailableHours(
     overtimeHours,
     activeDays,
     pastDays,
+    closedDays,
+    holidayReasons,
     todayDayKey,
   };
 }
 
 /**
  * Risolve la capacità settimanale per un reparto:
- * - Se esiste un record esplicito salvato in capacityBuckets, lo preserva.
+ * - Se esiste un record esplicito salvato in capacityBuckets, applica comunque gli zeri sui giorni festivi/chiusi.
  * - Altrimenti (settimana futura vuota), legge la baseline da settings/default_capacity_${reparto}
- *   se il periodo è >= alla settimana di decorrenza (o se non è impostato alcun limite).
+ *   ed esclude automaticamente i giorni festivi nazionali italiani e le chiusure aziendali.
  */
 export function resolveBucketWithBaseline(
   storedBucket: DayCapacityConfigData | undefined,
   baseline: DefaultCapacityBaselineData | undefined,
   targetYear: number,
-  targetWeek: number
+  targetWeek: number,
+  closures?: ReadonlyArray<CompanyClosure>
 ): DayCapacityConfigData | undefined {
   if (storedBucket) {
-    return storedBucket;
+    return closures !== undefined
+      ? applyCalendarClosuresToWeekConfig(storedBucket, targetYear, targetWeek, closures).config
+      : storedBucket;
   }
 
   if (!baseline) {
@@ -312,7 +346,7 @@ export function resolveBucketWithBaseline(
     return undefined;
   }
 
-  return {
+  const fromBaseline: DayCapacityConfigData = {
     L: Math.max(0, Number(baseline.L) || 0),
     M: Math.max(0, Number(baseline.M) || 0),
     Me: Math.max(0, Number(baseline.Me) || 0),
@@ -320,6 +354,13 @@ export function resolveBucketWithBaseline(
     V: Math.max(0, Number(baseline.V) || 0),
     overtime: Math.max(0, Number(baseline.overtime) || 0),
   };
+
+  return applyCalendarClosuresToWeekConfig(
+    fromBaseline,
+    targetYear,
+    targetWeek,
+    closures || []
+  ).config;
 }
 
 /**
@@ -384,6 +425,7 @@ export interface PrimaryCapacityDashboardInput {
   getJobHours: (job: JobOrder) => number;
   getJobWeek: (job: JobOrder) => { week: number; year: number } | null;
   referenceDate?: Date;
+  companyClosures?: ReadonlyArray<CompanyClosure>;
 }
 
 export interface PrimaryCapacityDashboardMetrics {
@@ -419,6 +461,7 @@ export function computePrimaryCapacityDashboard(
     getJobHours,
     getJobWeek,
     referenceDate = new Date(),
+    companyClosures = [],
   } = input;
 
   // 1. Scoping temporale (singola settimana vs tutte le settimane)
@@ -461,7 +504,8 @@ export function computePrimaryCapacityDashboard(
     currentCapacity,
     selectedYear,
     selectedWeekNumber,
-    referenceDate
+    referenceDate,
+    companyClosures
   );
 
   // 5. Mini-bilancio sintetico per i 3 reparti produttivi (CP, CG, BF) quando è selezionata una singola settimana
@@ -486,7 +530,8 @@ export function computePrimaryCapacityDashboard(
           deptCap,
           selectedYear,
           selectedWeekNumber,
-          referenceDate
+          referenceDate,
+          companyClosures
         );
         const deptBalance = round1(deptAvail.remainingHours - deptOpenLoadedHours);
         const deptOverloaded = deptOpenLoadedHours > deptAvail.remainingHours;

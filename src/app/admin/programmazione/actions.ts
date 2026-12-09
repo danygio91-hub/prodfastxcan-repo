@@ -64,6 +64,7 @@ import {
     sanitizeCapacityConfig,
 } from '@/lib/capacity-drawer-utils';
 import {
+    applyCalendarClosuresToWeekConfig,
     validateAndNormalizeCompanyClosures,
     type CompanyClosure,
 } from '@/lib/company-calendar-utils';
@@ -2047,17 +2048,30 @@ export async function bulkMarkJobsAsPrinted(
 // FASE 18 & FASE 92: GESTIONE PERSISTENZA CAPACITÀ SETTIMANALE, BASELINE E PROPAGAZIONE
 // =========================================================================
 
+async function readOfficialCompanyClosures(): Promise<CompanyClosure[]> {
+    try {
+        const snap = await adminDb.collection('settings').doc('companyCalendar').get();
+        if (!snap.exists) return [];
+        const raw = snap.data()?.closures;
+        return validateAndNormalizeCompanyClosures(Array.isArray(raw) ? raw : []).closures;
+    } catch (err) {
+        console.error('[readOfficialCompanyClosures] Errore:', err);
+        return [];
+    }
+}
+
 export async function getCapacityBuckets(year: number, week: number): Promise<Record<string, DayCapacityConfigData>> {
     try {
         const baselineRefs = ALL_TRACKED_CAPACITY_DEPTS.map((dept) =>
             adminDb.collection("settings").doc(`default_capacity_${dept}`)
         );
 
-        const [snap, ...baselineSnaps] = await Promise.all([
+        const [snap, closures, ...baselineSnaps] = await Promise.all([
             adminDb.collection("capacityBuckets")
                 .where("year", "==", year)
                 .where("week", "==", week)
                 .get(),
+            readOfficialCompanyClosures(),
             ...baselineRefs.map((ref) => ref.get()),
         ]);
 
@@ -2066,17 +2080,22 @@ export async function getCapacityBuckets(year: number, week: number): Promise<Re
             const data = doc.data();
             const dept = (data.dept || data.department || doc.id.split('_')[0] || '').toUpperCase().trim();
             const key = `${dept}_${year}_W${week}`;
-            result[key] = {
-                L: Number(data.L) || 0,
-                M: Number(data.M) || 0,
-                Me: Number(data.Me) || 0,
-                G: Number(data.G) || 0,
-                V: Number(data.V) || 0,
-                overtime: Number(data.overtime) || 0,
-            };
+            result[key] = applyCalendarClosuresToWeekConfig(
+                {
+                    L: Number(data.L) || 0,
+                    M: Number(data.M) || 0,
+                    Me: Number(data.Me) || 0,
+                    G: Number(data.G) || 0,
+                    V: Number(data.V) || 0,
+                    overtime: Number(data.overtime) || 0,
+                },
+                year,
+                week,
+                closures
+            ).config;
         });
 
-        // FASE 92: Se la settimana è vuota per un reparto, applica la baseline globale settings/default_capacity_${reparto}
+        // FASE 92 & 133-BIS: Se la settimana è vuota per un reparto, applica la baseline globale escludendo festivi/chiusure
         ALL_TRACKED_CAPACITY_DEPTS.forEach((dept, idx) => {
             const key = `${dept}_${year}_W${week}`;
             const baselineSnap = baselineSnaps[idx];
@@ -2084,7 +2103,7 @@ export async function getCapacityBuckets(year: number, week: number): Promise<Re
                 ? (baselineSnap.data() as DefaultCapacityBaselineData)
                 : undefined;
 
-            const resolved = resolveBucketWithBaseline(result[key], baselineData, year, week);
+            const resolved = resolveBucketWithBaseline(result[key], baselineData, year, week, closures);
             if (resolved) {
                 result[key] = resolved;
             }
@@ -2100,7 +2119,7 @@ export async function getCapacityBuckets(year: number, week: number): Promise<Re
 /**
  * FASE 133: Caricamento batch in sola lettura dei bucket capacità per un insieme di settimane ISO
  * (es. quando nel Simulatore Carichi si seleziona "Prossimi 15 gg" o "Fine Mese"),
- * applicando le baseline `settings/default_capacity_${DEPT}` ove mancanti.
+ * applicando le baseline `settings/default_capacity_${DEPT}` e le chiusure aziendali/festività.
  */
 export async function getCapacityBucketsForWeeks(
     weeks: Array<{ year: number; week: number }>
@@ -2124,7 +2143,7 @@ export async function getCapacityBucketsForWeeks(
         adminDb.collection('settings').doc(`default_capacity_${dept}`)
     );
 
-    const [weekSnaps, baselineSnaps] = await Promise.all([
+    const [weekSnaps, baselineSnaps, closures] = await Promise.all([
         Promise.all(
             uniqueWeeks.map(({ year, week }) =>
                 adminDb
@@ -2135,6 +2154,7 @@ export async function getCapacityBucketsForWeeks(
             )
         ),
         Promise.all(baselineRefs.map((ref) => ref.get())),
+        readOfficialCompanyClosures(),
     ]);
 
     const defaultCapacities: Record<string, DefaultCapacityBaselineData> = {};
@@ -2170,14 +2190,19 @@ export async function getCapacityBucketsForWeeks(
             const wk = Number(data.week);
             if (!dept || !yr || !wk) return;
             const key = `${dept}_${yr}_W${wk}`;
-            rawBuckets[key] = {
-                L: Number(data.L) || 0,
-                M: Number(data.M) || 0,
-                Me: Number(data.Me) || 0,
-                G: Number(data.G) || 0,
-                V: Number(data.V) || 0,
-                overtime: Number(data.overtime) || 0,
-            };
+            rawBuckets[key] = applyCalendarClosuresToWeekConfig(
+                {
+                    L: Number(data.L) || 0,
+                    M: Number(data.M) || 0,
+                    Me: Number(data.Me) || 0,
+                    G: Number(data.G) || 0,
+                    V: Number(data.V) || 0,
+                    overtime: Number(data.overtime) || 0,
+                },
+                yr,
+                wk,
+                closures
+            ).config;
         });
     }
 
@@ -2189,7 +2214,8 @@ export async function getCapacityBucketsForWeeks(
                 rawBuckets[key],
                 defaultCapacities[dept],
                 year,
-                week
+                week,
+                closures
             );
             if (resolved) {
                 buckets[key] = resolved;
@@ -2205,26 +2231,23 @@ export async function getCapacityBucketsForWeeks(
  */
 export async function getCompanyCalendarSettings(): Promise<{ closures: CompanyClosure[] }> {
     await ensureAdmin();
-    try {
-        const snap = await adminDb.collection('settings').doc('companyCalendar').get();
-        if (!snap.exists) {
-            return { closures: [] };
-        }
-        const raw = snap.data()?.closures;
-        const normalized = validateAndNormalizeCompanyClosures(Array.isArray(raw) ? raw : []);
-        return serializeForClient({ closures: normalized.closures });
-    } catch (err) {
-        console.error('[getCompanyCalendarSettings] Errore:', err);
-        return { closures: [] };
-    }
+    const closures = await readOfficialCompanyClosures();
+    return serializeForClient({ closures });
 }
 
 /**
- * FASE 133: Salva in modo validato le chiusure aziendali in `settings/companyCalendar`.
+ * FASE 133 & 133-BIS: Salva in modo validato le chiusure aziendali in `settings/companyCalendar`
+ * e propaga automaticamente 0 sui giorni feriali Lun-Ven festivi/chiusi nei `capacityBuckets` esistenti.
  */
 export async function saveCompanyCalendarClosures(
     closures: CompanyClosure[]
-): Promise<{ success: boolean; closures?: CompanyClosure[]; message: string }> {
+): Promise<{
+    success: boolean;
+    closures?: CompanyClosure[];
+    updatedBuckets?: Record<string, DayCapacityConfigData>;
+    updatedBucketsCount?: number;
+    message: string;
+}> {
     try {
         const actor = await ensureAdmin();
         const validation = validateAndNormalizeCompanyClosures(closures);
@@ -2235,20 +2258,88 @@ export async function saveCompanyCalendarClosures(
             };
         }
 
+        const nowTs = admin.firestore.Timestamp.now();
         await adminDb.collection('settings').doc('companyCalendar').set(
             {
                 closures: validation.closures,
-                updatedAt: admin.firestore.Timestamp.now(),
+                updatedAt: nowTs,
                 updatedBy: actor.nome || actor.id || actor.uid || 'Admin',
             },
             { merge: true }
         );
 
+        // Propaga automaticamente 0 sui giorni mon-fri festivi o chiusi nei capacityBuckets esistenti
+        const bucketsSnap = await adminDb.collection('capacityBuckets').get();
+        const updatedBuckets: Record<string, DayCapacityConfigData> = {};
+        const pendingUpdates: Array<{
+            ref: FirebaseFirestore.DocumentReference;
+            data: Partial<DayCapacityConfigData> & { updatedAt: admin.firestore.Timestamp };
+        }> = [];
+
+        bucketsSnap.docs.forEach((docSnap) => {
+            const data = docSnap.data() || {};
+            const dept = String(data.dept || data.department || docSnap.id.split('_')[0] || '')
+                .toUpperCase()
+                .trim();
+            const yr = Math.floor(Number(data.year));
+            const wk = Math.floor(Number(data.week));
+            if (!dept || !Number.isFinite(yr) || !Number.isFinite(wk) || wk < 1 || wk > 53) {
+                return;
+            }
+
+            const currentCfg: DayCapacityConfigData = {
+                L: Math.max(0, Number(data.L) || 0),
+                M: Math.max(0, Number(data.M) || 0),
+                Me: Math.max(0, Number(data.Me) || 0),
+                G: Math.max(0, Number(data.G) || 0),
+                V: Math.max(0, Number(data.V) || 0),
+                overtime: Math.max(0, Number(data.overtime) || 0),
+            };
+
+            const applied = applyCalendarClosuresToWeekConfig(
+                currentCfg,
+                yr,
+                wk,
+                validation.closures
+            );
+
+            if (applied.changed) {
+                const key = `${dept}_${yr}_W${wk}`;
+                updatedBuckets[key] = applied.config;
+                pendingUpdates.push({
+                    ref: docSnap.ref,
+                    data: {
+                        L: applied.config.L,
+                        M: applied.config.M,
+                        Me: applied.config.Me,
+                        G: applied.config.G,
+                        V: applied.config.V,
+                        updatedAt: nowTs,
+                    },
+                });
+            }
+        });
+
+        const FIRESTORE_CHUNK_LIMIT = 400;
+        for (let i = 0; i < pendingUpdates.length; i += FIRESTORE_CHUNK_LIMIT) {
+            const chunk = pendingUpdates.slice(i, i + FIRESTORE_CHUNK_LIMIT);
+            const batch = adminDb.batch();
+            chunk.forEach((op) => batch.set(op.ref, op.data, { merge: true }));
+            await batch.commit();
+        }
+
         revalidatePath('/admin/programmazione');
+        const propagatedSuffix =
+            pendingUpdates.length > 0
+                ? ` · ${pendingUpdates.length} settimane capacityBuckets azzerate automaticamente nei giorni festivi/chiusi`
+                : '';
+
         return {
             success: true,
             closures: validation.closures,
-            message: `Calendario aziendale salvato (${validation.closures.length} chiusure/festività configurate).`,
+            updatedBuckets: serializeForClient(updatedBuckets),
+            updatedBucketsCount: pendingUpdates.length,
+            message: `Calendario aziendale salvato (${validation.closures.length} chiusure/festività configurate${propagatedSuffix}).`,
         };
     } catch (err: any) {
         console.error('[saveCompanyCalendarClosures] Errore:', err);
@@ -2267,18 +2358,32 @@ export async function saveCapacityBucket(
 ): Promise<{ success: boolean; message?: string }> {
     try {
         await ensureAdmin();
+        const closures = await readOfficialCompanyClosures();
         const cleanDept = dept.toUpperCase().trim();
         const docId = `${cleanDept}_${year}_W${week}`;
+        const normalized = applyCalendarClosuresToWeekConfig(
+            {
+                L: Math.max(0, Number(config.L) || 0),
+                M: Math.max(0, Number(config.M) || 0),
+                Me: Math.max(0, Number(config.Me) || 0),
+                G: Math.max(0, Number(config.G) || 0),
+                V: Math.max(0, Number(config.V) || 0),
+                overtime: Math.max(0, Number(config.overtime) || 0),
+            },
+            year,
+            week,
+            closures
+        ).config;
         await adminDb.collection("capacityBuckets").doc(docId).set({
             dept: cleanDept,
             year,
             week,
-            L: Math.max(0, Number(config.L) || 0),
-            M: Math.max(0, Number(config.M) || 0),
-            Me: Math.max(0, Number(config.Me) || 0),
-            G: Math.max(0, Number(config.G) || 0),
-            V: Math.max(0, Number(config.V) || 0),
-            overtime: Math.max(0, Number(config.overtime) || 0),
+            L: normalized.L,
+            M: normalized.M,
+            Me: normalized.Me,
+            G: normalized.G,
+            V: normalized.V,
+            overtime: normalized.overtime,
             updatedAt: admin.firestore.Timestamp.now(),
         }, { merge: true });
 
@@ -2320,6 +2425,7 @@ export async function propagateCapacityForward(
         };
 
         const nowTs = admin.firestore.Timestamp.now();
+        const closures = await readOfficialCompanyClosures();
 
         // 1. Aggiorna baseline globale settings/default_capacity_${reparto}
         await adminDb.collection("settings").doc(`default_capacity_${cleanDept}`).set({
@@ -2331,13 +2437,19 @@ export async function propagateCapacityForward(
             updatedAt: nowTs,
         }, { merge: true });
 
-        // 2. Assicura il salvataggio della settimana di partenza
+        // 2. Assicura il salvataggio della settimana di partenza escludendo festivi/chiusure
         const startDocId = `${cleanDept}_${currentYear}_W${startWeek}`;
+        const startNormalized = applyCalendarClosuresToWeekConfig(
+            sanitizedWorkers,
+            currentYear,
+            startWeek,
+            closures
+        ).config;
         await adminDb.collection("capacityBuckets").doc(startDocId).set({
             dept: cleanDept,
             year: currentYear,
             week: startWeek,
-            ...sanitizedWorkers,
+            ...startNormalized,
             updatedAt: nowTs,
         }, { merge: true });
 
@@ -2364,8 +2476,17 @@ export async function propagateCapacityForward(
             const chunk = docsToUpdate.slice(i, i + 450);
             const batch = adminDb.batch();
             chunk.forEach((docSnap) => {
+                const data = docSnap.data();
+                const docYear = Number(data.year);
+                const docWeek = Number(data.week);
+                const weekNormalized = applyCalendarClosuresToWeekConfig(
+                    sanitizedWorkers,
+                    docYear,
+                    docWeek,
+                    closures
+                ).config;
                 batch.set(docSnap.ref, {
-                    ...sanitizedWorkers,
+                    ...weekNormalized,
                     updatedAt: nowTs,
                 }, { merge: true });
                 updatedCount += 1;
@@ -2422,12 +2543,19 @@ export async function saveWeeklyCapacitiesBatch(
         }
 
         const nowTs = admin.firestore.Timestamp.now();
+        const closures = await readOfficialCompanyClosures();
         const batch = adminDb.batch();
         const updatedBuckets: Record<string, DayCapacityConfigData> = {};
 
         entries.forEach(([dept, rawConfig]) => {
             const cleanDept = dept.toUpperCase().trim();
-            const clean = sanitizeCapacityConfig(rawConfig);
+            const sanitized = sanitizeCapacityConfig(rawConfig);
+            const clean = applyCalendarClosuresToWeekConfig(
+                sanitized,
+                year,
+                week,
+                closures
+            ).config;
             const docId = `${cleanDept}_${year}_W${week}`;
             const docRef = adminDb.collection('capacityBuckets').doc(docId);
 
@@ -2510,6 +2638,7 @@ export async function propagateWeeklyCapacityToYearEnd(
         }
 
         const nowTs = admin.firestore.Timestamp.now();
+        const closures = await readOfficialCompanyClosures();
         const updatedBuckets: Record<string, DayCapacityConfigData> = {};
         const operations: Array<{
             ref: FirebaseFirestore.DocumentReference;
@@ -2539,8 +2668,15 @@ export async function propagateWeeklyCapacityToYearEnd(
             });
 
             // 2. Scrive ogni settimana ISO da fromWeek fino a fine anno (52 o 53)
+            // azzerando automaticamente festivi nazionali e chiusure aziendali
             targetWeeks.forEach((weekNum) => {
-                const cfg = weekNum === fromWeek ? startWeekConfig : propagatedConfig;
+                const baseCfg = weekNum === fromWeek ? startWeekConfig : propagatedConfig;
+                const cfg = applyCalendarClosuresToWeekConfig(
+                    baseCfg,
+                    year,
+                    weekNum,
+                    closures
+                ).config;
                 const docId = `${cleanDept}_${year}_W${weekNum}`;
                 operations.push({
                     ref: adminDb.collection('capacityBuckets').doc(docId),

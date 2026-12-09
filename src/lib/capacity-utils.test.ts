@@ -13,6 +13,10 @@ import {
   computeDynamicViewSummary,
   type DayCapacityConfigData,
 } from './capacity-utils';
+import {
+  applyCalendarClosuresToWeekConfig,
+  type CompanyClosure,
+} from './company-calendar-utils';
 
 const makeJob = (overrides: Partial<JobOrder> = {}): JobOrder => ({
   id: 'job-1',
@@ -401,5 +405,79 @@ describe('FASE 102: Separazione Cruscotto Capacità Reale vs Contatore Dinamico 
     expect(allWeeksDash.availableHours).toBeNull();
     expect(allWeeksDash.saturationPercent).toBeNull();
     expect(allWeeksDash.balanceHours).toBeNull();
+  });
+});
+
+describe('FASE 133-BIS: Propagazione Festività Italiane & Chiusure Aziendali + 7.6h/gg', () => {
+  it('propaga 0 sui giorni festivi italiani (2026-12-08 Immacolata, 2026-12-25 Natale) e chiusure aziendali senza alterare gli altri giorni', () => {
+    const baseWeek = { L: 5, M: 5, Me: 5, G: 5, V: 5, overtime: 4 };
+
+    // Sett. 50/2026: Martedì 2026-12-08 è Immacolata -> M diventa 0, L/Me/G/V restano 5
+    const w50Applied = applyCalendarClosuresToWeekConfig(baseWeek, 2026, 50, []);
+    expect(w50Applied.changed).toBe(true);
+    expect(w50Applied.zeroedDays).toEqual(['M']);
+    expect(w50Applied.config).toEqual({ L: 5, M: 0, Me: 5, G: 5, V: 5, overtime: 4 });
+
+    // Sett. 52/2026 + chiusura aziendale 24/12 (Giovedì) -> sia G (24/12) sia V (25/12 Natale) diventano 0
+    const closures: CompanyClosure[] = [
+      {
+        id: 'ch-xmas',
+        label: 'Vigilia Aziendale',
+        startDate: '2026-12-24',
+        endDate: '2026-12-24',
+        type: 'COMPANY_CLOSURE',
+      },
+    ];
+    const w52Applied = applyCalendarClosuresToWeekConfig(baseWeek, 2026, 52, closures);
+    expect(w52Applied.changed).toBe(true);
+    expect(w52Applied.zeroedDays).toEqual(['G', 'V']);
+    expect(w52Applied.config).toEqual({ L: 5, M: 5, Me: 5, G: 0, V: 0, overtime: 4 });
+  });
+
+  it('esclude festività e chiusure aziendali nel calcolo ore e nelle settimane con sola baseline (7.6h/gg)', () => {
+    const baseline = {
+      L: 5,
+      M: 5,
+      Me: 5,
+      G: 5,
+      V: 5,
+      overtime: 0,
+      effectiveFromYear: 2026,
+      effectiveFromWeek: 1,
+    };
+
+    // Sett. 50/2026 non salvata: baseline eredita automaticamente 0 su Martedì 2026-12-08
+    const resolvedW50 = resolveBucketWithBaseline(undefined, baseline, 2026, 50, []);
+    expect(resolvedW50).toEqual({ L: 5, M: 0, Me: 5, G: 5, V: 5, overtime: 0 });
+
+    // Da Mercoledì 09/12/2026 (W50): restano Me, G, V = 3 gg * 5 addetti * 7.6 h = 114.0 h
+    const wedDec9 = new Date(2026, 11, 9, 12, 0, 0);
+    const availW50 = calculateWeeklyAvailableHours(resolvedW50, 2026, 50, wedDec9, []);
+    expect(availW50.closedDays.M).toBe(true);
+    expect(availW50.holidayReasons.M?.label).toContain('Immacolata');
+    expect(availW50.remainingHours).toBe(114);
+
+    // Se l'azienda aggiunge una chiusura ponte Lunedì 07/12/2026 -> fullWeek diventa 3 gg (Me, G, V) = 114.0 h
+    const bridgeClosure: CompanyClosure[] = [
+      {
+        id: 'bridge-imm',
+        label: 'Ponte Immacolata',
+        startDate: '2026-12-07',
+        endDate: '2026-12-07',
+        type: 'COMPANY_CLOSURE',
+      },
+    ];
+    const monDec7Before = new Date(2026, 11, 7, 12, 0, 0);
+    const fullW50 = calculateWeeklyAvailableHours(
+      { L: 5, M: 5, Me: 5, G: 5, V: 5, overtime: 0 },
+      2026,
+      50,
+      monDec7Before,
+      bridgeClosure
+    );
+    expect(fullW50.closedDays.L).toBe(true);
+    expect(fullW50.closedDays.M).toBe(true);
+    expect(fullW50.remainingHours).toBe(114);
+    expect(fullW50.fullWeekHours).toBe(114);
   });
 });
