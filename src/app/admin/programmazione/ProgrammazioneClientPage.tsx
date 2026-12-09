@@ -1025,6 +1025,7 @@ function getPhaseStatusConfig(status?: JobPhase['status']) {
 interface JobPhasesProgressCellProps {
   job: JobOrder;
   article?: Article;
+  selectedDept?: MacroDepartmentCode;
   isMagTab?: boolean;
   magSubView?: MagSubView;
   magPrepInfo?: MagPrepStageInfo;
@@ -1036,6 +1037,7 @@ interface JobPhasesProgressCellProps {
 const JobPhasesProgressCell = React.memo(function JobPhasesProgressCell({
   job,
   article,
+  selectedDept = 'ALL',
   isMagTab = false,
   magSubView,
   magPrepInfo,
@@ -1087,17 +1089,28 @@ const JobPhasesProgressCell = React.memo(function JobPhasesProgressCell({
   const total = targetPhasesForCounter.length;
   const completed = targetPhasesForCounter.filter((p) => p.status === 'completed').length;
   const skipped = targetPhasesForCounter.filter((p) => p.status === 'skipped').length;
+  const doneCount = completed + skipped;
   const inProgress = targetPhasesForCounter.filter(
     (p) => p.status === 'in-progress' || (p.status as any) === 'in_progress'
   ).length;
   const paused = targetPhasesForCounter.filter((p) => p.status === 'paused').length;
-  const pct = total > 0 ? Math.round(((completed + skipped) / total) * 100) : 0;
-  const isAllDone = completed + skipped === total && total > 0;
+  const pct = total > 0 ? Math.round((doneCount / total) * 100) : 0;
+  const isAllDone = doneCount === total && total > 0;
+  const overallDoneCount = sortedPhases.filter(
+    (p) => p.status === 'completed' || p.status === 'skipped'
+  ).length;
+  const isScopedCounter = targetPhasesForCounter.length < sortedPhases.length;
   const counterSuffix = isMagTab && magSubView === 'PREP' && (magPrepInfo?.hasPrepPhases ?? false)
     ? ' Prep'
     : isMagTab && magSubView === 'FINISHING' && (magFinishingInfo?.hasFinishingPhases ?? false)
       ? ' Q/P'
       : '';
+  const scopeHighlightMode: 'MAG_PREP' | 'MAG_FINISHING' | 'PROD_DEPT' | 'ALL' =
+    selectedDept === 'MAG'
+      ? (magSubView === 'FINISHING' ? 'MAG_FINISHING' : 'MAG_PREP')
+      : (selectedDept === 'CP' || selectedDept === 'CG' || selectedDept === 'BF')
+        ? 'PROD_DEPT'
+        : 'ALL';
 
   return (
     <Popover>
@@ -1122,7 +1135,7 @@ const JobPhasesProgressCell = React.memo(function JobPhasesProgressCell({
               {isAllDone && (
                 <CheckCircle2 className="h-2.5 w-2.5 text-emerald-500 shrink-0" />
               )}
-              <span>{completed}/{total}{counterSuffix}</span>
+              <span>{doneCount}/{total}{counterSuffix}</span>
             </span>
             <span
               className={cn(
@@ -1192,15 +1205,22 @@ const JobPhasesProgressCell = React.memo(function JobPhasesProgressCell({
                       : "bg-muted/70 text-muted-foreground border-border"
               )}
             >
-              {completed}/{total} completate ({pct}%)
+              {doneCount}/{total}{counterSuffix} completate ({pct}%)
             </span>
           </div>
 
-          <div className="flex items-center justify-between text-[11px] text-muted-foreground">
-            <span className="font-mono font-medium text-foreground/90 truncate max-w-[180px]">
+          <div className="flex items-center justify-between text-[11px] text-muted-foreground gap-2">
+            <span className="font-mono font-medium text-foreground/90 truncate max-w-[165px]">
               ODL: {job.ordinePF || job.numeroODLInterno || job.id}
             </span>
-            {job.qta ? <span>Q.tà: {job.qta} pz</span> : null}
+            <div className="flex items-center gap-2 shrink-0">
+              {isScopedCounter && (
+                <span className="font-mono text-[10px] text-muted-foreground" title="Avanzamento complessivo su tutte le fasi dell'ODL">
+                  ODL: {overallDoneCount}/{sortedPhases.length}
+                </span>
+              )}
+              {job.qta ? <span>Q.tà: {job.qta} pz</span> : null}
+            </div>
           </div>
 
           {/* Progress Bar Espansa */}
@@ -1222,20 +1242,38 @@ const JobPhasesProgressCell = React.memo(function JobPhasesProgressCell({
         </div>
 
         {/* Timeline / Elenco Fasi */}
-        <div className="max-h-64 overflow-y-auto pr-1 space-y-1.5 divide-y divide-border/40">
+        <div
+          className={cn(
+            "max-h-64 overflow-y-auto pr-1 space-y-1.5",
+            scopeHighlightMode === 'ALL' && "divide-y divide-border/40"
+          )}
+        >
           {sortedPhases.map((phase, idx) => {
             const cfg = getPhaseStatusConfig(phase.status);
             const StatusIcon = cfg.icon;
             const actual = calculatePhaseActualTime(phase);
             const targetMin = calculatePhaseTargetMinutes(phase, job.qta, article);
+            const isHighlighted =
+              scopeHighlightMode === 'MAG_PREP'
+                ? isPreparationPhase(phase.type, phaseTypes)
+                : scopeHighlightMode === 'MAG_FINISHING'
+                  ? isFinishingPhase(phase.type, phaseTypes)
+                  : scopeHighlightMode === 'PROD_DEPT'
+                    ? isProductionPhase(phase.type, phaseTypes)
+                    : false;
 
             return (
               <div
                 key={phase.id || idx}
                 className={cn(
-                  "pt-1.5 first:pt-0 p-1.5 rounded transition-colors",
-                  phase.status === 'in-progress' && "bg-blue-500/10 border border-blue-500/30",
-                  phase.status === 'paused' && "bg-amber-500/10 border border-amber-500/25"
+                  "p-1.5 rounded transition-colors",
+                  scopeHighlightMode === 'ALL' && "pt-1.5 first:pt-0",
+                  scopeHighlightMode === 'ALL' && phase.status === 'in-progress' && "bg-blue-500/10 border border-blue-500/30",
+                  scopeHighlightMode === 'ALL' && phase.status === 'paused' && "bg-amber-500/10 border border-amber-500/25",
+                  scopeHighlightMode === 'MAG_PREP' && isHighlighted && "border border-purple-500/80 bg-purple-500/10 ring-1 ring-purple-500/30",
+                  scopeHighlightMode === 'MAG_FINISHING' && isHighlighted && "border border-emerald-500/80 bg-emerald-500/10 ring-1 ring-emerald-500/30",
+                  scopeHighlightMode === 'PROD_DEPT' && isHighlighted && "border border-sky-500/80 bg-sky-500/10 ring-1 ring-sky-500/30",
+                  scopeHighlightMode !== 'ALL' && !isHighlighted && "border border-border/35 bg-muted/15 opacity-70"
                 )}
               >
                 <div className="flex items-center justify-between gap-1 mb-1">
@@ -1266,6 +1304,14 @@ const JobPhasesProgressCell = React.memo(function JobPhasesProgressCell({
                           : isFinishingPhase(phase.type, phaseTypes)
                             ? 'Qlty/Pack'
                             : 'Prod'}
+                      </span>
+                    )}
+                    {scopeHighlightMode === 'MAG_PREP' && phase.isIndependent === true && (
+                      <span
+                        className="text-[9px] font-bold px-1 py-0 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/40 shrink-0"
+                        title="Fase indipendente: non blocca l'avvio produzione del reparto"
+                      >
+                        Indip.
                       </span>
                     )}
                   </div>
@@ -1345,6 +1391,7 @@ interface JobTableRowProps {
   onOpenArticleQuickEdit: (articleCode: string) => void;
   onOpenNoteModal: (job: JobOrder) => void;
   article?: Article;
+  selectedDept?: MacroDepartmentCode;
   isMagTab?: boolean;
   magSubView?: MagSubView;
   departments?: Department[];
@@ -1380,6 +1427,7 @@ const JobTableRow = React.memo(function JobTableRow({
   onOpenArticleQuickEdit,
   onOpenNoteModal,
   article,
+  selectedDept = 'ALL',
   isMagTab = false,
   magSubView = 'PREP',
   departments = [],
@@ -1838,6 +1886,7 @@ const JobTableRow = React.memo(function JobTableRow({
         <JobPhasesProgressCell
           job={job}
           article={article}
+          selectedDept={selectedDept}
           isMagTab={isMagTab}
           magSubView={magSubView}
           magPrepInfo={magPrepInfo}
@@ -8066,6 +8115,7 @@ export default function ProgrammazioneClientPage({
                         isPreviewingOdl={previewingJobId === job.id}
                         isResyncingBom={resyncingBomJobId === job.id}
                         weekOptions={weekOptions}
+                        selectedDept={selectedDept}
                         isMagTab={selectedDept === 'MAG'}
                         magSubView={magSubView}
                         departments={departments}
