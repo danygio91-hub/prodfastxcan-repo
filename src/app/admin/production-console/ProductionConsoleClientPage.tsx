@@ -15,11 +15,11 @@ import {
   PowerOff, 
   Activity, 
   Calendar as CalendarIcon, 
+  CalendarDays,
   FastForward, 
   MoreVertical, 
   Undo2, 
   Unlink, 
-  ListOrdered, 
   ArrowUp, 
   ArrowDown, 
   Circle, 
@@ -38,17 +38,14 @@ import {
   PackageCheck,
   ChevronDown,
   AlertCircle,
-  CalendarDays,
   Clock,
   Timer,
   Factory
 } from 'lucide-react';
-import type { JobOrder, JobPhase, Operator, WorkGroup, RawMaterial, WorkingHoursConfig, OperatorAssignment, Article, OverallStatus, ProductionSettings } from '@/types';
+import type { JobOrder, JobPhase, Operator, WorkGroup, RawMaterial, WorkingHoursConfig, Article, OverallStatus, ProductionSettings } from '@/types';
 import { useMasterData } from '@/contexts/MasterDataProvider';
 import JobOrderCard from '@/components/production-console/JobOrderCard';
 import WorkGroupCard from '@/components/production-console/WorkGroupCard';
-import GanttBoard from '@/components/production-console/GanttBoard';
-import { getOperatorAssignments } from '@/app/admin/resource-planning/actions';
 import { useToast } from '@/hooks/use-toast';
 import { collection, query, where, getDocs, getDoc, doc, orderBy, limit } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
@@ -105,7 +102,7 @@ import { Input } from '@/components/ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Calendar } from '@/components/ui/calendar';
 import { MaskedDatePicker } from '@/components/ui/masked-date-picker';
-import { format, isSameDay, isPast, parseISO, startOfWeek, endOfWeek, getWeek, isValid, addWeeks } from 'date-fns';
+import { format, isSameDay, isPast, parseISO, startOfWeek, endOfWeek, getWeek, isValid } from 'date-fns';
 import { it } from 'date-fns/locale';
 import { Label } from '@/components/ui/label';
 import { Switch } from '@/components/ui/switch';
@@ -134,11 +131,8 @@ export default function ProductionConsoleClientPage() {
     isLoading: isMasterLoading 
   } = useMasterData();
 
-  const [viewMode, setViewMode] = useState<'list'|'gantt'>('list');
-
   const [jobOrders, setJobOrders] = useState<JobOrder[]>([]);
   const [workGroups, setWorkGroups] = useState<WorkGroup[]>([]);
-  const [assignments, setAssignments] = useState<OperatorAssignment[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const isReallyLoading = isLoading || isMasterLoading;
   const [activeFilter, setActiveFilter] = useState<FilterStatus>('ACTIVE');
@@ -231,10 +225,6 @@ export default function ProductionConsoleClientPage() {
 
         setJobOrders(finalJobs);
         setWorkGroups(finalGroups);
-
-        const start = format(startOfWeek(new Date(), { weekStartsOn: 1 }), 'yyyy-MM-dd');
-        const end = format(addWeeks(parseISO(start), 4), 'yyyy-MM-dd');
-        getOperatorAssignments(start, end).then(setAssignments);
 
         if (isManualRefresh) toast({ title: "Dati LIVE Aggiornati", description: "Le commesse sono state sincronizzate." });
     } catch (error) {
@@ -616,50 +606,25 @@ export default function ProductionConsoleClientPage() {
                 <Briefcase className="h-8 w-8 text-primary" /> Console Controllo Produzione
               </h1>
             </div>
-            {/* Feature Hiding: Selettore Vista Gantt temporaneamente nascosto dalla UI */}
-            {/*
-            <div className="flex bg-muted p-1 rounded-lg items-center">
-              <button onClick={() => setViewMode('list')} className={`px-4 py-1.5 flex items-center text-sm font-medium rounded-md transition-all ${viewMode === 'list' ? 'bg-background shadow text-foreground' : 'text-muted-foreground hover:text-foreground'}`}>
-                <ListOrdered className="w-4 h-4 mr-2" />
-                Elenco
-              </button>
-              <button onClick={() => setViewMode('gantt')} className={`px-4 py-1.5 flex items-center text-sm font-medium rounded-md transition-all ${viewMode === 'gantt' ? 'bg-background shadow text-foreground' : 'text-muted-foreground hover:text-foreground'}`}>
-                <CalendarDays className="w-4 h-4 mr-2" />
-                Gantt
-              </button>
-            </div>
-            */}
-            {viewMode === 'list' && (
-              <div className="flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto">
-                <Button 
-                  variant="outline" 
-                  size="sm" 
-                  onClick={() => loadAllData(true)} 
-                  disabled={isDataRefreshing || isLoading}
-                  className={cn("h-10", isDataRefreshing && "opacity-50")}
-                >
-                  {isDataRefreshing ? <Loader2 className="h-4 w-4 animate-spin mr-2" /> : <RefreshCcw className="h-4 w-4 mr-2" />}
-                  Aggiorna Dati
-                </Button>
-                <div className="relative w-full sm:max-w-xs">
-                  <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
-                  <Input placeholder="Cerca..." className="pl-9" value={searchTerm} onChange={e => setSearchTerm(e.target.value)} />
-                </div>
+            <div className="flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto">
+              <Button 
+                variant="outline" 
+                size="sm" 
+                onClick={() => loadAllData(true)} 
+                disabled={isDataRefreshing || isLoading}
+                className={cn("h-10", isDataRefreshing && "opacity-50")}
+              >
+                {isDataRefreshing ? <Loader2 className="h-4 w-4 animate-spin mr-2" /> : <RefreshCcw className="h-4 w-4 mr-2" />}
+                Aggiorna Dati
+              </Button>
+              <div className="relative w-full sm:max-w-xs">
+                <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
+                <Input placeholder="Cerca..." className="pl-9" value={searchTerm} onChange={e => setSearchTerm(e.target.value)} />
               </div>
-            )}
+            </div>
 
         </header>
 
-        {viewMode === 'gantt' && cachedSettings ? (
-          <GanttBoard 
-            jobOrders={filteredItems as JobOrder[]} 
-            operators={cachedOperators} 
-            assignments={assignments} 
-            settings={cachedSettings}
-            articles={Array.from(articlesMap.values())}
-          />
-        ) : (
-          <>
             <Card className="p-6 bg-slate-900/50 border-slate-800/50 backdrop-blur-md rounded-[2rem] shadow-xl space-y-6">
           <div className="flex flex-col md:flex-row items-center justify-between gap-6">
               <div className="flex items-center gap-2 overflow-x-auto w-full pb-2 md:pb-0 scrollbar-hide">
@@ -821,8 +786,6 @@ export default function ProductionConsoleClientPage() {
         ) : (
           <div className="flex flex-col items-center justify-center py-20 border-2 border-dashed rounded-lg mt-8"><Package2 className="h-16 w-16 text-muted-foreground mb-4" /><h2 className="text-xl font-semibold text-muted-foreground">Nessuna Commessa Trovata</h2></div>
         )}
-        </>
-      )}
       </div>
       
       <Dialog open={!!phaseManagedItem} onOpenChange={o => !o && setPhaseManagedItem(null)}>

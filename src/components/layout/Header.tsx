@@ -46,7 +46,6 @@ const adminNavItems = [
   // { href: '/admin/attendance-calendar', label: 'Calendario Presenze', icon: CalendarDays },
   // { href: '/admin/resource-planning', label: 'Pianificazione Risorse', icon: Activity },
   { href: '/admin/work-group-management', label: 'Gruppi Commesse', icon: Combine },
-  { href: '/admin/inventory-management', label: 'Inventari', icon: Warehouse },
   { href: '/admin/inventory-ledger', label: 'Registro Inventario (Nuovo)', icon: ListChecks },
   { href: '/admin/reports', label: 'Report', icon: BarChart3 },
   { href: '/admin/production-time-analysis', label: 'Analisi Tempi', icon: Timer },

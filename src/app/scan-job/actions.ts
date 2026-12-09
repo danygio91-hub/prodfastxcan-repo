@@ -1547,11 +1547,6 @@ export async function forceResetStuckMaterialSession(jobId: string, materialCode
 }
 
 
-export async function updateOperatorMaterialSessions(opId: string, sessions: ActiveMaterialSessionData[]) {
-    await adminDb.collection('operators').doc(opId).update({ activeMaterialSessions: sessions });
-    return { success: true };
-}
-
 export async function closeMaterialSessionAndUpdateStock(session: ActiveMaterialSessionData, closingGrossWeight: number, opId: string, isFinished: boolean = false) {
     try {
         await adminDb.runTransaction(async (transaction) => {

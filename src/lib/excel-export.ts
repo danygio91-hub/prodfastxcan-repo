@@ -210,26 +210,3 @@ export async function generatePlanningExcelBuffer(
     const workbook = buildPlanningWorkbook(jobs, macroArea, weekTitle, deptName);
     return await workbook.xlsx.writeBuffer();
 }
-
-export async function exportPlanningToExcel(
-    jobs: ExportJobData[],
-    macroArea: 'PREP' | 'CORE' | 'PACK' | string,
-    weekTitle: string,
-    deptName: string = 'PRODUZIONE'
-) {
-    const buffer = await generatePlanningExcelBuffer(jobs, macroArea, weekTitle, deptName);
-    if (typeof window !== 'undefined') {
-        const blob = new Blob([buffer as any], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
-        const fileName = `Report_Planning_${macroArea}_${weekTitle.replace(/\s+/g, '_')}.xlsx`;
-
-        // Metodo di download universale per browser
-        const url = window.URL.createObjectURL(blob);
-        const anchor = document.createElement('a');
-        anchor.href = url;
-        anchor.download = fileName;
-        document.body.appendChild(anchor);
-        anchor.click();
-        window.URL.revokeObjectURL(url);
-        document.body.removeChild(anchor);
-    }
-}
