@@ -493,7 +493,16 @@ export default function ReportsClientPage({
                          {isPendingOperators ? renderLoadingRow(7) : (
                           operatorsLoaded && operatorsReport.length > 0 ? operatorsReport.map((op) => (
                           <TableRow key={op.id}>
-                              <TableCell className="font-medium">{op.name}</TableCell>
+                              <TableCell className="font-medium">
+                                <span className="inline-flex items-center gap-1.5">
+                                  {op.name}
+                                  {op.isArchived && (
+                                    <Badge variant="outline" className="text-[10px] text-muted-foreground">
+                                      Dismesso
+                                    </Badge>
+                                  )}
+                                </span>
+                              </TableCell>
                               <TableCell>{op.department}</TableCell>
                               <TableCell>
                                 <Badge variant={op.status === 'attivo' ? 'default' : 'secondary'}>{op.status}</Badge>

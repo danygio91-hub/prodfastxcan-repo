@@ -41,11 +41,12 @@ async function getOperatorByUid(uid: string): Promise<AdminOperator | null> {
   if (!uid) return null;
 
   const operatorsRef = adminDb.collection('operators');
-  const snapshot = await operatorsRef.where('uid', '==', uid).limit(1).get();
+  const snapshot = await operatorsRef.where('uid', '==', uid).get();
 
   if (!snapshot.empty) {
-    const doc = snapshot.docs[0];
-    return { ...doc.data(), id: doc.id } as AdminOperator;
+    const docs = snapshot.docs.map((doc) => ({ ...doc.data(), id: doc.id } as AdminOperator));
+    const activeDoc = docs.find((d) => d.isArchived !== true);
+    return activeDoc ?? docs[0];
   }
 
   // Fallback retrocompatibile nel caso il documento operatore abbia doc.id === uid

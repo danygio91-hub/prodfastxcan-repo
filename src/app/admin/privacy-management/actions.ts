@@ -43,12 +43,15 @@ export async function savePrivacyPolicy(
   try {
     const policyRef = adminDb.collection(CONFIG_COLLECTION).doc(PRIVACY_DOC_ID);
 
-    // Reset privacy signature for all non-admin operators
+    // Reset privacy signature for all non-admin active operators (esclude dismessi)
     const operatorsSnapshot = await adminDb.collection("operators").where("role", "!=", "admin").get();
-    
+    const activeOperatorDocs = operatorsSnapshot.docs.filter(
+      (docSnap) => (docSnap.data() as Partial<Operator>)?.isArchived !== true
+    );
+
     const batch = adminDb.batch();
 
-    operatorsSnapshot.forEach(docSnap => {
+    activeOperatorDocs.forEach(docSnap => {
       batch.update(docSnap.ref, { privacySigned: false, privacyVersion: null });
     });
     
@@ -65,7 +68,7 @@ export async function savePrivacyPolicy(
     
     return {
       success: true,
-      message: `Informativa sulla privacy salvata. La firma è stata richiesta nuovamente a ${operatorsSnapshot.size} operatori.`,
+      message: `Informativa sulla privacy salvata. La firma è stata richiesta nuovamente a ${activeOperatorDocs.length} operatori.`,
     };
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : "Si è verificato un errore sconosciuto.";

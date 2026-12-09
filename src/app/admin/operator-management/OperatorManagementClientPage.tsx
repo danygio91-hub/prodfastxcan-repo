@@ -1,13 +1,13 @@
 "use client";
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { useToast } from '@/hooks/use-toast';
 import * as XLSX from 'xlsx';
 
 import { type Operator, type Department, type StatoOperatore, type OperatorRole } from '@/types';
-import { saveOperator, deleteOperator } from './actions';
+import { saveOperator, deleteOperator, setOperatorArchivedStatus } from './actions';
 import {
   operatorFormSchema,
   OPERATOR_PRESETS,
@@ -43,6 +43,8 @@ import {
   LayoutDashboard,
   Truck,
   Sparkles,
+  Archive,
+  RotateCcw,
 } from 'lucide-react';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { useRouter } from 'next/navigation';
@@ -62,6 +64,13 @@ const StatusBadge = ({ status }: { status: StatoOperatore }) => (
   </Badge>
 );
 
+const formatArchivedDate = (isoDate?: string | null): string => {
+  if (!isoDate) return '-';
+  const parsed = new Date(isoDate);
+  if (isNaN(parsed.getTime())) return '-';
+  return parsed.toLocaleDateString('it-IT', { day: '2-digit', month: '2-digit', year: 'numeric' });
+};
+
 interface OperatorManagementClientPageProps {
   initialOperators: Operator[];
   initialDepartments: Department[];
@@ -73,10 +82,24 @@ export default function OperatorManagementClientPage({
 }: OperatorManagementClientPageProps) {
   const [operators, setOperators] = useState<Operator[]>(initialOperators);
   const [departments, setDepartments] = useState<Department[]>(initialDepartments);
+  const [viewFilter, setViewFilter] = useState<'active' | 'archived'>('active');
+  const [busyRowId, setBusyRowId] = useState<string | null>(null);
+  const [confirmPermanentDeleteId, setConfirmPermanentDeleteId] = useState<string | null>(null);
+  const [confirmPermanentChecked, setConfirmPermanentChecked] = useState(false);
   const [isDialogOpen, setIsDialogOpen] = useState(false);
   const [editingOperator, setEditingOperator] = useState<Operator | null>(null);
   const { toast } = useToast();
   const router = useRouter();
+
+  const activeOperators = useMemo(
+    () => operators.filter((op) => op.isArchived !== true),
+    [operators]
+  );
+  const archivedOperators = useMemo(
+    () => operators.filter((op) => op.isArchived === true),
+    [operators]
+  );
+  const visibleOperators = viewFilter === 'active' ? activeOperators : archivedOperators;
 
   const form = useForm<OperatorFormValues>({
     resolver: zodResolver(operatorFormSchema),
@@ -179,12 +202,34 @@ export default function OperatorManagementClientPage({
   };
 
   const handleDelete = async (id: string) => {
-    const result = await deleteOperator(id);
-    if (result.success) {
-      toast({ title: 'Successo', description: result.message });
-      refreshData();
-    } else {
-      toast({ variant: 'destructive', title: 'Errore', description: result.message });
+    setBusyRowId(id);
+    try {
+      const result = await deleteOperator(id);
+      if (result.success) {
+        toast({ title: 'Successo', description: result.message });
+        setConfirmPermanentDeleteId(null);
+        setConfirmPermanentChecked(false);
+        refreshData();
+      } else {
+        toast({ variant: 'destructive', title: 'Errore', description: result.message });
+      }
+    } finally {
+      setBusyRowId(null);
+    }
+  };
+
+  const handleToggleArchive = async (id: string, archived: boolean) => {
+    setBusyRowId(id);
+    try {
+      const result = await setOperatorArchivedStatus(id, archived);
+      if (result.success) {
+        toast({ title: 'Successo', description: result.message });
+        refreshData();
+      } else {
+        toast({ variant: 'destructive', title: 'Errore', description: result.message });
+      }
+    } finally {
+      setBusyRowId(null);
     }
   };
 
@@ -201,6 +246,7 @@ export default function OperatorManagementClientPage({
             : 'Amministratore',
       Ruolo: op.role,
       Stato: op.stato,
+      'Stato Account': op.isArchived === true ? 'Dismesso' : 'Operativo',
       'Operatore Reale': op.isReal !== false ? 'Sì' : 'No',
       'Privacy Firmata': op.privacySigned ? 'Sì' : 'No',
       'Accesso Inventario': op.role !== 'operator' || op.canAccessInventory ? 'Sì' : 'No',
@@ -241,9 +287,35 @@ export default function OperatorManagementClientPage({
       </div>
 
       <Card>
-        <CardHeader>
-          <CardTitle>Elenco Operatori</CardTitle>
-          <CardDescription>Aggiungi, modifica o elimina gli account degli operatori.</CardDescription>
+        <CardHeader className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div>
+            <CardTitle>Elenco Operatori</CardTitle>
+            <CardDescription>
+              {viewFilter === 'active'
+                ? 'Operatori attivi ed abilitati all’accesso in officina.'
+                : 'Operatori dismessi: accesso bloccato ma storico timbrature e report integralmente conservati.'}
+            </CardDescription>
+          </div>
+          <div className="inline-flex items-center rounded-lg border bg-muted/40 p-1 w-fit">
+            <Button
+              type="button"
+              size="sm"
+              variant={viewFilter === 'active' ? 'default' : 'ghost'}
+              className="h-8 px-3 text-xs font-semibold"
+              onClick={() => setViewFilter('active')}
+            >
+              Operativi ({activeOperators.length})
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant={viewFilter === 'archived' ? 'default' : 'ghost'}
+              className="h-8 px-3 text-xs font-semibold"
+              onClick={() => setViewFilter('archived')}
+            >
+              Dismessi ({archivedOperators.length})
+            </Button>
+          </div>
         </CardHeader>
         <CardContent>
           <div className="overflow-x-auto">
@@ -255,17 +327,18 @@ export default function OperatorManagementClientPage({
                   <TableHead>Email</TableHead>
                   <TableHead>Reparto</TableHead>
                   <TableHead>Ruolo</TableHead>
-                  <TableHead>Stato</TableHead>
+                  <TableHead>{viewFilter === 'archived' ? 'Stato Account' : 'Stato'}</TableHead>
                   <TableHead>Privacy</TableHead>
                   <TableHead>Permessi</TableHead>
                   <TableHead className="text-right">Azioni</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {operators.length > 0 ? (
-                  operators.map((op) => {
+                {visibleOperators.length > 0 ? (
+                  visibleOperators.map((op) => {
                     const opReparti = op.reparto || [];
                     const isPrivilegedRole = op.role === 'admin' || op.role === 'supervisor';
+                    const isRowBusy = busyRowId === op.id;
 
                     return (
                       <TableRow key={op.id}>
@@ -310,7 +383,23 @@ export default function OperatorManagementClientPage({
                         </TableCell>
                         <TableCell className="capitalize">{op.role}</TableCell>
                         <TableCell>
-                          <StatusBadge status={op.stato} />
+                          {op.isArchived === true ? (
+                            <div className="flex flex-col gap-0.5">
+                              <Badge
+                                variant="secondary"
+                                className="w-fit text-xs font-semibold bg-muted text-muted-foreground border border-border"
+                              >
+                                Dismesso
+                              </Badge>
+                              {op.archivedAt && (
+                                <span className="text-[11px] text-muted-foreground">
+                                  dal {formatArchivedDate(op.archivedAt)}
+                                </span>
+                              )}
+                            </div>
+                          ) : (
+                            <StatusBadge status={op.stato} />
+                          )}
                         </TableCell>
                         <TableCell>
                           <TooltipProvider>
@@ -422,31 +511,160 @@ export default function OperatorManagementClientPage({
                             </div>
                           )}
                         </TableCell>
-                        <TableCell className="text-right space-x-2">
-                          <Button variant="outline" size="icon" onClick={() => handleOpenDialog(op)}>
-                            <Edit className="h-4 w-4" />
-                            <span className="sr-only">Modifica</span>
-                          </Button>
-                          <AlertDialog>
-                            <AlertDialogTrigger asChild>
-                              <Button variant="destructive" size="icon">
-                                <Trash2 className="h-4 w-4" />
-                                <span className="sr-only">Elimina</span>
-                              </Button>
-                            </AlertDialogTrigger>
-                            <AlertDialogContent>
-                              <AlertDialogHeader>
-                                <AlertDialogTitle>Sei sicuro?</AlertDialogTitle>
-                                <AlertDialogDescription>
-                                  Questa azione non può essere annullata. L&apos;operatore verrà eliminato definitivamente.
-                                </AlertDialogDescription>
-                              </AlertDialogHeader>
-                              <AlertDialogFooter>
-                                <AlertDialogCancel>Annulla</AlertDialogCancel>
-                                <AlertDialogAction onClick={() => handleDelete(op.id)}>Continua</AlertDialogAction>
-                              </AlertDialogFooter>
-                            </AlertDialogContent>
-                          </AlertDialog>
+                        <TableCell className="text-right">
+                          <div className="flex items-center justify-end gap-2">
+                            {viewFilter === 'active' ? (
+                              <>
+                                <Button
+                                  variant="outline"
+                                  size="icon"
+                                  disabled={isRowBusy}
+                                  title="Modifica operatore"
+                                  onClick={() => handleOpenDialog(op)}
+                                >
+                                  <Edit className="h-4 w-4" />
+                                  <span className="sr-only">Modifica</span>
+                                </Button>
+
+                                <AlertDialog>
+                                  <AlertDialogTrigger asChild>
+                                    <Button
+                                      variant="outline"
+                                      size="icon"
+                                      disabled={isRowBusy}
+                                      title="Dismetti operatore (conserva storico)"
+                                      className="border-amber-500/40 text-amber-600 hover:bg-amber-500/10 hover:text-amber-700"
+                                    >
+                                      {isRowBusy ? (
+                                        <Loader2 className="h-4 w-4 animate-spin" />
+                                      ) : (
+                                        <Archive className="h-4 w-4" />
+                                      )}
+                                      <span className="sr-only">Dismetti</span>
+                                    </Button>
+                                  </AlertDialogTrigger>
+                                  <AlertDialogContent>
+                                    <AlertDialogHeader>
+                                      <AlertDialogTitle>Dismettere l&apos;operatore {op.nome}?</AlertDialogTitle>
+                                      <AlertDialogDescription>
+                                        L&apos;operatore non potrà più accedere e sparirà dalle viste operative, ma tutto il suo storico timbrature e report resterà intatto.
+                                      </AlertDialogDescription>
+                                    </AlertDialogHeader>
+                                    <AlertDialogFooter>
+                                      <AlertDialogCancel>Annulla</AlertDialogCancel>
+                                      <AlertDialogAction
+                                        onClick={() => handleToggleArchive(op.id, true)}
+                                        className="bg-amber-600 text-white hover:bg-amber-700"
+                                      >
+                                        Conferma Dismissione
+                                      </AlertDialogAction>
+                                    </AlertDialogFooter>
+                                  </AlertDialogContent>
+                                </AlertDialog>
+
+                                {op.isReal === false && (
+                                  <AlertDialog>
+                                    <AlertDialogTrigger asChild>
+                                      <Button
+                                        variant="destructive"
+                                        size="icon"
+                                        disabled={isRowBusy}
+                                        title="Elimina profilo di test"
+                                      >
+                                        <Trash2 className="h-4 w-4" />
+                                        <span className="sr-only">Elimina</span>
+                                      </Button>
+                                    </AlertDialogTrigger>
+                                    <AlertDialogContent>
+                                      <AlertDialogHeader>
+                                        <AlertDialogTitle>Eliminare il profilo test {op.nome}?</AlertDialogTitle>
+                                        <AlertDialogDescription>
+                                          Questa azione non può essere annullata. Il profilo di sviluppo/test verrà eliminato definitivamente.
+                                        </AlertDialogDescription>
+                                      </AlertDialogHeader>
+                                      <AlertDialogFooter>
+                                        <AlertDialogCancel>Annulla</AlertDialogCancel>
+                                        <AlertDialogAction onClick={() => handleDelete(op.id)}>
+                                          Elimina
+                                        </AlertDialogAction>
+                                      </AlertDialogFooter>
+                                    </AlertDialogContent>
+                                  </AlertDialog>
+                                )}
+                              </>
+                            ) : (
+                              <>
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  disabled={isRowBusy}
+                                  className="border-emerald-500/40 text-emerald-600 hover:bg-emerald-500/10 hover:text-emerald-700"
+                                  onClick={() => handleToggleArchive(op.id, false)}
+                                >
+                                  {isRowBusy ? (
+                                    <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                                  ) : (
+                                    <RotateCcw className="mr-1.5 h-3.5 w-3.5" />
+                                  )}
+                                  Riattiva
+                                </Button>
+
+                                <AlertDialog
+                                  open={confirmPermanentDeleteId === op.id}
+                                  onOpenChange={(isOpen) => {
+                                    if (isOpen) {
+                                      setConfirmPermanentDeleteId(op.id);
+                                      setConfirmPermanentChecked(false);
+                                    } else {
+                                      setConfirmPermanentDeleteId(null);
+                                      setConfirmPermanentChecked(false);
+                                    }
+                                  }}
+                                >
+                                  <AlertDialogTrigger asChild>
+                                    <Button
+                                      variant="ghost"
+                                      size="icon"
+                                      disabled={isRowBusy}
+                                      title="Elimina definitivamente (doppia conferma)"
+                                      className="text-muted-foreground hover:text-destructive hover:bg-destructive/10"
+                                    >
+                                      <Trash2 className="h-4 w-4" />
+                                      <span className="sr-only">Elimina definitivamente</span>
+                                    </Button>
+                                  </AlertDialogTrigger>
+                                  <AlertDialogContent>
+                                    <AlertDialogHeader>
+                                      <AlertDialogTitle>Eliminazione definitiva di {op.nome}</AlertDialogTitle>
+                                      <AlertDialogDescription>
+                                        Operazione irreversibile: eliminando il documento operatore i vecchi report potrebbero mostrare &quot;Sconosciuto&quot; al posto del nome. Se vuoi solo impedirne l&apos;accesso, lascialo nei Dismessi.
+                                      </AlertDialogDescription>
+                                    </AlertDialogHeader>
+                                    <label className="flex items-start gap-2.5 rounded-md border border-destructive/30 bg-destructive/5 p-3 text-xs cursor-pointer select-none">
+                                      <Checkbox
+                                        checked={confirmPermanentChecked}
+                                        onCheckedChange={(checked) => setConfirmPermanentChecked(Boolean(checked))}
+                                        className="mt-0.5"
+                                      />
+                                      <span>
+                                        Confermo di voler eliminare definitivamente l&apos;account <strong>{op.nome}</strong> e di aver compreso che l&apos;azione è irreversibile.
+                                      </span>
+                                    </label>
+                                    <AlertDialogFooter>
+                                      <AlertDialogCancel>Annulla</AlertDialogCancel>
+                                      <AlertDialogAction
+                                        disabled={!confirmPermanentChecked || isRowBusy}
+                                        onClick={() => handleDelete(op.id)}
+                                        className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+                                      >
+                                        Elimina Definitivamente
+                                      </AlertDialogAction>
+                                    </AlertDialogFooter>
+                                  </AlertDialogContent>
+                                </AlertDialog>
+                              </>
+                            )}
+                          </div>
                         </TableCell>
                       </TableRow>
                     );
@@ -454,7 +672,9 @@ export default function OperatorManagementClientPage({
                 ) : (
                   <TableRow>
                     <TableCell colSpan={9} className="text-center h-24">
-                      Nessun operatore trovato.
+                      {viewFilter === 'active'
+                        ? 'Nessun operatore operativo trovato.'
+                        : 'Nessun operatore dismesso in archivio.'}
                     </TableCell>
                   </TableRow>
                 )}

@@ -1,15 +1,62 @@
 'use server';
 
 import { revalidatePath } from 'next/cache';
-import { adminDb } from '@/lib/firebase-admin';
+import { adminAuth, adminDb } from '@/lib/firebase-admin';
 import { type Operator, type Department } from '@/types';
 import { ensureAdmin } from '@/lib/server-auth';
-import { assertCanManageOperatorTarget } from '@/lib/server-auth-guards';
+import {
+  assertCanManageOperatorTarget,
+  assertCanArchiveOperator,
+  assertCanDeleteOperator,
+} from '@/lib/server-auth-guards';
 import {
   operatorFormSchema,
   findDuplicateOperatorConflict,
   type OperatorFormValues,
 } from '@/lib/operator-validation-utils';
+
+async function hasOpenMaterialSessionsForOperator(
+  operatorDocId: string,
+  operatorUid?: string | null
+): Promise<boolean> {
+  const identityIds = Array.from(
+    new Set([operatorDocId, operatorUid].filter(Boolean) as string[])
+  );
+  if (identityIds.length === 0) return false;
+
+  const openSessionsSnap = await adminDb
+    .collection('materialSessions')
+    .where('status', '==', 'open')
+    .get();
+
+  return openSessionsSnap.docs.some((doc) =>
+    identityIds.includes(String(doc.data()?.operatorId || '').trim())
+  );
+}
+
+async function syncFirebaseAuthDisabledState(
+  target: Partial<Operator>,
+  disabled: boolean
+): Promise<void> {
+  let authUid: string | null = target.uid ? String(target.uid).trim() : null;
+  try {
+    if (!authUid && target.email) {
+      const userRecord = await adminAuth.getUserByEmail(target.email.trim().toLowerCase());
+      authUid = userRecord.uid;
+    }
+    if (!authUid) return;
+
+    await adminAuth.updateUser(authUid, { disabled });
+    if (disabled) {
+      await adminAuth.revokeRefreshTokens(authUid);
+    }
+  } catch (authError) {
+    console.warn(
+      `Avviso sincronizzazione Firebase Auth (disabled=${disabled}) per operatore ${target.id || target.email}:`,
+      authError
+    );
+  }
+}
 
 export async function getOperators(): Promise<Operator[]> {
   const operatorSnapshot = await adminDb.collection('operators').get();
@@ -94,7 +141,7 @@ export async function saveOperator(
     if (id) {
       await adminDb.collection('operators').doc(id).set(dataToSave, { merge: true });
       revalidatePath('/admin/operator-management');
-      revalidatePath('/admin/attendance-calendar');
+      revalidatePath('/admin/reports');
       return { success: true, message: 'Operatore aggiornato con successo.' };
     } else {
       const newId = `op-${Date.now()}`;
@@ -103,10 +150,12 @@ export async function saveOperator(
         ...dataToSave,
         stato: 'inattivo',
         privacySigned: false,
+        isArchived: false,
+        archivedAt: null,
       } as Operator;
       await adminDb.collection('operators').doc(newId).set(newOperator);
       revalidatePath('/admin/operator-management');
-      revalidatePath('/admin/attendance-calendar');
+      revalidatePath('/admin/reports');
       return { success: true, message: 'Operatore aggiunto con successo.' };
     }
   } catch (error: any) {
@@ -118,55 +167,110 @@ export async function saveOperator(
   }
 }
 
+export async function setOperatorArchivedStatus(
+  id: string,
+  archived: boolean
+): Promise<{ success: boolean; message: string }> {
+  try {
+    const actor = await ensureAdmin();
+    const targetRef = adminDb.collection('operators').doc(id);
+    const targetSnap = await targetRef.get();
+    if (!targetSnap.exists) {
+      return { success: false, message: 'Operatore non trovato.' };
+    }
+
+    const targetData = { ...targetSnap.data(), id: targetSnap.id } as Operator;
+
+    assertCanArchiveOperator({
+      actor,
+      targetId: id,
+      target: targetData,
+      archived,
+    });
+
+    if (archived) {
+      const hasOpenSession = await hasOpenMaterialSessionsForOperator(id, targetData.uid);
+      if (hasOpenSession) {
+        return {
+          success: false,
+          message:
+            "Impossibile dismettere: l'operatore ha sessioni materiale aperte. Chiudile prima dalle Sessioni Globali.",
+        };
+      }
+
+      await targetRef.update({
+        isArchived: true,
+        archivedAt: new Date().toISOString(),
+        stato: 'inattivo',
+        activeJobId: null,
+        activeJobDocId: null,
+        activePhaseName: null,
+        activeSessionStart: null,
+        syncPulse: Date.now(),
+      });
+
+      await syncFirebaseAuthDisabledState(targetData, true);
+
+      revalidatePath('/admin/operator-management');
+      revalidatePath('/admin/reports');
+      revalidatePath('/admin/privacy-management');
+      revalidatePath('/admin/production-console');
+      return {
+        success: true,
+        message: 'Operatore dismesso. Accesso bloccato e dati storici conservati integralmente.',
+      };
+    }
+
+    await targetRef.update({
+      isArchived: false,
+      archivedAt: null,
+    });
+
+    await syncFirebaseAuthDisabledState(targetData, false);
+
+    revalidatePath('/admin/operator-management');
+    revalidatePath('/admin/reports');
+    revalidatePath('/admin/privacy-management');
+    revalidatePath('/admin/production-console');
+    return { success: true, message: 'Operatore riattivato con successo.' };
+  } catch (error: any) {
+    console.error('Error updating operator archive status:', error);
+    return {
+      success: false,
+      message: error?.message || "Errore durante l'aggiornamento dello stato dell'operatore.",
+    };
+  }
+}
+
 export async function deleteOperator(id: string): Promise<{ success: boolean; message: string }> {
   try {
     const actor = await ensureAdmin();
     const targetRef = adminDb.collection('operators').doc(id);
     const targetSnap = await targetRef.get();
-    const targetData = targetSnap.exists ? (targetSnap.data() as Operator) : undefined;
+    if (!targetSnap.exists) {
+      return { success: false, message: 'Operatore non trovato.' };
+    }
+    const targetData = { ...targetSnap.data(), id: targetSnap.id } as Operator;
 
-    assertCanManageOperatorTarget(actor, {
-      action: 'delete',
-      targetExistingRole: targetData?.role,
+    assertCanDeleteOperator({
+      actor,
+      targetId: id,
+      target: targetData,
     });
 
-    if (actor.id === id || (actor.uid && targetData?.uid && actor.uid === targetData.uid)) {
-      return {
-        success: false,
-        message: 'Operazione negata: non puoi eliminare il tuo stesso account.',
-      };
-    }
-
-    if (targetData && (targetData.stato === 'attivo' || Boolean(targetData.activePhaseName))) {
+    const hasOpenSession = await hasOpenMaterialSessionsForOperator(id, targetData.uid);
+    if (hasOpenSession) {
       return {
         success: false,
         message:
-          "Impossibile eliminare: l'operatore ha una timbratura attiva. Mettilo prima in pausa dalla Torre di Controllo.",
+          "Impossibile eliminare: l'operatore ha sessioni materiale aperte. Chiudile prima di procedere.",
       };
-    }
-
-    const identityIds = Array.from(new Set([id, targetData?.uid].filter(Boolean) as string[]));
-    if (identityIds.length > 0) {
-      const openSessionsSnap = await adminDb
-        .collection('materialSessions')
-        .where('status', '==', 'open')
-        .get();
-      const hasOpenSession = openSessionsSnap.docs.some((doc) =>
-        identityIds.includes(String(doc.data()?.operatorId || '').trim())
-      );
-      if (hasOpenSession) {
-        return {
-          success: false,
-          message:
-            "Impossibile eliminare: l'operatore ha sessioni materiale aperte. Chiudile prima di procedere.",
-        };
-      }
     }
 
     await targetRef.delete();
     revalidatePath('/admin/operator-management');
-    revalidatePath('/admin/attendance-calendar');
-    return { success: true, message: 'Operatore eliminato con successo.' };
+    revalidatePath('/admin/reports');
+    return { success: true, message: 'Operatore eliminato definitivamente.' };
   } catch (error: any) {
     console.error('Error deleting operator:', error);
     return {

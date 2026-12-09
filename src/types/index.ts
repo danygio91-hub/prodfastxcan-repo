@@ -215,6 +215,8 @@ export interface Operator {
   skills?: OperatorSkill[];
   canManageMaterialSessions?: boolean;
   canManagePackingList?: boolean;
+  isArchived?: boolean;
+  archivedAt?: string | null;
 }
 
 export interface OperatorAssignment {

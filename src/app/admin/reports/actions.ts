@@ -141,6 +141,7 @@ export async function getOperatorsReport(targetDateString?: string) {
         return {
             id: op.id,
             name: op.nome,
+            isArchived: Boolean(op.isArchived),
             department: op.role === 'supervisor' ? 'Officina' : (Array.isArray(op.reparto) ? op.reparto.join(', ') : (op.reparto || 'N/D')),
             status: op.stato || 'inattivo',
             timeToday: formatDuration(getTimeInInterval(todayInterval)),

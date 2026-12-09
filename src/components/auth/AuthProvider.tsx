@@ -11,6 +11,7 @@ import { collection, query, where, getDocs, doc, setDoc, updateDoc, onSnapshot, 
 import { logout as firebaseLogout } from '@/lib/auth';
 import { withNetworkRetry, emitNetworkStatus, handleFirestoreListenerError } from '@/lib/network-resilience';
 import { clearStoragePreservingDevicePrefs } from '@/lib/qr-scanner-utils';
+import { toast } from '@/hooks/use-toast';
 
 const ACTIVE_MATERIAL_SESSION_KEY_PREFIX = 'prodtime_tracker_active_material_sessions_';
 const LAST_LOGIN_TIMESTAMP_KEY = 'last_login_timestamp';
@@ -58,18 +59,22 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const q_uid = query(collection(db, "operators"), where("uid", "==", firebaseUser.uid));
     const uidSnapshot = await getDocs(q_uid);
     if (!uidSnapshot.empty) {
-      return { ...uidSnapshot.docs[0].data(), id: uidSnapshot.docs[0].id } as Operator;
+      const candidates = uidSnapshot.docs.map((d) => ({ ...d.data(), id: d.id } as Operator));
+      return candidates.find((c) => c.isArchived !== true) ?? candidates[0];
     }
 
     // Strategy 2: Find by Email (for first login or if UID is missing)
     if (firebaseUser.email) {
-      const q_email = query(collection(db, "operators"), where("email", "==", firebaseUser.email));
+      const q_email = query(collection(db, "operators"), where("email", "==", firebaseUser.email.trim().toLowerCase()));
       const emailSnapshot = await getDocs(q_email);
       if (!emailSnapshot.empty) {
-        const operatorDoc = emailSnapshot.docs[0];
-        // Link the UID to the profile for future logins
-        await setDoc(operatorDoc.ref, { uid: firebaseUser.uid }, { merge: true });
-        return { ...operatorDoc.data(), uid: firebaseUser.uid, id: operatorDoc.id } as Operator;
+        const activeDoc = emailSnapshot.docs.find((d) => d.data()?.isArchived !== true) ?? emailSnapshot.docs[0];
+        const data = activeDoc.data() as Operator;
+        if (data.isArchived !== true) {
+          // Link the UID to the profile for future logins
+          await setDoc(activeDoc.ref, { uid: firebaseUser.uid }, { merge: true });
+        }
+        return { ...data, uid: data.isArchived ? data.uid : firebaseUser.uid, id: activeDoc.id } as Operator;
       }
     }
     
@@ -195,6 +200,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         }
 
         if (operatorProfile) {
+          if (operatorProfile.isArchived === true) {
+            toast({
+              variant: 'destructive',
+              title: 'Account dismesso',
+              description: "Account dismesso: contatta l'amministrazione.",
+            });
+            await fullLogout();
+            setLoading(false);
+            return;
+          }
+
           // Set user and operator state immediately to prevent race conditions
           setUser(firebaseUser);
           setOperator(operatorProfile);
@@ -206,6 +222,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             emitNetworkStatus({ reconnecting: false });
             if (docSnap.exists()) {
                 const updatedOperator = { ...docSnap.data(), id: docSnap.id } as Operator;
+                if (updatedOperator.isArchived === true) {
+                  toast({
+                    variant: 'destructive',
+                    title: 'Account dismesso',
+                    description: "Il tuo account è stato dismesso dall'amministrazione. Sessione terminata.",
+                  });
+                  void fullLogout();
+                  return;
+                }
                 setOperator(updatedOperator);
                 storeOperator(updatedOperator);
             } else {

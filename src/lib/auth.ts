@@ -29,14 +29,26 @@ export async function login(username: string, password_used: string): Promise<vo
     const lowerCaseUsername = username.trim().toLowerCase();
 
     // Find operator by normalized name first to get their full email
-    const q = query(collection(db, "operators"), where("nome_normalized", "==", lowerCaseUsername));
-    const querySnapshot = await getDocs(q);
+    let querySnapshot = await getDocs(
+      query(collection(db, "operators"), where("nome_normalized", "==", lowerCaseUsername))
+    );
+
+    if (querySnapshot.empty && lowerCaseUsername.includes('@')) {
+      querySnapshot = await getDocs(
+        query(collection(db, "operators"), where("email", "==", lowerCaseUsername))
+      );
+    }
 
     if (querySnapshot.empty) {
         throw new Error("Nome utente non trovato.");
     }
 
-    const operatorData = querySnapshot.docs[0].data() as Operator;
+    const candidates = querySnapshot.docs.map((d) => ({ ...d.data(), id: d.id } as Operator));
+    const operatorData = candidates.find((c) => c.isArchived !== true) ?? candidates[0];
+
+    if (operatorData.isArchived === true) {
+        throw new Error("Account dismesso: contatta l'amministrazione.");
+    }
 
     if (!operatorData.email) {
         throw new Error("Profilo operatore incompleto, email mancante. Contattare l'amministratore.");

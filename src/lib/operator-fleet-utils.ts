@@ -177,6 +177,7 @@ export function operatorMatchesDepartmentFilter(
 
 /**
  * Filtra e ordina gli operatori per la Torre di Controllo:
+ * - Esclude sempre gli operatori dismessi (`isArchived === true`)
  * - Esclude di default `role !== 'operator'` e `isReal === false`
  * - Ordine di priorità: CRITICAL -> RUNNING (più vecchi prima) -> PAUSED -> INACTIVE -> alfabetico
  */
@@ -197,6 +198,8 @@ export function filterAndSortFleetOperators(
   const items: FleetOperatorItem[] = [];
 
   for (const op of operators || []) {
+    if (op.isArchived === true) continue;
+
     if (!includeAdminAndTest) {
       if (op.role !== 'operator') continue;
       if (op.isReal === false) continue;

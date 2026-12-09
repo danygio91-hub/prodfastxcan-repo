@@ -184,5 +184,41 @@ describe('operator-fleet-utils', () => {
     const startedYesterday = new Date(2026, 11, 8, 10, 15, 0, 0).toISOString();
     expect(getDefaultForcedCloseLocalInput(startedYesterday, now)).toBe('2026-12-08T17:30');
   });
+
+  it('esclude sempre gli operatori dismessi (isArchived: true) dalla Flotta Operatori anche con includeAdminAndTest: true (FASE 131)', () => {
+    const now = new Date(2026, 11, 9, 12, 0, 0, 0);
+    const activeOp = makeOp({ id: 'op-active', nome: 'Giulia', stato: 'inattivo' });
+    const archivedOp = makeOp({
+      id: 'op-arch',
+      nome: 'Ex Operatore',
+      stato: 'attivo',
+      activePhaseName: 'Taglio',
+      isArchived: true,
+      archivedAt: '2026-12-01T10:00:00.000Z',
+    });
+    const archivedAdmin = makeOp({
+      id: 'adm-arch',
+      nome: 'Ex Admin',
+      role: 'admin',
+      isArchived: true,
+    });
+    const activeTest = makeOp({
+      id: 'test-active',
+      nome: 'Tester',
+      isReal: false,
+    });
+
+    const defaultList = filterAndSortFleetOperators(
+      [activeOp, archivedOp, archivedAdmin, activeTest],
+      { now }
+    );
+    expect(defaultList.map((i) => i.operator.id)).toEqual(['op-active']);
+
+    const fullList = filterAndSortFleetOperators(
+      [activeOp, archivedOp, archivedAdmin, activeTest],
+      { includeAdminAndTest: true, now }
+    );
+    expect(fullList.map((i) => i.operator.id)).toEqual(['op-active', 'test-active']);
+  });
 });
 

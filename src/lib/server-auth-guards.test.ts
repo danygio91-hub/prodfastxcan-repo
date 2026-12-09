@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
 import type { PhaseTypeConfig } from '@/lib/phase-utils';
 import {
   assertAdminOrSupervisor,
@@ -6,6 +6,8 @@ import {
   assertCanAccessInventory,
   assertCanAccessManualWithdrawal,
   assertCanAccessMaterialLoading,
+  assertCanArchiveOperator,
+  assertCanDeleteOperator,
   assertCanFastForwardToFinishing,
   assertCanManageMaterialSession,
   assertCanManageOperatorTarget,
@@ -14,6 +16,55 @@ import {
   assertStrictAdmin,
   type VerifiedOperatorProfile,
 } from '@/lib/server-auth-guards';
+
+const { mockedState } = vi.hoisted(() => ({
+  mockedState: {
+    sessionCookieValue: 'valid-session-cookie',
+    verifiedUid: 'uid-archived-op',
+    operatorDocs: [] as Array<{ id: string; data: Record<string, any> }>,
+  },
+}));
+
+vi.mock('next/headers', () => ({
+  cookies: () => ({
+    get: (name: string) =>
+      name === 'session' && mockedState.sessionCookieValue
+        ? { value: mockedState.sessionCookieValue }
+        : undefined,
+  }),
+}));
+
+vi.mock('@/lib/firebase-admin', () => ({
+  adminAuth: {
+    verifySessionCookie: vi.fn(async () => ({ uid: mockedState.verifiedUid })),
+  },
+  adminDb: {
+    collection: () => ({
+      where: (_field: string, _op: string, val: string) => ({
+        get: async () => {
+          const matches = mockedState.operatorDocs.filter((d) => d.data.uid === val);
+          return {
+            empty: matches.length === 0,
+            docs: matches.map((m) => ({
+              id: m.id,
+              data: () => m.data,
+            })),
+          };
+        },
+      }),
+      doc: (id: string) => ({
+        get: async () => {
+          const found = mockedState.operatorDocs.find((d) => d.id === id);
+          return {
+            exists: Boolean(found),
+            id,
+            data: () => found?.data,
+          };
+        },
+      }),
+    }),
+  },
+}));
 
 const PHASE_TYPES: PhaseTypeConfig[] = [
   { id: 'preparation', label: 'Preparazione', isExternalRouting: false, isTerminal: false, macroArea: 'PREPARAZIONE' },
@@ -230,6 +281,122 @@ describe('server-auth-guards (FASE 127)', () => {
 
     expect(() => assertCanAccessMaterialLoading(BASE_OPERATOR)).toThrow(/Magazzino/i);
     expect(() => assertCanAccessMaterialLoading(MAG_OPERATOR)).not.toThrow();
+  });
+});
+
+describe('server-auth-guards & server-auth isArchived (FASE 131)', () => {
+  beforeEach(() => {
+    mockedState.sessionCookieValue = 'valid-session-cookie';
+    mockedState.verifiedUid = 'uid-archived-op';
+    mockedState.operatorDocs = [];
+  });
+
+  it('7) Rifiuta profili con isArchived: true su assert* e su requireAuthenticatedOperator / ensureAdmin / ensureStrictAdmin', async () => {
+    const archivedOperator: VerifiedOperatorProfile = {
+      ...BASE_OPERATOR,
+      isArchived: true,
+    };
+    const archivedAdmin: VerifiedOperatorProfile = {
+      ...ADMIN_USER,
+      isArchived: true,
+    };
+
+    expect(() => assertAuthenticatedOperator(archivedOperator)).toThrow(/Account dismesso/i);
+    expect(() => assertAdminOrSupervisor(archivedAdmin)).toThrow(/Account dismesso/i);
+    expect(() => assertStrictAdmin(archivedAdmin)).toThrow(/Account dismesso/i);
+
+    const serverAuth = await import('@/lib/server-auth');
+
+    mockedState.operatorDocs = [
+      {
+        id: 'op-arch-1',
+        data: { uid: 'uid-archived-op', role: 'admin', nome: 'Ex Admin', isArchived: true },
+      },
+    ];
+
+    await expect(serverAuth.requireAuthenticatedOperator()).rejects.toThrow(/Account dismesso/i);
+    await expect(serverAuth.ensureAdmin()).rejects.toThrow(/Account dismesso/i);
+    await expect(serverAuth.ensureStrictAdmin()).rejects.toThrow(/Account dismesso/i);
+  });
+
+  it('8) Blocca auto-dismissione, dismissione con timer attivo ed eliminazione diretta di operatori reali', () => {
+    // Auto-dismissione bloccata (sia per id che per uid)
+    expect(() =>
+      assertCanArchiveOperator({
+        actor: ADMIN_USER,
+        targetId: 'adm-1',
+        target: ADMIN_USER,
+        archived: true,
+      })
+    ).toThrow(/tuo stesso account/i);
+
+    expect(() =>
+      assertCanArchiveOperator({
+        actor: ADMIN_USER,
+        targetId: 'other-doc-id',
+        target: { ...BASE_OPERATOR, id: 'other-doc-id', uid: ADMIN_USER.uid },
+        archived: true,
+      })
+    ).toThrow(/tuo stesso account/i);
+
+    // Operatore con timbratura attiva -> dismissione bloccata
+    expect(() =>
+      assertCanArchiveOperator({
+        actor: ADMIN_USER,
+        targetId: 'op-1',
+        target: {
+          ...BASE_OPERATOR,
+          stato: 'attivo',
+          activeJobId: '964/PF',
+          activePhaseName: 'Cablaggio',
+        },
+        archived: true,
+      })
+    ).toThrow(/timbratura attiva/i);
+
+    // Operatore inattivo o in pausa (nessun timer aperto) -> dismissione e riattivazione consentite
+    expect(() =>
+      assertCanArchiveOperator({
+        actor: ADMIN_USER,
+        targetId: 'op-1',
+        target: { ...BASE_OPERATOR, stato: 'inattivo' },
+        archived: true,
+      })
+    ).not.toThrow();
+
+    expect(() =>
+      assertCanArchiveOperator({
+        actor: ADMIN_USER,
+        targetId: 'op-1',
+        target: { ...BASE_OPERATOR, isArchived: true },
+        archived: false,
+      })
+    ).not.toThrow();
+
+    // Eliminazione diretta su profilo reale non dismesso bloccata; consentita su test o già dismesso
+    expect(() =>
+      assertCanDeleteOperator({
+        actor: ADMIN_USER,
+        targetId: 'op-1',
+        target: { ...BASE_OPERATOR, isReal: true, isArchived: false },
+      })
+    ).toThrow(/Dismetti/i);
+
+    expect(() =>
+      assertCanDeleteOperator({
+        actor: ADMIN_USER,
+        targetId: 'op-1',
+        target: { ...BASE_OPERATOR, isReal: true, isArchived: true },
+      })
+    ).not.toThrow();
+
+    expect(() =>
+      assertCanDeleteOperator({
+        actor: ADMIN_USER,
+        targetId: 'op-test',
+        target: { ...BASE_OPERATOR, id: 'op-test', isReal: false },
+      })
+    ).not.toThrow();
   });
 });
 

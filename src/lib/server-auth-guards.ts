@@ -1,4 +1,5 @@
 import type { JobPhase, Operator } from '@/types';
+import { isOperatorTimerRunning } from './operator-fleet-utils';
 import { isExternalPhase, type PhaseTypeConfig } from './phase-utils';
 import {
   canAccessInventory,
@@ -23,6 +24,9 @@ export function assertAuthenticatedOperator(
 ): asserts operator is VerifiedOperatorProfile {
   if (!operator || !operator.id) {
     throw new Error('Accesso Negato: Sessione non valida o utente non autenticato.');
+  }
+  if (operator.isArchived === true) {
+    throw new Error("Account dismesso: contatta l'amministrazione.");
   }
 }
 
@@ -178,5 +182,71 @@ export function assertCanManageOperatorTarget(
         'Operazione negata: un supervisore non può modificare o eliminare un account Admin o Supervisore.'
       );
     }
+  }
+}
+
+/**
+ * Validazione pura per dismissione / riattivazione non distruttiva di un operatore.
+ */
+export function assertCanArchiveOperator(params: {
+  actor: OperatorPermissionSubject;
+  targetId: string;
+  target: Partial<Operator> | null | undefined;
+  archived: boolean;
+}): void {
+  const { actor, targetId, target, archived } = params;
+
+  assertCanManageOperatorTarget(actor, {
+    action: 'delete',
+    targetExistingRole: target?.role,
+  });
+
+  if (!target) {
+    throw new Error('Operatore non trovato.');
+  }
+
+  if (archived) {
+    if (actor && (actor.id === targetId || (actor.uid && target.uid && actor.uid === target.uid))) {
+      throw new Error('Operazione negata: non puoi dismettere il tuo stesso account.');
+    }
+
+    if (isOperatorTimerRunning(target)) {
+      throw new Error(
+        "Impossibile dismettere: l'operatore ha una timbratura attiva. Mettilo prima in pausa dalla Torre di Controllo."
+      );
+    }
+  }
+}
+
+/**
+ * Validazione pura per eliminazione definitiva:
+ * consentita solo per profili non reali (`isReal === false`) oppure già dismessi (`isArchived === true`).
+ */
+export function assertCanDeleteOperator(params: {
+  actor: OperatorPermissionSubject;
+  targetId: string;
+  target: Partial<Operator> | null | undefined;
+}): void {
+  const { actor, targetId, target } = params;
+
+  assertCanManageOperatorTarget(actor, {
+    action: 'delete',
+    targetExistingRole: target?.role,
+  });
+
+  if (actor && (actor.id === targetId || (actor.uid && target?.uid && actor.uid === target.uid))) {
+    throw new Error('Operazione negata: non puoi eliminare il tuo stesso account.');
+  }
+
+  if (target && target.isReal !== false && target.isArchived !== true) {
+    throw new Error(
+      "Operazione bloccata: per gli operatori reali utilizza prima 'Dismetti' per conservare intatti tutti gli storici di timbrature e report."
+    );
+  }
+
+  if (target && (isOperatorTimerRunning(target) || target.stato === 'attivo')) {
+    throw new Error(
+      "Impossibile eliminare: l'operatore ha una timbratura attiva. Mettilo prima in pausa dalla Torre di Controllo."
+    );
   }
 }

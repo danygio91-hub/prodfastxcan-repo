@@ -68,9 +68,14 @@ export default function OperatorReportDetailPage({ params }: { params: { operato
           </Button>
 
           <header>
-            <h1 className="text-3xl font-bold font-headline tracking-tight flex items-center gap-3">
+            <h1 className="text-3xl font-bold font-headline tracking-tight flex items-center gap-3 flex-wrap">
               <User className="h-8 w-8 text-primary" />
               Dettaglio Operatore: {report.operator.nome}
+              {report.operator.isArchived && (
+                <span className="text-xs font-semibold px-2 py-0.5 rounded-full border border-muted-foreground/40 text-muted-foreground">
+                  Dismesso
+                </span>
+              )}
             </h1>
             <p className="text-muted-foreground">Report dettagliato delle attività e delle ore di lavoro.</p>
           </header>
