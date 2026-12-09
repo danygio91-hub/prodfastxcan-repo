@@ -76,7 +76,8 @@ export interface WeeklyCapacityDrawerProps {
   departments?: Department[];
   capacitiesByBucket: Record<string, DayCapacityConfigData>;
   openLoadByDepartment: Record<string, number>;
-  highlightedDept?: ProductionDepartmentCode | null;
+  magLoadBreakdown?: { prepHours: number; finishingHours: number };
+  highlightedDept?: ProductionDepartmentCode | 'MAG' | null;
   onCapacitiesUpdated: (updatedBuckets: Record<string, DayCapacityConfigData>) => void;
 }
 
@@ -100,6 +101,7 @@ export function WeeklyCapacityDrawer({
   departments = [],
   capacitiesByBucket,
   openLoadByDepartment,
+  magLoadBreakdown,
   highlightedDept = null,
   onCapacitiesUpdated,
 }: WeeklyCapacityDrawerProps) {
@@ -119,14 +121,27 @@ export function WeeklyCapacityDrawer({
     });
   }, [departments]);
 
+  const magDeptInfo = useMemo(() => {
+    const matched = departments.find((d) => (d.code || '').toUpperCase().trim() === 'MAG');
+    return {
+      code: 'MAG' as const,
+      name: matched?.name || 'Magazzino (Logistica & Finitura)',
+    };
+  }, [departments]);
+
+  const allTrackedDeptCodes = useMemo(
+    () => [...productionDepts.map((d) => d.code), 'MAG'],
+    [productionDepts]
+  );
+
   const buildDraftFromStore = useCallback((): Record<string, DayCapacityConfigData> => {
     const draft: Record<string, DayCapacityConfigData> = {};
-    productionDepts.forEach(({ code }) => {
+    allTrackedDeptCodes.forEach((code) => {
       const key = `${code}_${year}_W${week}`;
       draft[code] = sanitizeCapacityConfig(capacitiesByBucket[key] || EMPTY_CAPACITY_BUCKET);
     });
     return draft;
-  }, [productionDepts, year, week, capacitiesByBucket]);
+  }, [allTrackedDeptCodes, year, week, capacitiesByBucket]);
 
   const [draftByDept, setDraftByDept] = useState<Record<string, DayCapacityConfigData>>(() =>
     buildDraftFromStore()
@@ -145,13 +160,13 @@ export function WeeklyCapacityDrawer({
 
   // Sincronizza il draft all'apertura, al cambio settimana oppure quando arrivano dati freschi da Firestore (se non sporco)
   const storeWeekFingerprint = useMemo(() => {
-    return productionDepts
-      .map(({ code }) => {
+    return allTrackedDeptCodes
+      .map((code) => {
         const cap = capacitiesByBucket[`${code}_${year}_W${week}`] || EMPTY_CAPACITY_BUCKET;
         return `${code}:${cap.L},${cap.M},${cap.Me},${cap.G},${cap.V},${cap.overtime}`;
       })
       .join('|');
-  }, [productionDepts, capacitiesByBucket, year, week]);
+  }, [allTrackedDeptCodes, capacitiesByBucket, year, week]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -183,7 +198,7 @@ export function WeeklyCapacityDrawer({
     [year, week]
   );
 
-  // Calcolo anteprima live per ogni reparto + riga Aggregato Aziendale
+  // Calcolo anteprima live per ogni reparto produttivo + riga Aggregato Aziendale (esclusivamente CP + CG + BF)
   const preview = useMemo(() => {
     const rows = productionDepts.map(({ code, name }) => ({
       dept: code,
@@ -197,6 +212,22 @@ export function WeeklyCapacityDrawer({
       { targetYear: year, targetWeek: week }
     );
   }, [productionDepts, draftByDept, openLoadByDepartment, year, week]);
+
+  // Calcolo live separato per la riga MAG (Logistica & Finitura)
+  const magPreview = useMemo(() => {
+    return computeDepartmentAndAggregatePreview(
+      [
+        {
+          dept: 'MAG',
+          label: magDeptInfo.name,
+          config: draftByDept['MAG'] || EMPTY_CAPACITY_BUCKET,
+        },
+      ],
+      openLoadByDepartment,
+      HOURS_PER_WORKER_DAY,
+      { targetYear: year, targetWeek: week }
+    ).departments[0];
+  }, [magDeptInfo.name, draftByDept, openLoadByDepartment, year, week]);
 
   const lastWeekOfYear = useMemo(() => getIsoWeeksInYear(year), [year]);
   const remainingWeeks = useMemo(() => getRemainingIsoWeeksInYear(week, year), [week, year]);
@@ -677,6 +708,139 @@ export function WeeklyCapacityDrawer({
                       </td>
                       <td className="py-3 px-1.5 text-center text-[10px] text-slate-400">—</td>
                     </tr>
+
+                    {/* SEPARATORE LOGISTICA & FINITURA MAG */}
+                    <tr className="bg-purple-500/10 border-t-2 border-purple-500/30">
+                      <td colSpan={12} className="py-1.5 px-3 text-[10px] font-bold uppercase tracking-wider text-purple-700 dark:text-purple-300">
+                        Reparto Separato — Logistica &amp; Finitura (non incluso nell&apos;Aggregato CP+CG+BF)
+                      </td>
+                    </tr>
+
+                    {/* RIGA DEDICATA MAG */}
+                    {magPreview && (
+                      <tr
+                        className={cn(
+                          'transition-colors hover:bg-purple-500/10 bg-purple-500/5',
+                          highlightedDept === 'MAG' && 'bg-purple-500/15 ring-1 ring-inset ring-purple-500/50'
+                        )}
+                      >
+                        <td className="py-2.5 px-3">
+                          <div className="flex items-center gap-2">
+                            <Badge
+                              variant={highlightedDept === 'MAG' ? 'default' : 'outline'}
+                              className={cn(
+                                'font-mono font-bold text-xs px-1.5 py-0',
+                                highlightedDept === 'MAG'
+                                  ? 'bg-purple-600 text-white border-purple-600'
+                                  : 'border-purple-500/40 text-purple-700 dark:text-purple-300 bg-purple-500/10'
+                              )}
+                            >
+                              MAG
+                            </Badge>
+                            <span className="text-[11px] text-muted-foreground truncate max-w-[140px]" title="Magazzino (Logistica & Finitura)">
+                              Magazzino (Logistica &amp; Finitura)
+                            </span>
+                          </div>
+                        </td>
+
+                        {CAPACITY_DAY_KEYS.map((day) => {
+                          const isPast = weekTemporalInfo.pastDays[day];
+                          const isToday = weekTemporalInfo.todayDayKey === day;
+                          return (
+                            <td
+                              key={`MAG-${day}`}
+                              className={cn(
+                                'py-2 px-1 text-center',
+                                isToday && 'bg-blue-500/5'
+                              )}
+                            >
+                              <input
+                                type="number"
+                                min={0}
+                                max={100}
+                                step={1}
+                                aria-label={`MAG ${DAY_COLUMN_LABELS[day]}`}
+                                value={magPreview.config[day]}
+                                onFocus={(e) => e.currentTarget.select()}
+                                onChange={(e) => handleCellChange('MAG', day, e.target.value)}
+                                className={cn(
+                                  'w-12 h-8 text-center font-mono font-bold text-xs rounded border bg-background focus:outline-none focus:ring-2 focus:ring-purple-500/70 transition-shadow [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none',
+                                  isPast && 'opacity-55 bg-muted/40'
+                                )}
+                              />
+                            </td>
+                          );
+                        })}
+
+                        <td className="py-2 px-1 text-center">
+                          <input
+                            type="number"
+                            min={0}
+                            max={200}
+                            step={0.5}
+                            aria-label="MAG Straordinario ore"
+                            value={magPreview.config.overtime}
+                            onFocus={(e) => e.currentTarget.select()}
+                            onChange={(e) => handleCellChange('MAG', 'overtime', e.target.value)}
+                            className="w-14 h-8 text-center font-mono font-bold text-xs rounded border bg-background focus:outline-none focus:ring-2 focus:ring-purple-500/70 transition-shadow [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                          />
+                        </td>
+
+                        <td className="py-2 px-2 text-right font-mono">
+                          <div className="font-bold text-foreground">{magPreview.dispHours.toFixed(1)}h</div>
+                          {weekTemporalInfo.weekState !== 'future' && (
+                            <div className="text-[10px] text-muted-foreground leading-tight">
+                              tot {formatCompactHours(magPreview.fullWeekHours)}
+                            </div>
+                          )}
+                        </td>
+
+                        <td className="py-2 px-2 text-right font-mono font-semibold text-foreground">
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <span className="cursor-help underline decoration-dotted decoration-muted-foreground/60">
+                                {magPreview.openLoadHours.toFixed(1)}h
+                              </span>
+                            </TooltipTrigger>
+                            <TooltipContent side="left" className="text-xs font-mono">
+                              Prep: {(magLoadBreakdown?.prepHours ?? 0).toFixed(1)}h + Finitura: {(magLoadBreakdown?.finishingHours ?? 0).toFixed(1)}h
+                            </TooltipContent>
+                          </Tooltip>
+                        </td>
+
+                        <td className="py-2 px-2 text-right">
+                          {renderSaturationCell(magPreview.saturationPct, magPreview.isOverloaded)}
+                        </td>
+
+                        <td className="py-2 px-2 text-right">
+                          {renderBalanceBadge(magPreview.balanceHours, magPreview.saturationPct, magPreview.isOverloaded)}
+                        </td>
+
+                        <td className="py-2 px-1.5 text-center">
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="icon"
+                                className="h-7 w-7 text-purple-600 dark:text-purple-400 hover:bg-purple-500/15"
+                                disabled={isSaving || isPropagating}
+                                onClick={() => {
+                                  setIncludeOvertimeOnPropagate(false);
+                                  setPropagateScopeDept('MAG');
+                                }}
+                                aria-label="Propaga solo MAG fino a fine anno"
+                              >
+                                <ChevronsRight className="h-4 w-4" />
+                              </Button>
+                            </TooltipTrigger>
+                            <TooltipContent side="left" className="text-xs">
+                              Propaga solo <strong>MAG</strong> dalla Sett. {week} alla Sett. {lastWeekOfYear}/{year}
+                            </TooltipContent>
+                          </Tooltip>
+                        </td>
+                      </tr>
+                    )}
                   </tbody>
                 </table>
               </div>
@@ -762,7 +926,7 @@ export function WeeklyCapacityDrawer({
                 <span className="text-muted-foreground">Ambito reparti:</span>
                 <span className="font-bold">
                   {propagateScopeDept === 'ALL'
-                    ? `Tutti i reparti produttivi (${productionDepts.map((d) => d.code).join(', ')})`
+                    ? `Tutti i reparti (${allTrackedDeptCodes.join(', ')})`
                     : `Solo reparto ${propagateScopeDept}`}
                 </span>
               </div>
@@ -828,3 +992,4 @@ export function WeeklyCapacityDrawer({
 }
 
 export default WeeklyCapacityDrawer;
+

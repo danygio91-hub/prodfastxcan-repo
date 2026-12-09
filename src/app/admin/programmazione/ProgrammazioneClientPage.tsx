@@ -164,7 +164,7 @@ import { EditStandardJobModal } from '@/components/mrp/EditStandardJobModal';
 import { ContoLavoroModal } from '@/components/mrp/ContoLavoroModal';
 import { QuickArticleEditDrawer } from '@/components/mrp/QuickArticleEditDrawer';
 import { WeeklyCapacityDrawer } from '@/components/admin/WeeklyCapacityDrawer';
-import { MagProgrammingHeader } from '@/components/admin/MagProgrammingHeader';
+import { MagProgrammingHeader, type MagWeeklyCapacitySummary } from '@/components/admin/MagProgrammingHeader';
 import { useAuth } from '@/components/auth/AuthProvider';
 import { syncJobOrderDates } from '@/app/admin/data-management/actions';
 import { forceFinishProduction } from '@/app/admin/production-console/actions';
@@ -180,6 +180,7 @@ import {
   type MagSubView,
   type ProductionHandoffBadge,
 } from '@/lib/mag-projection-utils';
+import { computeMagAreaHours } from '@/lib/mag-time-utils';
 import {
   isFinishingPhase,
   isPreparationPhase,
@@ -230,7 +231,9 @@ import {
 import {
   AGGREGATE_PRODUCTION_DEPTS,
   CAPACITY_DAY_KEYS,
+  EMPTY_CAPACITY_BUCKET,
   aggregateCompanyCapacity,
+  calculateWeeklyAvailableHours,
   computeDynamicViewSummary,
   computePrimaryCapacityDashboard,
   formatCompactHours,
@@ -1477,6 +1480,18 @@ const JobTableRow = React.memo(function JobTableRow({
     () => (!isMagTab ? getProductionHandoffBadge(job, departments, phaseTypes) : null),
     [isMagTab, job, departments, phaseTypes]
   );
+  const magTime = useMemo(
+    () =>
+      isMagTab
+        ? computeMagAreaHours(
+            job,
+            article,
+            magSubView === 'FINISHING' ? 'QLTY_PACK' : 'PREPARAZIONE',
+            phaseTypes
+          )
+        : null,
+    [isMagTab, job, article, magSubView, phaseTypes]
+  );
 
   return (
     <tr
@@ -1647,41 +1662,120 @@ const JobTableRow = React.memo(function JobTableRow({
         {(job.qta || 0).toLocaleString('it-IT')}
       </td>
 
-      {/* 6. ORE PREV. (Nascosta nel tab MAG in attesa di tempi storici dedicati) */}
-      {!isMagTab && (
-        <td className="py-1.5 px-2 text-right align-middle font-mono text-[11px]">
-          {timeReliability === 'MISSING' ? (
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <div
-                  className={cn("inline-flex items-center justify-end gap-1 font-bold cursor-help", reliabilityMeta.colorClass)}
-                  title={reliabilityMeta.title}
-                >
-                  <AlertTriangle className="h-3 w-3 text-red-500 shrink-0 animate-pulse" />
-                  <span>0.0 h</span>
-                </div>
-              </TooltipTrigger>
-              <TooltipContent side="top" className="text-xs">
-                {reliabilityMeta.tooltipText}
-              </TooltipContent>
-            </Tooltip>
-          ) : (
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <span
-                  className={cn("font-semibold cursor-help transition-colors", reliabilityMeta.colorClass)}
-                  title={reliabilityMeta.title}
-                >
-                  {hours.toFixed(1)} h
+      {/* 6. ORE PREV. (In MAG calcola esclusivamente le fasi del perimetro Prep o Finitura) */}
+      <td className="py-1.5 px-2 text-right align-middle font-mono text-[11px]">
+        {isMagTab && magTime ? (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <div
+                className={cn(
+                  "inline-flex items-center justify-end gap-1 font-semibold cursor-help transition-colors",
+                  magTime.status === 'HISTORICAL' && "text-emerald-400",
+                  magTime.status === 'MANUAL' && "text-sky-400",
+                  magTime.status === 'MISSING' && "text-red-400 font-bold"
+                )}
+              >
+                {magTime.status === 'MISSING' && (
+                  <AlertTriangle className="h-3 w-3 text-red-400 shrink-0" />
+                )}
+                {magTime.status === 'MANUAL' && magTime.hasPartialMissing && (
+                  <AlertTriangle
+                    className="h-3 w-3 text-amber-400 shrink-0"
+                    aria-label="Copertura fasi MAG parziale"
+                  />
+                )}
+                <span>{magTime.totalHours.toFixed(1)} h</span>
+              </div>
+            </TooltipTrigger>
+            <TooltipContent side="top" className="max-w-[320px] text-xs p-2.5 space-y-1.5">
+              <div className="font-bold border-b pb-1 flex items-center justify-between gap-2 text-[11px]">
+                <span>
+                  {magSubView === 'FINISHING' ? 'Fasi Finitura & Imballo' : 'Fasi Preparazione MAG'}
                 </span>
-              </TooltipTrigger>
-              <TooltipContent side="top" className="text-xs">
-                {reliabilityMeta.tooltipText}
-              </TooltipContent>
-            </Tooltip>
-          )}
-        </td>
-      )}
+                <span
+                  className={cn(
+                    "font-mono text-[10px]",
+                    magTime.status === 'HISTORICAL' && "text-emerald-400",
+                    magTime.status === 'MANUAL' && "text-sky-400",
+                    magTime.status === 'MISSING' && "text-red-400"
+                  )}
+                >
+                  {magTime.coveredCount}/{magTime.totalTrackableCount} coperte · {magTime.totalHours.toFixed(1)}h
+                </span>
+              </div>
+              {magTime.phasesBreakdown.length === 0 ? (
+                <div className="text-[11px] text-muted-foreground">
+                  Nessuna fase tracciabile presente nell&apos;area.
+                </div>
+              ) : (
+                <ul className="space-y-1 text-[11px]">
+                  {magTime.phasesBreakdown.map((item) => (
+                    <li key={item.phaseId} className="flex items-center justify-between gap-3">
+                      <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
+                        <span
+                          className={cn(
+                            "h-2 w-2 rounded-full shrink-0",
+                            item.source === 'HISTORICAL' && "bg-emerald-400",
+                            item.source === 'MANUAL' && "bg-sky-400",
+                            item.source === 'MISSING' && "bg-red-400"
+                          )}
+                        />
+                        <span className="truncate">{item.phaseName}</span>
+                        {item.isIndependent && (
+                          <span className="text-[9px] px-1 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                            Indip.
+                          </span>
+                        )}
+                      </span>
+                      <span className="font-mono text-[10px] shrink-0 text-right">
+                        {item.source === 'MISSING' ? (
+                          <span className="text-red-400 font-semibold">Mancante</span>
+                        ) : (
+                          <span>
+                            {item.minutesPerPiece.toFixed(2)}m/pz · <strong>{item.hours.toFixed(2)}h</strong>{' '}
+                            <span className="text-muted-foreground">
+                              ({item.source === 'HISTORICAL' ? 'Storico' : 'Manuale'})
+                            </span>
+                          </span>
+                        )}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </TooltipContent>
+          </Tooltip>
+        ) : timeReliability === 'MISSING' ? (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <div
+                className={cn("inline-flex items-center justify-end gap-1 font-bold cursor-help", reliabilityMeta.colorClass)}
+                title={reliabilityMeta.title}
+              >
+                <AlertTriangle className="h-3 w-3 text-red-500 shrink-0 animate-pulse" />
+                <span>0.0 h</span>
+              </div>
+            </TooltipTrigger>
+            <TooltipContent side="top" className="text-xs">
+              {reliabilityMeta.tooltipText}
+            </TooltipContent>
+          </Tooltip>
+        ) : (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <span
+                className={cn("font-semibold cursor-help transition-colors", reliabilityMeta.colorClass)}
+                title={reliabilityMeta.title}
+              >
+                {hours.toFixed(1)} h
+              </span>
+            </TooltipTrigger>
+            <TooltipContent side="top" className="text-xs">
+              {reliabilityMeta.tooltipText}
+            </TooltipContent>
+          </Tooltip>
+        )}
+      </td>
 
       {/* 7. DATA CONS. / DATA FINE PREP. (in MAG -> Preparazione editabile in sicurezza) */}
       <td className="py-1 px-1.5 text-center align-middle">
@@ -3257,19 +3351,20 @@ export default function ProgrammazioneClientPage({
     }
   };
 
-  // FASE 122: Stato Drawer "Capacità & Addetti Reparti" a comparsa da sinistra
+  // FASE 122 & 126-TER: Stato Drawer "Capacità & Addetti Reparti" a comparsa da sinistra (include evidenziazione MAG)
   const [isCapacityDrawerOpen, setIsCapacityDrawerOpen] = useState(false);
   const [capacityDrawerHighlightDept, setCapacityDrawerHighlightDept] =
-    useState<ProductionDepartmentCode | null>(null);
+    useState<ProductionDepartmentCode | 'MAG' | null>(null);
 
   const handleOpenCapacityDrawer = useCallback(
-    (dept?: ProductionDepartmentCode | null) => {
+    (dept?: ProductionDepartmentCode | 'MAG' | null) => {
       if (dept) {
         setCapacityDrawerHighlightDept(dept);
       } else if (
         selectedDept === 'CP' ||
         selectedDept === 'CG' ||
-        selectedDept === 'BF'
+        selectedDept === 'BF' ||
+        selectedDept === 'MAG'
       ) {
         setCapacityDrawerHighlightDept(selectedDept);
       } else {
@@ -3554,7 +3649,15 @@ export default function ProgrammazioneClientPage({
     [searchQuery, statusFilter, viewMode, globalTab]
   );
 
-  // FASE 126: Secchielli MAG coordinati (Preparazione su Data Fine Prep. / Finitura & Imballo su Data Cons.)
+  const getArticleForJob = useCallback(
+    (job: JobOrder) => {
+      const artKey = ((job as any).articolo || job.details || '').trim().toUpperCase();
+      return articleMap.get(artKey);
+    },
+    [articleMap]
+  );
+
+  // FASE 126 & 126-TER: Secchielli MAG coordinati (Preparazione su Data Fine Prep. / Finitura & Imballo su Data Cons. + ore granulari)
   const magBuckets = useMemo(() => {
     const phaseTypes = globalSettings?.phaseTypes;
     const prepBucketJobs: JobOrder[] = [];
@@ -3564,7 +3667,7 @@ export default function ProgrammazioneClientPage({
       return {
         prepBucketJobs,
         finishingBucketJobs,
-        summary: computeMagDashboardSummary([], [], phaseTypes, todayRefDate),
+        summary: computeMagDashboardSummary([], [], phaseTypes, todayRefDate, getArticleForJob),
       };
     }
 
@@ -3601,7 +3704,13 @@ export default function ProgrammazioneClientPage({
     return {
       prepBucketJobs,
       finishingBucketJobs,
-      summary: computeMagDashboardSummary(prepBucketJobs, finishingBucketJobs, phaseTypes, todayRefDate),
+      summary: computeMagDashboardSummary(
+        prepBucketJobs,
+        finishingBucketJobs,
+        phaseTypes,
+        todayRefDate,
+        getArticleForJob
+      ),
     };
   }, [
     jobs,
@@ -3613,6 +3722,7 @@ export default function ProgrammazioneClientPage({
     showAllWeeks,
     selectedWeekNumber,
     selectedYear,
+    getArticleForJob,
   ]);
 
   // Filtraggio Commesse Lato Client (Supporto Vista Settimana, Vista Globale e Vista Coordinata MAG)
@@ -3783,7 +3893,107 @@ export default function ProgrammazioneClientPage({
     todayRefDate,
   ]);
 
-  // FASE 122: Carico aperto per reparto produttivo (CP, CG, BF) sulla settimana attiva per WeeklyCapacityDrawer
+  // FASE 126-TER: Carico aperto settimanale del Magazzino (Prep + Finitura, separato da CP+CG+BF)
+  const magWeeklyLoadBreakdown = useMemo(() => {
+    const phaseTypes = globalSettings?.phaseTypes;
+    let rawPrep = 0;
+    let rawFinishing = 0;
+    let rawAllWeeksPrep = 0;
+    let rawAllWeeksFinishing = 0;
+
+    for (const job of jobs) {
+      const statusLower = String(job.status || '').toLowerCase();
+      if (statusLower.includes('annullat') || statusLower.includes('cancel')) continue;
+      const article = getArticleForJob(job);
+
+      const prepInfo = getMagPrepStageInfo(job, phaseTypes, todayRefDate);
+      if (prepInfo.includedInMagPrep && prepInfo.prepStatus !== 'PREPARATA') {
+        const prepH = computeMagAreaHours(job, article, 'PREPARAZIONE', phaseTypes).totalHours;
+        rawAllWeeksPrep += prepH;
+        if (
+          prepInfo.effectiveWeek !== null &&
+          prepInfo.effectiveWeek.week === selectedWeekNumber &&
+          prepInfo.effectiveWeek.year === selectedYear
+        ) {
+          rawPrep += prepH;
+        }
+      }
+
+      const finInfo = getMagFinishingStageInfo(job, phaseTypes, todayRefDate);
+      if (finInfo.includedInMagFinishing && finInfo.finishingStatus !== 'COMPLETATA_SPEDITA') {
+        const finH = computeMagAreaHours(job, article, 'QLTY_PACK', phaseTypes).totalHours;
+        rawAllWeeksFinishing += finH;
+        if (
+          finInfo.effectiveWeek !== null &&
+          finInfo.effectiveWeek.week === selectedWeekNumber &&
+          finInfo.effectiveWeek.year === selectedYear
+        ) {
+          rawFinishing += finH;
+        }
+      }
+    }
+
+    const prepHours = Math.round(rawPrep * 10) / 10;
+    const finishingHours = Math.round(rawFinishing * 10) / 10;
+    const allWeeksPrepHours = Math.round(rawAllWeeksPrep * 10) / 10;
+    const allWeeksFinishingHours = Math.round(rawAllWeeksFinishing * 10) / 10;
+
+    return {
+      prepHours,
+      finishingHours,
+      totalHours: Math.round((prepHours + finishingHours) * 10) / 10,
+      allWeeksPrepHours,
+      allWeeksFinishingHours,
+      allWeeksTotalHours: Math.round((allWeeksPrepHours + allWeeksFinishingHours) * 10) / 10,
+    };
+  }, [jobs, globalSettings?.phaseTypes, todayRefDate, selectedWeekNumber, selectedYear, getArticleForJob]);
+
+  const magWeeklyCapacitySummary: MagWeeklyCapacitySummary = useMemo(() => {
+    if (showAllWeeks) {
+      return {
+        showAllWeeks: true,
+        availableHours: null,
+        prepHours: magWeeklyLoadBreakdown.allWeeksPrepHours,
+        finishingHours: magWeeklyLoadBreakdown.allWeeksFinishingHours,
+        totalLoadHours: magWeeklyLoadBreakdown.allWeeksTotalHours,
+        saturationPct: null,
+        balanceHours: null,
+        isOverloaded: false,
+      };
+    }
+
+    const magBucketCap =
+      capacitiesByBucket[`MAG_${selectedYear}_W${selectedWeekNumber}`] || EMPTY_CAPACITY_BUCKET;
+    const magAvail = calculateWeeklyAvailableHours(
+      magBucketCap,
+      selectedYear,
+      selectedWeekNumber,
+      todayRefDate
+    );
+    const availableHours = magAvail.remainingHours;
+    const totalLoadHours = magWeeklyLoadBreakdown.totalHours;
+    const balanceHours = Math.round((availableHours - totalLoadHours) * 10) / 10;
+    const isOverloaded = totalLoadHours > availableHours;
+    const saturationPct =
+      availableHours > 0
+        ? Math.round((totalLoadHours / availableHours) * 100)
+        : totalLoadHours > 0
+          ? null
+          : 0;
+
+    return {
+      showAllWeeks: false,
+      availableHours,
+      prepHours: magWeeklyLoadBreakdown.prepHours,
+      finishingHours: magWeeklyLoadBreakdown.finishingHours,
+      totalLoadHours,
+      saturationPct,
+      balanceHours,
+      isOverloaded,
+    };
+  }, [showAllWeeks, capacitiesByBucket, selectedYear, selectedWeekNumber, todayRefDate, magWeeklyLoadBreakdown]);
+
+  // FASE 122 & 126-TER: Carico aperto per reparto produttivo (CP, CG, BF) + MAG per WeeklyCapacityDrawer
   const drawerOpenLoadByDepartment = useMemo(() => {
     const breakdowns =
       !showAllWeeks && primaryCapacity.departmentBreakdowns.length > 0
@@ -3804,6 +4014,7 @@ export default function ProgrammazioneClientPage({
     breakdowns.forEach((b) => {
       map[b.dept] = b.openLoadedHours;
     });
+    map['MAG'] = magWeeklyLoadBreakdown.totalHours;
     return map;
   }, [
     showAllWeeks,
@@ -3814,6 +4025,7 @@ export default function ProgrammazioneClientPage({
     capacitiesByBucket,
     resolveJobHours,
     todayRefDate,
+    magWeeklyLoadBreakdown.totalHours,
   ]);
 
   // FASE 102 — Specchietto 2: Contatore Dinamico di Consultazione / Selezione (Secondario)
@@ -3823,6 +4035,21 @@ export default function ProgrammazioneClientPage({
     const selectedSet = new Set(selectedJobIds);
     return jobs.filter((j) => selectedSet.has(j.id));
   }, [jobs, selectedJobIds]);
+
+  const magVisibleGlobalHours = useMemo(() => {
+    if (selectedDept !== 'MAG' || viewMode !== 'globale') return 0;
+    const area = magSubView === 'FINISHING' ? 'QLTY_PACK' : 'PREPARAZIONE';
+    let raw = 0;
+    for (const job of sortedAndFilteredJobs) {
+      raw += computeMagAreaHours(
+        job,
+        getArticleForJob(job),
+        area,
+        globalSettings?.phaseTypes
+      ).totalHours;
+    }
+    return Math.round(raw * 10) / 10;
+  }, [selectedDept, viewMode, magSubView, sortedAndFilteredJobs, getArticleForJob, globalSettings?.phaseTypes]);
 
   const dynamicViewSummary = useMemo(() => {
     return computeDynamicViewSummary({
@@ -7411,16 +7638,22 @@ export default function ProgrammazioneClientPage({
                       {dynamicViewSummary.visibleTotalPieces.toLocaleString('it-IT')}
                     </span>
                   </div>
-                  {selectedDept !== 'MAG' && (
-                    <div className="border-l pl-4">
-                      <span className="text-muted-foreground text-[10px] uppercase font-sans font-semibold block leading-none">
-                        Ore Previste
-                      </span>
-                      <span className="font-bold text-sm text-foreground mt-0.5 block">
-                        {dynamicViewSummary.visibleTotalHours.toFixed(1)} h
-                      </span>
-                    </div>
-                  )}
+                  <div className="border-l pl-4">
+                    <span className="text-muted-foreground text-[10px] uppercase font-sans font-semibold block leading-none">
+                      {selectedDept === 'MAG'
+                        ? magSubView === 'FINISHING'
+                          ? 'Ore Finitura MAG'
+                          : 'Ore Prep. MAG'
+                        : 'Ore Previste'}
+                    </span>
+                    <span className="font-bold text-sm text-foreground mt-0.5 block">
+                      {(selectedDept === 'MAG'
+                        ? magVisibleGlobalHours
+                        : dynamicViewSummary.visibleTotalHours
+                      ).toFixed(1)}{' '}
+                      h
+                    </span>
+                  </div>
                 </div>
               </div>
             )}
@@ -7550,7 +7783,7 @@ export default function ProgrammazioneClientPage({
               </div>
             </div>
 
-            {/* FASE 126: In tab MAG sostituisci la barra capacità ore con MagProgrammingHeader (solo conteggi, NO ore) */}
+            {/* FASE 126 & 126-TER: In tab MAG mostra MagProgrammingHeader con ore granulari e capacità settimanale MAG */}
             {selectedDept === 'MAG' ? (
               <MagProgrammingHeader
                 subView={magSubView}
@@ -7560,6 +7793,9 @@ export default function ProgrammazioneClientPage({
                 summary={magBuckets.summary}
                 visibleCount={sortedAndFilteredJobs.length}
                 selectedWeekLabel={showAllWeeks ? 'Tutte le Settimane' : `Sett. ${selectedWeekNumber}/${selectedYear}`}
+                isWeeklyView={true}
+                weeklyCapacity={magWeeklyCapacitySummary}
+                onOpenMagCapacityDrawer={() => handleOpenCapacityDrawer('MAG')}
               />
             ) : (
             /* FASE 102 & FASE 122 — SPECCHIETTO 1: CRUSCOTTO CAPACITÀ REALE + PULSANTE DRAWER CAPACITÀ & ADDETTI */
@@ -7993,15 +8229,17 @@ export default function ProgrammazioneClientPage({
                   {/* 5. Q.TÀ (Separata) */}
                   <th className="py-2 px-2 text-right w-[75px]">Q.tà</th>
 
-                  {/* 6. ORE PREV. (Nascosta in tab MAG — FASE 126) */}
-                  {selectedDept !== 'MAG' && (
-                    <th
-                      className="py-2 px-2 text-right w-[75px] select-none"
-                      title="Ore Previste (Verde: Calcolo esatto da ciclo fasi | Azzurro: Stima manuale o parziale | Rosso: Mancante)"
-                    >
-                      Ore Prev.
-                    </th>
-                  )}
+                  {/* 6. ORE PREV. (In MAG calcola solo Prep o Finitura/Imballo) */}
+                  <th
+                    className="py-2 px-2 text-right w-[75px] select-none"
+                    title={
+                      selectedDept === 'MAG'
+                        ? 'Ore Previste Area MAG (Verde: Storico reale | Azzurro: Manuale/Parziale | Rosso: Mancante)'
+                        : 'Ore Previste (Verde: Calcolo esatto da ciclo fasi | Azzurro: Stima manuale o parziale | Rosso: Mancante)'
+                    }
+                  >
+                    Ore Prev.
+                  </th>
 
                   {/* 7. DATA CONS. / DATA FINE PREP. (Ordinabile e Inline Editable) */}
                   <th
@@ -8057,7 +8295,7 @@ export default function ProgrammazioneClientPage({
                 ========================================================================== */}
                 {sortedAndFilteredJobs.length === 0 ? (
                   <tr>
-                    <td colSpan={selectedDept === 'MAG' ? 13 : 14} className="py-12 text-center text-muted-foreground">
+                    <td colSpan={14} className="py-12 text-center text-muted-foreground">
                       <div className="flex flex-col items-center justify-center gap-2">
                         <Layers className="h-7 w-7 text-muted-foreground/40" />
                         <p className="text-sm font-medium">
@@ -8597,6 +8835,10 @@ export default function ProgrammazioneClientPage({
           departments={departments}
           capacitiesByBucket={capacitiesByBucket}
           openLoadByDepartment={drawerOpenLoadByDepartment}
+          magLoadBreakdown={{
+            prepHours: magWeeklyLoadBreakdown.prepHours,
+            finishingHours: magWeeklyLoadBreakdown.finishingHours,
+          }}
           highlightedDept={capacityDrawerHighlightDept}
           onCapacitiesUpdated={handleCapacitiesUpdatedFromDrawer}
         />

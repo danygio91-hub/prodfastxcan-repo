@@ -1,5 +1,5 @@
 import { getISOWeek, getISOWeekYear } from 'date-fns';
-import type { Department, JobOrder, JobPhase, OverallStatus } from '@/types';
+import type { Article, Department, JobOrder, JobPhase, OverallStatus } from '@/types';
 import {
   isFinishingPhase,
   isPreparationPhase,
@@ -7,6 +7,7 @@ import {
   resolveDepartmentDependsOnPreparation,
   type PhaseTypeConfig,
 } from './phase-utils';
+import { computeMagAreaHours } from './mag-time-utils';
 import { getDerivedJobStatus } from './job-status';
 import { resolveJobWeekAndYear, type ResolvedJobWeek } from './job-week-utils';
 import { getJobDepartmentGroup } from './capacity-utils';
@@ -68,6 +69,10 @@ export interface MagDashboardSummary {
   readyForFinishingCount: number;
   prepCounts: Record<MagPrepStatus, number>;
   finishingCounts: Record<MagFinishingStatus, number>;
+  prepOpenHours: number;
+  prepMissingCount: number;
+  finishingOpenHours: number;
+  finishingMissingCount: number;
 }
 
 function isPhaseClosed(phase: JobPhase): boolean {
@@ -335,15 +340,21 @@ export function countActiveMagJobs(
   return count;
 }
 
+function round1(value: number): number {
+  const rounded = Math.round(value * 10) / 10;
+  return Object.is(rounded, -0) ? 0 : rounded;
+}
+
 /**
- * Calcola tutti i contatori KPI (a solo conteggio commesse, ZERO ore) per il header del tab MAG
- * sul set di commesse appartenenti alla settimana / vista corrente.
+ * Calcola tutti i contatori KPI (conteggi + monte ore granulare MAG su commesse aperte per area)
+ * per il header del tab MAG sul set di commesse appartenenti alla settimana / vista corrente.
  */
 export function computeMagDashboardSummary(
   prepBucketJobs: ReadonlyArray<JobOrder>,
   finishingBucketJobs: ReadonlyArray<JobOrder>,
   phaseTypes?: ReadonlyArray<PhaseTypeConfig> | null,
-  now: Date = new Date()
+  now: Date = new Date(),
+  getArticleForJob?: (job: JobOrder) => Partial<Article> | undefined | null
 ): MagDashboardSummary {
   const prepCounts: Record<MagPrepStatus, number> = {
     DA_PREPARARE: 0,
@@ -351,11 +362,24 @@ export function computeMagDashboardSummary(
     PREP_PARZIALE_INDIP: 0,
     PREPARATA: 0,
   };
+  let rawPrepOpenHours = 0;
+  let prepMissingCount = 0;
 
   for (const job of prepBucketJobs) {
     const info = getMagPrepStageInfo(job, phaseTypes, now);
     if (!info.includedInMagPrep) continue;
     prepCounts[info.prepStatus]++;
+
+    const statusLower = String(job.status || '').toLowerCase();
+    const isCancelled = statusLower.includes('annullat') || statusLower.includes('cancel');
+    if (info.prepStatus !== 'PREPARATA' && !isCancelled) {
+      const article = getArticleForJob ? getArticleForJob(job) : undefined;
+      const timeRes = computeMagAreaHours(job, article, 'PREPARAZIONE', phaseTypes);
+      rawPrepOpenHours += timeRes.totalHours;
+      if (timeRes.status === 'MISSING') {
+        prepMissingCount++;
+      }
+    }
   }
 
   const finishingCounts: Record<MagFinishingStatus, number> = {
@@ -364,11 +388,24 @@ export function computeMagDashboardSummary(
     IN_ATTESA_PROD: 0,
     COMPLETATA_SPEDITA: 0,
   };
+  let rawFinishingOpenHours = 0;
+  let finishingMissingCount = 0;
 
   for (const job of finishingBucketJobs) {
     const info = getMagFinishingStageInfo(job, phaseTypes, now);
     if (!info.includedInMagFinishing) continue;
     finishingCounts[info.finishingStatus]++;
+
+    const statusLower = String(job.status || '').toLowerCase();
+    const isCancelled = statusLower.includes('annullat') || statusLower.includes('cancel');
+    if (info.finishingStatus !== 'COMPLETATA_SPEDITA' && !isCancelled) {
+      const article = getArticleForJob ? getArticleForJob(job) : undefined;
+      const timeRes = computeMagAreaHours(job, article, 'QLTY_PACK', phaseTypes);
+      rawFinishingOpenHours += timeRes.totalHours;
+      if (timeRes.status === 'MISSING') {
+        finishingMissingCount++;
+      }
+    }
   }
 
   const prepTabCount =
@@ -389,6 +426,10 @@ export function computeMagDashboardSummary(
     readyForFinishingCount: finishingCounts.PRONTA_FINITURA,
     prepCounts,
     finishingCounts,
+    prepOpenHours: round1(rawPrepOpenHours),
+    prepMissingCount,
+    finishingOpenHours: round1(rawFinishingOpenHours),
+    finishingMissingCount,
   };
 }
 
