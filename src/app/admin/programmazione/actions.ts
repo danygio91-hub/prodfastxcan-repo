@@ -459,6 +459,7 @@ export async function toggleJobPrinted(
     autoMoveToProduction: boolean = false
 ): Promise<boolean> {
     try {
+        await ensureAdmin();
         const nextStatus = !currentStatus;
         const payload: Record<string, any> = {
             isPrinted: nextStatus,
@@ -482,6 +483,7 @@ export async function toggleJobPrinted(
  */
 export async function markJobAsPrinted(jobId: string): Promise<{ success: boolean; message: string }> {
     try {
+        await ensureAdmin();
         await adminDb.collection("jobOrders").doc(jobId).update({
             isPrinted: true,
             odlPrinted: true,
@@ -570,6 +572,7 @@ export async function checkUniqueODL(
  */
 export async function updateJobOdlNumber(jobId: string, newOdl: string): Promise<{ success: boolean; message: string; nextOdl?: string }> {
     try {
+        await ensureAdmin();
         const val = (newOdl || '').trim();
         const isPlaceholderVal = !val || val === 'N/D' || val === 'N/A' || val === 'MANUALE' || val === '---';
         const finalVal = isPlaceholderVal ? null : val;
@@ -625,9 +628,9 @@ export async function updateJobOdlNumber(jobId: string, newOdl: string): Promise
         await bumpMrpSyncVersion('jobsBom', 'programmazione:updateJobOdlNumber');
         const nextOdl = await getNextOdlNumber();
         return { success: true, message: 'N° ODL aggiornato con successo.', nextOdl };
-    } catch (error) {
+    } catch (error: any) {
         console.error("Errore salvataggio N° ODL:", error);
-        return { success: false, message: "Errore durante il salvataggio del N° ODL." };
+        return { success: false, message: error?.message || "Errore durante il salvataggio del N° ODL." };
     }
 }
 
@@ -644,6 +647,7 @@ export async function startJobProduction(
     manualOdlNumberStr?: string
 ): Promise<{ success: boolean; message: string; error?: string; job?: Partial<JobOrder>; nextOdl?: string }> {
     try {
+        await ensureAdmin();
         const cleanInputOdl = getCleanOdlValue(manualOdlNumberStr);
         if (cleanInputOdl) {
             const { jobSnap } = await getJobOrderRefAndSnap(adminDb, jobId);
@@ -717,6 +721,7 @@ export async function updateJobExecutionStatus(
     restoredOriginalSchedule?: boolean;
 }> {
     try {
+        await ensureAdmin();
         const jobRef = adminDb.collection("jobOrders").doc(jobId);
         const jobSnap = await jobRef.get();
         if (!jobSnap.exists) {
@@ -963,6 +968,11 @@ export async function updateJobExecutionStatus(
  * Backward compatibility alias per updateJobStatus
  */
 export async function updateJobStatus(jobId: string, newStatus: string): Promise<{ success: boolean; message: string }> {
+    try {
+        await ensureAdmin();
+    } catch (error: any) {
+        return { success: false, message: error?.message || 'Accesso negato.' };
+    }
     const validTargets: JobDisplayStatus[] = ['Pianificata', 'In Produzione', 'Completato Prod.', 'Spedito'];
     if (validTargets.includes(newStatus as JobDisplayStatus)) {
         return await updateJobExecutionStatus(jobId, newStatus as JobDisplayStatus);
@@ -974,8 +984,8 @@ export async function updateJobStatus(jobId: string, newStatus: string): Promise
         });
         await bumpMrpSyncVersion('jobsBom', 'programmazione:updateJobStatus');
         return { success: true, message: `Stato aggiornato a ${newStatus}.` };
-    } catch (error) {
-        return { success: false, message: "Errore durante l'aggiornamento dello stato." };
+    } catch (error: any) {
+        return { success: false, message: error?.message || "Errore durante l'aggiornamento dello stato." };
     }
 }
 
@@ -987,6 +997,7 @@ export async function updateJobNote(
     note: string
 ): Promise<{ success: boolean; message: string; note?: string }> {
     try {
+        await ensureAdmin();
         const cleanId = (jobId || '').trim();
         if (!cleanId) {
             return { success: false, message: "ID commessa mancante." };
@@ -1026,6 +1037,7 @@ export async function updateJobDeliveryDate(
     newDate: string
 ): Promise<{ success: boolean; message: string; updatedFields?: Partial<JobOrder> }> {
     try {
+        await ensureAdmin();
         const val = (newDate || '').trim();
         const { isoWeek, weekYear, targetWeek } = computeWeekFieldsFromDeliveryDate(val);
 
@@ -1055,9 +1067,9 @@ export async function updateJobDeliveryDate(
                 updatedAt: nowIso,
             },
         };
-    } catch (error) {
+    } catch (error: any) {
         console.error("Errore aggiornamento data consegna:", error);
-        return { success: false, message: "Errore durante il salvataggio della data." };
+        return { success: false, message: error?.message || "Errore durante il salvataggio della data." };
     }
 }
 
@@ -1072,6 +1084,7 @@ export async function updateJobAssignedWeek(
     targetWeek: string | null
 ): Promise<{ success: boolean; message: string; updatedFields?: Partial<JobOrder> }> {
     try {
+        await ensureAdmin();
         const nowIso = new Date().toISOString();
         const isUnassigning =
             !assignedDate ||
@@ -1112,9 +1125,9 @@ export async function updateJobAssignedWeek(
                 updatedAt: nowIso,
             },
         };
-    } catch (error) {
+    } catch (error: any) {
         console.error("Errore aggiornamento settimana commessa:", error);
-        return { success: false, message: "Errore durante il salvataggio della settimana." };
+        return { success: false, message: error?.message || "Errore durante il salvataggio della settimana." };
     }
 }
 
@@ -1132,6 +1145,7 @@ export async function saveQuickJobOrder(data: {
     numeroODLInterno?: string;
 }): Promise<{ success: boolean; message: string; job?: JobOrder }> {
     try {
+        await ensureAdmin();
         const { ordinePF, cliente, articleCode, qta, dataConsegnaFinale, department, numeroODLInterno } = data;
         if (!ordinePF?.trim() || !cliente?.trim() || !articleCode?.trim() || !qta) {
             return { success: false, message: "Compilare Ordine, Cliente, Articolo e Quantità." };
@@ -1298,6 +1312,7 @@ export async function saveManualMultiJobOrders(items: {
     numeroODLInterno?: string;
 }[]): Promise<{ success: boolean; message: string; jobs?: JobOrder[] }> {
     try {
+        await ensureAdmin();
         if (!items || !items.length) {
             return { success: false, message: "Nessuna commessa da salvare." };
         }
@@ -1542,6 +1557,7 @@ export async function bulkUpdateJobDeliveryDate(
     newDate: string
 ): Promise<{ success: boolean; message: string; updatedCount: number }> {
     try {
+        await ensureAdmin();
         const val = (newDate || '').trim();
         const { isoWeek, weekYear, targetWeek } = computeWeekFieldsFromDeliveryDate(val);
 
@@ -1590,6 +1606,7 @@ export async function bulkShipJobs(
     updatedSchedules?: Record<string, EarlyCompletionSchedulePatch>;
 }> {
     try {
+        await ensureAdmin();
         const cleanIds = Array.from(new Set((jobIds || []).map((id) => (id || '').trim()).filter(Boolean)));
         if (cleanIds.length === 0) {
             return { success: false, message: "Nessuna commessa selezionata.", count: 0 };
@@ -1671,6 +1688,7 @@ export async function bulkStartProductionAndPrint(
     skippedOther?: { ordinePF: string; reason: string }[];
 }> {
     try {
+        await ensureAdmin();
         const startedJobs: { id: string; ordinePF: string; numeroODLInterno?: string }[] = [];
         const skippedNoDate: string[] = [];
         const skippedNoCycle: string[] = [];
@@ -1827,6 +1845,7 @@ export async function bulkStartProduction(
     skippedOther?: { ordinePF: string; reason: string }[];
 }> {
     try {
+        await ensureAdmin();
         const startedJobs: { id: string; ordinePF: string; numeroODLInterno?: string }[] = [];
         const skippedNoDate: string[] = [];
         const skippedNoCycle: string[] = [];
@@ -1947,6 +1966,7 @@ export async function bulkMarkJobsAsPrinted(
     jobIds: string[]
 ): Promise<{ success: boolean; message: string }> {
     try {
+        await ensureAdmin();
         const cleanIds = Array.from(new Set((jobIds || []).map((id) => (id || '').trim()).filter(Boolean)));
         const batchSize = 250;
         const commitPromises: Promise<FirebaseFirestore.WriteResult[]>[] = [];
@@ -2040,6 +2060,7 @@ export async function saveCapacityBucket(
     config: DayCapacityConfigData
 ): Promise<{ success: boolean; message?: string }> {
     try {
+        await ensureAdmin();
         const cleanDept = dept.toUpperCase().trim();
         const docId = `${cleanDept}_${year}_W${week}`;
         await adminDb.collection("capacityBuckets").doc(docId).set({
@@ -2075,6 +2096,7 @@ export async function propagateCapacityForward(
     workers: Pick<DayCapacityConfigData, 'L' | 'M' | 'Me' | 'G' | 'V'>
 ): Promise<{ success: boolean; message: string; updatedDocsCount?: number }> {
     try {
+        await ensureAdmin();
         const cleanDept = (dept || '').toUpperCase().trim();
         if (!cleanDept || cleanDept === 'ALL') {
             return {
@@ -2515,6 +2537,7 @@ export async function deleteJobOrder(
     jobId: string
 ): Promise<{ success: boolean; message: string }> {
     try {
+        await ensureAdmin();
         const cleanId = (jobId || '').trim();
         if (!cleanId) {
             return { success: false, message: 'ID commessa mancante o non valido.' };
@@ -2564,6 +2587,7 @@ export async function bulkDeleteJobOrders(
     jobIds: string[]
 ): Promise<{ success: boolean; message: string; deletedCount: number; deletedIds: string[] }> {
     try {
+        await ensureAdmin();
         if (!jobIds || jobIds.length === 0) {
             return { success: false, message: 'Nessuna commessa specificata per l\'eliminazione.', deletedCount: 0, deletedIds: [] };
         }
@@ -2745,6 +2769,7 @@ export async function searchArticlesAction(searchTerm: string): Promise<Article[
  */
 export async function muteMaterialOnJob(jobId: string, materialCode: string): Promise<{ success: boolean; message: string }> {
     try {
+        await ensureAdmin();
         if (!jobId || !materialCode) {
             return { success: false, message: "Commessa o codice materiale mancante." };
         }
@@ -2775,6 +2800,7 @@ export async function muteMaterialOnJob(jobId: string, materialCode: string): Pr
  */
 export async function unmuteMaterialOnJob(jobId: string, materialCode: string): Promise<{ success: boolean; message: string }> {
     try {
+        await ensureAdmin();
         if (!jobId || !materialCode) {
             return { success: false, message: "Commessa o codice materiale mancante." };
         }
@@ -2810,6 +2836,7 @@ export async function toggleExternalizedMaterial(
     isExternalized: boolean
 ): Promise<{ success: boolean; message: string }> {
     try {
+        await ensureAdmin();
         if (!jobId || !materialCode) {
             return { success: false, message: "Commessa o codice materiale mancante." };
         }
@@ -2853,6 +2880,7 @@ export async function updateExternalizedMaterials(
     externalizedMaterials: string[]
 ): Promise<{ success: boolean; message: string }> {
     try {
+        await ensureAdmin();
         if (!jobId) {
             return { success: false, message: "ID commessa mancante." };
         }
@@ -2906,6 +2934,7 @@ export async function splitJobOrder(
     newQuantityChild: number
 ): Promise<SplitJobOrderResponse> {
     try {
+        await ensureAdmin();
         const cleanJobId = (jobId || '').trim();
         if (!cleanJobId) {
             return {
@@ -3447,6 +3476,7 @@ export async function resyncJobsBomFromCatalog(
     });
 
     try {
+        await ensureAdmin();
         const uniqueJobIds = Array.from(
             new Set((jobIds || []).map((id) => String(id || '').trim()).filter(Boolean))
         );

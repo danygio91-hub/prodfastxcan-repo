@@ -5,6 +5,7 @@ import { revalidatePath } from 'next/cache';
 import { adminDb } from '@/lib/firebase-admin';
 import * as admin from 'firebase-admin';
 import type { Department, MacroArea } from '@/types';
+import { ensureAdmin } from '@/lib/server-auth';
 
 export async function getDepartments(): Promise<Department[]> {
   const snapshot = await adminDb.collection("departments").get();
@@ -16,6 +17,7 @@ export async function getDepartments(): Promise<Department[]> {
 
 export async function saveDepartment(formData: FormData): Promise<{ success: boolean; message: string; }> {
   try {
+    await ensureAdmin();
     const id = formData.get('id') as string | null;
     const code = formData.get('code') as string;
     const name = formData.get('name') as string;
@@ -54,8 +56,8 @@ export async function saveDepartment(formData: FormData): Promise<{ success: boo
     revalidatePath('/admin/resource-planning');
 
     return { success: true, message: 'Reparto salvato con successo.' };
-  } catch (error) {
-    return { success: false, message: "Si è verificato un errore durante il salvataggio." };
+  } catch (error: any) {
+    return { success: false, message: error?.message || "Si è verificato un errore durante il salvataggio." };
   }
 }
 
@@ -64,6 +66,7 @@ export async function deleteDepartments(ids: string[]): Promise<{ success: boole
         return { success: false, message: 'Nessun reparto selezionato.' };
     }
     try {
+        await ensureAdmin();
         const batch = adminDb.batch();
         ids.forEach(id => {
             batch.delete(adminDb.collection("departments").doc(id));
@@ -74,7 +77,7 @@ export async function deleteDepartments(ids: string[]): Promise<{ success: boole
         revalidatePath('/admin/operator-management');
         
         return { success: true, message: `${ids.length} reparti eliminati.` };
-    } catch (error) {
-         return { success: false, message: "Si è verificato un errore durante l'eliminazione." };
+    } catch (error: any) {
+         return { success: false, message: error?.message || "Si è verificato un errore durante l'eliminazione." };
     }
 }

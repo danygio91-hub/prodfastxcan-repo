@@ -21,7 +21,8 @@ import {
 import { recalculateMaterialStock } from '@/lib/stock-sync';
 import { bumpMrpSyncVersion } from '@/lib/mrp-sync';
 import { dissolveWorkGroup } from '@/app/admin/work-group-management/actions';
-import { ensureAdmin } from '@/lib/server-auth';
+import { ensureAdmin, requireAuthenticatedOperator, requireFastForwardOperator } from '@/lib/server-auth';
+import { assertCanWorkOnPhase } from '@/lib/server-auth-guards';
 import { getDerivedJobStatus } from '@/lib/job-status';
 import { getOverallStatus } from '@/lib/types';
 import {
@@ -137,15 +138,9 @@ async function loadPhaseRuntimeContext(): Promise<{
     };
 }
 
-export async function fastForwardToPackaging(jobId: string, opId: string): Promise<{ success: boolean; message: string }> {
+export async function fastForwardToPackaging(jobId: string, _opId?: string): Promise<{ success: boolean; message: string }> {
     try {
-        const opSnap = await adminDb.collection('operators').doc(opId).get();
-        if (!opSnap.exists) throw new Error("Operatore non trovato.");
-        const opData = opSnap.data() as Operator;
-
-        if (!canFastForwardToFinishing(opData)) {
-            throw new Error("Permesso negato: Solo il magazzino o il collaudo possono saltare la produzione per il Phased Rollout.");
-        }
+        await requireFastForwardOperator();
 
         const { phaseTypes, departments } = await loadPhaseRuntimeContext();
         const isGroup = jobId.startsWith('group-');
@@ -828,12 +823,14 @@ export async function abandonOperatorActiveJob(
 export async function handlePhaseScanResult(
     jobId: string,
     phaseId: string,
-    opId: string,
+    _clientOpId: string,
     isCompletion: boolean = false,
     anomalyData?: { hasAnomaly: boolean, anomalyType: string, anomalyNote?: string },
     packagingUpdates?: { jobId: string, actualQty: number }[]
 ): Promise<{ success: boolean; error?: string; message?: string }> {
     try {
+        const verifiedOp = await requireAuthenticatedOperator();
+        const opId = verifiedOp.id;
         const { globalSettings, phaseTypes, departments } = await loadPhaseRuntimeContext();
         if (!isCompletion) {
             // GLOBAL PRE-TRANSACTION CHECK & AUTO-HEALING OF ORPHAN WORKPERIODS
@@ -1002,6 +999,10 @@ export async function handlePhaseScanResult(
             if (idx === -1) throw new Error("Fase non trovata.");
 
             const dependsOnPreparation = resolveDepartmentDependsOnPreparation(data.department, departments);
+            const liveReadinessPhases = updatePhasesMaterialReadiness(phs, { dependsOnPreparation, phaseTypes });
+            assertCanWorkOnPhase(verifiedOp, liveReadinessPhases[idx], phaseTypes, {
+                checkMaterialReady: !isCompletion,
+            });
 
             if (isCompletion) {
                 // Handle Completion: ordina sempre per sequence e applica short-circuit su isIndependent
@@ -1276,11 +1277,13 @@ export async function handlePhaseScanResult(
 export async function handlePhasePause(
     jobId: string,
     phaseId: string,
-    opId: string,
+    _clientOpId: string,
     reason?: string,
     notes?: string
 ): Promise<{ success: boolean; error?: string; message?: string }> {
     try {
+        const verifiedOp = await requireAuthenticatedOperator();
+        const opId = verifiedOp.id;
         const { phaseTypes } = await loadPhaseRuntimeContext();
         const isGroup = jobId.startsWith('group-');
         let pauseProblemPayload: Omit<ProductionProblemReport, 'id'> | null = null;
@@ -1301,6 +1304,7 @@ export async function handlePhasePause(
             const idx = phs.findIndex(p => p.id === phaseId);
 
             if (idx === -1) throw new Error("Fase non trovata.");
+            assertCanWorkOnPhase(verifiedOp, phs[idx], phaseTypes, { checkMaterialReady: false });
 
             // Tutte le letture prima delle scritture
             const opRef = adminDb.collection('operators').doc(opId);

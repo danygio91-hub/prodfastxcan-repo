@@ -3,6 +3,7 @@
 import { adminDb } from '@/lib/firebase-admin';
 import { ODLConfig, DEFAULT_ODL_CONFIG } from '@/lib/odl-config';
 import { revalidatePath } from 'next/cache';
+import { ensureAdmin } from '@/lib/server-auth';
 
 export async function getODLConfig(): Promise<ODLConfig> {
   try {
@@ -34,12 +35,13 @@ export async function getODLConfig(): Promise<ODLConfig> {
 
 export async function saveODLConfig(config: ODLConfig) {
   try {
+    await ensureAdmin();
     await adminDb.collection("settings").doc("odl_config").set(config);
     revalidatePath('/admin/data-management/print');
     revalidatePath('/admin/app-settings');
     return { success: true, message: 'Configurazione ODL salvata con successo.' };
-  } catch (error) {
+  } catch (error: any) {
     console.error("Error saving ODL config:", error);
-    return { success: false, message: 'Errore durante il salvataggio della configurazione.' };
+    return { success: false, message: error?.message || 'Errore durante il salvataggio della configurazione.' };
   }
 }

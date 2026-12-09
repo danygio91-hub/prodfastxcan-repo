@@ -8,6 +8,7 @@ import {
     computeEarlyCompletionSchedulePatch,
     computeRollbackSchedulePatch,
 } from '@/lib/early-completion-utils';
+import { requirePackingOperator } from '@/lib/server-auth';
 
 /**
  * Recupera tutte le commesse candidabili per la Packing List.
@@ -78,6 +79,9 @@ export async function createPackingList(
     items: { jobId: string, quantity: number, weight?: number, packages?: number }[]
 ): Promise<{ success: boolean; message: string; packingListId?: string }> {
     try {
+        const verifiedOp = await requirePackingOperator();
+        const effectiveOperatorId = verifiedOp.id;
+        const effectiveOperatorName = verifiedOp.nome || operatorName || 'Operatore';
         const result = await adminDb.runTransaction(async (transaction) => {
             const plId = await generatePackingListId(transaction);
             const plRef = adminDb.collection('packingLists').doc(plId);
@@ -127,8 +131,8 @@ export async function createPackingList(
             const newPL: PackingList = {
                 id: plId,
                 createdAt: admin.firestore.FieldValue.serverTimestamp(),
-                operatorId,
-                operatorName,
+                operatorId: effectiveOperatorId,
+                operatorName: effectiveOperatorName,
                 items: packingListItems,
                 status: 'active'
             };
@@ -169,6 +173,7 @@ export async function getPackingLists(): Promise<PackingList[]> {
  */
 export async function cancelPackingList(packingListId: string): Promise<{ success: boolean; message: string }> {
     try {
+        await requirePackingOperator();
         await adminDb.runTransaction(async (transaction) => {
             const plRef = adminDb.collection('packingLists').doc(packingListId);
             const plSnap = await transaction.get(plRef);

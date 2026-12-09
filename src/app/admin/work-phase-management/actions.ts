@@ -11,6 +11,7 @@ import {
   type RawMaterialType, // Import RawMaterialType
   type Department,
 } from '@/types';
+import { ensureAdmin } from '@/lib/server-auth';
 
 // --- Schemas ---
 const workPhaseSchema = z.object({
@@ -45,6 +46,11 @@ export async function getDepartments(): Promise<Department[]> {
 
 
 export async function saveWorkPhaseTemplate(formData: FormData) {
+    try {
+        await ensureAdmin();
+    } catch (error: any) {
+        return { success: false, message: error?.message || 'Accesso negato.' };
+    }
     const rawData = {
         id: formData.get('id') || undefined,
         name: formData.get('name'),
@@ -116,25 +122,31 @@ export async function saveWorkPhaseTemplate(formData: FormData) {
 
 export async function deleteWorkPhaseTemplate(id: string): Promise<{ success: boolean; message: string }> {
   try {
+    await ensureAdmin();
     await adminDb.collection("workPhaseTemplates").doc(id).delete();
     revalidatePath('/admin/work-phase-management');
     return { success: true, message: 'Fase eliminata con successo.' };
-  } catch(error) {
-     return { success: false, message: 'Errore durante l\'eliminazione.' };
+  } catch(error: any) {
+     return { success: false, message: error?.message || 'Errore durante l\'eliminazione.' };
   }
 }
 
 export async function deleteSelectedWorkPhaseTemplates(ids: string[]): Promise<{ success: boolean; message: string }> {
-    if (!ids || ids.length === 0) {
-        return { success: false, message: 'Nessun ID fornito per l\'eliminazione.' };
+    try {
+        await ensureAdmin();
+        if (!ids || ids.length === 0) {
+            return { success: false, message: 'Nessun ID fornito per l\'eliminazione.' };
+        }
+        const batch = adminDb.batch();
+        ids.forEach(id => {
+            const docRef = adminDb.collection("workPhaseTemplates").doc(id);
+            batch.delete(docRef);
+        });
+        await batch.commit();
+        revalidatePath('/admin/work-phase-management');
+        return { success: true, message: `${ids.length} fasi eliminate con successo.` };
+    } catch (error: any) {
+        return { success: false, message: error?.message || "Errore durante l'eliminazione." };
     }
-    const batch = adminDb.batch();
-    ids.forEach(id => {
-        const docRef = adminDb.collection("workPhaseTemplates").doc(id);
-        batch.delete(docRef);
-    });
-    await batch.commit();
-    revalidatePath('/admin/work-phase-management');
-    return { success: true, message: `${ids.length} fasi eliminate con successo.` };
 }
 

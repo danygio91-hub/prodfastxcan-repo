@@ -1687,14 +1687,14 @@ const JobTableRow = React.memo(function JobTableRow({
                 <span>{magTime.totalHours.toFixed(1)} h</span>
               </div>
             </TooltipTrigger>
-            <TooltipContent side="top" className="max-w-[320px] text-xs p-2.5 space-y-1.5">
-              <div className="font-bold border-b pb-1 flex items-center justify-between gap-2 text-[11px]">
-                <span>
+            <TooltipContent side="top" className="min-w-[320px] max-w-[420px] w-auto text-xs p-2.5 space-y-1.5">
+              <div className="font-bold border-b pb-1 flex items-center justify-between gap-3 text-[11px]">
+                <span className="shrink-0">
                   {magSubView === 'FINISHING' ? 'Fasi Finitura & Imballo' : 'Fasi Preparazione MAG'}
                 </span>
                 <span
                   className={cn(
-                    "font-mono text-[10px]",
+                    "font-mono text-[10px] shrink-0 whitespace-nowrap",
                     magTime.status === 'HISTORICAL' && "text-emerald-400",
                     magTime.status === 'MANUAL' && "text-sky-400",
                     magTime.status === 'MISSING' && "text-red-400"
@@ -1710,8 +1710,8 @@ const JobTableRow = React.memo(function JobTableRow({
               ) : (
                 <ul className="space-y-1 text-[11px]">
                   {magTime.phasesBreakdown.map((item) => (
-                    <li key={item.phaseId} className="flex items-center justify-between gap-3">
-                      <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
+                    <li key={item.phaseId} className="flex items-center justify-between gap-4">
+                      <span className="inline-flex items-center gap-1.5 min-w-0 flex-1">
                         <span
                           className={cn(
                             "h-2 w-2 rounded-full shrink-0",
@@ -1722,18 +1722,18 @@ const JobTableRow = React.memo(function JobTableRow({
                         />
                         <span className="truncate">{item.phaseName}</span>
                         {item.isIndependent && (
-                          <span className="text-[9px] px-1 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                          <span className="text-[9px] px-1 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 shrink-0">
                             Indip.
                           </span>
                         )}
                       </span>
-                      <span className="font-mono text-[10px] shrink-0 text-right">
+                      <span className="font-mono text-[10px] shrink-0 whitespace-nowrap text-right">
                         {item.source === 'MISSING' ? (
-                          <span className="text-red-400 font-semibold">Mancante</span>
+                          <span className="text-red-400 font-semibold whitespace-nowrap">Mancante</span>
                         ) : (
-                          <span>
+                          <span className="whitespace-nowrap">
                             {item.minutesPerPiece.toFixed(2)}m/pz · <strong>{item.hours.toFixed(2)}h</strong>{' '}
-                            <span className="text-muted-foreground">
+                            <span className="text-muted-foreground whitespace-nowrap">
                               ({item.source === 'HISTORICAL' ? 'Storico' : 'Manuale'})
                             </span>
                           </span>

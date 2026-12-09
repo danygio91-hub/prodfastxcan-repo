@@ -6,6 +6,7 @@ import * as z from 'zod';
 import { adminDb } from '@/lib/firebase-admin';
 import * as admin from 'firebase-admin';
 import { type WorkCycle, type WorkPhaseTemplate } from '@/types';
+import { ensureAdmin } from '@/lib/server-auth';
 
 // --- Schemas ---
 const workCycleSchema = z.object({
@@ -31,6 +32,11 @@ export async function getWorkCycles(): Promise<WorkCycle[]> {
 }
 
 export async function saveWorkCycle(formData: FormData) {
+  try {
+    await ensureAdmin();
+  } catch (error: any) {
+    return { success: false, message: error?.message || 'Accesso negato.' };
+  }
   const rawData = {
     id: formData.get('id') || undefined,
     name: formData.get('name'),
@@ -74,26 +80,33 @@ export async function saveWorkCycle(formData: FormData) {
 
 export async function deleteWorkCycle(id: string): Promise<{ success: boolean; message: string }> {
   try {
+    await ensureAdmin();
     await adminDb.collection("workCycles").doc(id).delete();
     revalidatePath('/admin/work-cycle-management');
     return { success: true, message: 'Ciclo di lavorazione eliminato con successo.' };
-  } catch(error) {
+  } catch (error: any) {
     console.error("Error deleting work cycle:", error);
-    return { success: false, message: 'Errore durante l\'eliminazione del ciclo.' };
+    return { success: false, message: error?.message || "Errore durante l'eliminazione del ciclo." };
   }
 }
 
 export async function deleteSelectedWorkCycles(ids: string[]): Promise<{ success: boolean; message: string }> {
+  try {
+    await ensureAdmin();
     if (!ids || ids.length === 0) {
-        return { success: false, message: 'Nessun ID fornito per l\'eliminazione.' };
+      return { success: false, message: 'Nessun ID fornito per l\'eliminazione.' };
     }
     const batch = adminDb.batch();
     ids.forEach(id => {
-        batch.delete(adminDb.collection("workCycles").doc(id));
+      batch.delete(adminDb.collection("workCycles").doc(id));
     });
     await batch.commit();
     revalidatePath('/admin/work-cycle-management');
     return { success: true, message: `${ids.length} cicli eliminati con successo.` };
+  } catch (error: any) {
+    console.error("Error deleting selected work cycles:", error);
+    return { success: false, message: error?.message || "Errore durante l'eliminazione dei cicli." };
+  }
 }
 
-    
+

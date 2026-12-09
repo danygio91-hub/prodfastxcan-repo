@@ -5,6 +5,8 @@ import { revalidatePath } from 'next/cache';
 import * as z from 'zod';
 import { adminDb } from '@/lib/firebase-admin';
 import { type Operator, type Department } from '@/types';
+import { ensureAdmin } from '@/lib/server-auth';
+import { assertCanManageOperatorTarget } from '@/lib/server-auth-guards';
 
 const AUTH_EMAIL_DOMAIN = 'prodfastxcan.app';
 
@@ -63,23 +65,39 @@ export async function getDepartments(): Promise<Department[]> {
 }
 
 export async function saveOperator(rawData: z.infer<typeof operatorFormSchema>): Promise<{ success: boolean; message: string; errors?: any }> {
-  
-  const validatedFields = operatorFormSchema.safeParse(rawData);
+  try {
+    const actor = await ensureAdmin();
+    const validatedFields = operatorFormSchema.safeParse(rawData);
 
-  if (!validatedFields.success) {
-    return {
-      success: false,
-      message: 'Dati del modulo non validi.',
-      errors: validatedFields.error.flatten().fieldErrors,
-    };
-  }
-  
-  const { id, email } = validatedFields.data;
-  const nome = validatedFields.data.nome.trim();
-  const role = validatedFields.data.role;
-  const nome_normalized = nome.toLowerCase();
-  
-  const dataToSave: Partial<Operator> = {
+    if (!validatedFields.success) {
+      return {
+        success: false,
+        message: 'Dati del modulo non validi.',
+        errors: validatedFields.error.flatten().fieldErrors,
+      };
+    }
+
+    const { id, email } = validatedFields.data;
+    const nome = validatedFields.data.nome.trim();
+    const role = validatedFields.data.role;
+    const nome_normalized = nome.toLowerCase();
+
+    if (id) {
+      const existingSnap = await adminDb.collection("operators").doc(id).get();
+      const existingRole = existingSnap.exists ? (existingSnap.data() as Operator)?.role : undefined;
+      assertCanManageOperatorTarget(actor, {
+        action: 'update',
+        targetExistingRole: existingRole,
+        requestedRole: role,
+      });
+    } else {
+      assertCanManageOperatorTarget(actor, {
+        action: 'create',
+        requestedRole: role,
+      });
+    }
+
+    const dataToSave: Partial<Operator> = {
       nome,
       reparto: validatedFields.data.reparto || [],
       role,
@@ -91,38 +109,52 @@ export async function saveOperator(rawData: z.infer<typeof operatorFormSchema>):
       canManagePackingList: validatedFields.data.canManagePackingList || false,
       isReal: validatedFields.data.isReal ?? true,
       ...(validatedFields.data.skills !== undefined ? { skills: validatedFields.data.skills } : {}),
-  };
+    };
 
-  if (id) {
-    // Update existing operator
-    await adminDb.collection("operators").doc(id).set(dataToSave, { merge: true });
-    revalidatePath('/admin/operator-management');
-    revalidatePath('/admin/attendance-calendar');
-    return { success: true, message: 'Operatore aggiornato con successo.' };
-  } else {
-    // Add new operator
-    const newId = `op-${Date.now()}`;
-    const newOperator: Operator = {
-      id: newId,
-      ...dataToSave,
-      stato: 'inattivo', // Default state for new operators
-      privacySigned: false, // Default privacy status
-    } as Operator;
-    await adminDb.collection("operators").doc(newId).set(newOperator);
-    revalidatePath('/admin/operator-management');
-    revalidatePath('/admin/attendance-calendar');
-    return { success: true, message: 'Operatore aggiunto con successo.' };
+    if (id) {
+      // Update existing operator
+      await adminDb.collection("operators").doc(id).set(dataToSave, { merge: true });
+      revalidatePath('/admin/operator-management');
+      revalidatePath('/admin/attendance-calendar');
+      return { success: true, message: 'Operatore aggiornato con successo.' };
+    } else {
+      // Add new operator
+      const newId = `op-${Date.now()}`;
+      const newOperator: Operator = {
+        id: newId,
+        ...dataToSave,
+        stato: 'inattivo', // Default state for new operators
+        privacySigned: false, // Default privacy status
+      } as Operator;
+      await adminDb.collection("operators").doc(newId).set(newOperator);
+      revalidatePath('/admin/operator-management');
+      revalidatePath('/admin/attendance-calendar');
+      return { success: true, message: 'Operatore aggiunto con successo.' };
+    }
+  } catch (error: any) {
+    console.error("Error saving operator:", error);
+    return { success: false, message: error?.message || "Errore durante il salvataggio dell'operatore." };
   }
 }
 
 export async function deleteOperator(id: string): Promise<{ success: boolean; message: string }> {
   try {
-    await adminDb.collection("operators").doc(id).delete();
+    const actor = await ensureAdmin();
+    const targetRef = adminDb.collection("operators").doc(id);
+    const targetSnap = await targetRef.get();
+    const targetRole = targetSnap.exists ? (targetSnap.data() as Operator)?.role : undefined;
+
+    assertCanManageOperatorTarget(actor, {
+      action: 'delete',
+      targetExistingRole: targetRole,
+    });
+
+    await targetRef.delete();
     revalidatePath('/admin/operator-management');
     revalidatePath('/admin/attendance-calendar');
     return { success: true, message: 'Operatore eliminato con successo.' };
-  } catch (error) {
+  } catch (error: any) {
     console.error("Error deleting operator:", error);
-    return { success: false, message: 'Errore durante l\'eliminazione dell\'operatore.' };
+    return { success: false, message: error?.message || "Errore durante l'eliminazione dell'operatore." };
   }
 }

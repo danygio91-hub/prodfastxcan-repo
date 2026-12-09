@@ -14,6 +14,7 @@ import {
 import { hydrateMaterialWithWithdrawals, getLotResidualSummary } from '@/lib/stock-logic';
 import { convertTimestampsToDates } from '@/lib/utils';
 import { bumpMrpSyncVersion } from '@/lib/mrp-sync';
+import { requireManualWithdrawalOperator } from '@/lib/server-auth';
 
 const manualWithdrawalSchema = z.object({
   materialId: z.string(),
@@ -33,10 +34,19 @@ const manualWithdrawalSchema = z.object({
 export async function logManualWithdrawal(
   data: z.infer<typeof manualWithdrawalSchema>
 ): Promise<{ success: boolean; message: string; hydratedMaterial?: RawMaterial; updatedMaterial?: RawMaterial }> {
+  let verifiedOp;
+  try {
+    verifiedOp = await requireManualWithdrawalOperator();
+  } catch (authError: any) {
+    return { success: false, message: authError?.message || 'Accesso negato.' };
+  }
+
   const validated = manualWithdrawalSchema.safeParse(data);
   if (!validated.success) return { success: false, message: 'Dati non validi.' };
   
-  const { materialId, operatorId, operatorName, lotto, quantity, unit, notes, jobOrderPFs, isFinished } = validated.data;
+  const { materialId, lotto, quantity, unit, notes, jobOrderPFs, isFinished } = validated.data;
+  const operatorId = verifiedOp.id;
+  const operatorName = verifiedOp.nome || validated.data.operatorName || verifiedOp.email || 'Operatore';
   
   if (!isFinished && quantity <= 0) {
       return { success: false, message: "La quantità prelevata deve essere maggiore di zero." };

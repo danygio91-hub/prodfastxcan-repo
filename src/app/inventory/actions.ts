@@ -18,6 +18,7 @@ import {
   getAllowedInventoryInputUnits,
   normInventoryLot,
 } from '@/lib/inventory-ledger-logic';
+import { requireInventoryOperator } from '@/lib/server-auth';
 
 function serializeFirestoreData<T>(obj: T): T {
   return JSON.parse(JSON.stringify(obj));
@@ -122,6 +123,13 @@ const inventoryBatchSchema = z.object({
 export async function registerInventoryBatch(
   formData: FormData
 ): Promise<{ success: boolean; message: string }> {
+  let verifiedOp;
+  try {
+    verifiedOp = await requireInventoryOperator();
+  } catch (authError: any) {
+    return { success: false, message: authError?.message || 'Accesso negato.' };
+  }
+
   const rawData = Object.fromEntries(formData.entries());
 
   const validatedFields = inventoryBatchSchema.safeParse(rawData);
@@ -132,12 +140,8 @@ export async function registerInventoryBatch(
   }
 
   const { materialId, lotto, inputQuantity, packagingId, inputUnit } = validatedFields.data;
-  const operatorId = rawData.operatorId as string;
-  const operatorName = rawData.operatorName as string;
-
-  if (!operatorId || !operatorName) {
-    return { success: false, message: 'Dati operatore mancanti.' };
-  }
+  const operatorId = verifiedOp.id;
+  const operatorName = verifiedOp.nome || (rawData.operatorName as string) || verifiedOp.email || 'Operatore';
 
   const materialRef = adminDb.collection('rawMaterials').doc(materialId);
   const inventoryRef = adminDb.collection('inventoryRecords');

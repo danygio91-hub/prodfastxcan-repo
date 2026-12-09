@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useEffect } from 'react';
+import AdminAuthGuard from '@/components/AdminAuthGuard';
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -79,7 +80,7 @@ const HEADER_FIELD_OPTIONS = [
     { value: 'numeroOdl', label: 'N° ODL' },
 ];
 
-export default function ODLDesignerPage() {
+function ODLDesignerContent() {
   const router = useRouter();
   const { toast } = useToast();
   const [config, setConfig] = useState<ODLConfig>(DEFAULT_ODL_CONFIG);
@@ -939,5 +940,13 @@ export default function ODLDesignerPage() {
         </div>
       </div>
     </div>
+  );
+}
+
+export default function ODLDesignerPage() {
+  return (
+    <AdminAuthGuard>
+      <ODLDesignerContent />
+    </AdminAuthGuard>
   );
 }

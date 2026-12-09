@@ -16,9 +16,12 @@ import {
     getLotResidualSummary,
     normStockLot,
 } from '@/lib/stock-logic';
+import { requireAuthenticatedOperator } from '@/lib/server-auth';
+import { assertCanManageMaterialSession } from '@/lib/server-auth-guards';
 
 export async function startIndependentSession(data: Omit<IndependentMaterialSession, 'id' | 'startedAt' | 'status'>) {
     try {
+        const verifiedOp = await requireAuthenticatedOperator();
         const sessionId = `ms-${Date.now()}`;
         
         // Resolve IDs if PFs are provided in the input list
@@ -46,6 +49,8 @@ export async function startIndependentSession(data: Omit<IndependentMaterialSess
 
         const session: IndependentMaterialSession = {
             ...data,
+            operatorId: verifiedOp.id,
+            operatorName: verifiedOp.nome || data.operatorName || 'Operatore',
             id: sessionId,
             startedAt: admin.firestore.Timestamp.now(),
             status: 'open',
@@ -122,11 +127,13 @@ export const startMaterialSession = startIndependentSession;
 
 export async function addJobsToSession(sessionId: string, jobIdsOrPFs: string[]) {
     try {
+        const verifiedOp = await requireAuthenticatedOperator();
         const sessionRef = adminDb.collection('materialSessions').doc(sessionId);
         await adminDb.runTransaction(async (transaction) => {
             const snap = await transaction.get(sessionRef);
             if (!snap.exists) throw new Error("Sessione non trovata.");
             const data = snap.data() as IndependentMaterialSession;
+            assertCanManageMaterialSession(verifiedOp, data.operatorId);
             
             // Resolve IDs if PFs are provided
             const resolvedIds: string[] = [];
@@ -167,6 +174,7 @@ export async function addJobsToSession(sessionId: string, jobIdsOrPFs: string[])
 
 export async function closeIndependentSession(sessionId: string, closingGrossWeight: number, isFinished: boolean = false) {
     try {
+        const verifiedOp = await requireAuthenticatedOperator();
         const globalSettings = await getGlobalSettings();
         
         await adminDb.runTransaction(async (transaction) => {
@@ -174,6 +182,7 @@ export async function closeIndependentSession(sessionId: string, closingGrossWei
             const sessionSnap = await transaction.get(sessionRef);
             if (!sessionSnap.exists) throw new Error("Sessione non trovata.");
             const session = sessionSnap.data() as IndependentMaterialSession;
+            assertCanManageMaterialSession(verifiedOp, session.operatorId);
 
             const materialRef = adminDb.collection('rawMaterials').doc(session.materialId);
             
@@ -314,10 +323,22 @@ export async function closeIndependentSession(sessionId: string, closingGrossWei
 
 export async function abortMaterialSession(sessionId: string, materialId: string, lotto: string | null) {
     try {
+        const verifiedOp = await requireAuthenticatedOperator();
         await adminDb.runTransaction(async (transaction) => {
             const sessionRef = adminDb.collection("materialSessions").doc(sessionId);
             const materialRef = adminDb.collection("rawMaterials").doc(materialId);
-            const matSnap = await transaction.get(materialRef);
+            const [sessionSnap, matSnap] = await Promise.all([
+                transaction.get(sessionRef),
+                transaction.get(materialRef),
+            ]);
+
+            if (sessionSnap.exists) {
+                const session = sessionSnap.data() as IndependentMaterialSession;
+                assertCanManageMaterialSession(verifiedOp, session.operatorId);
+            } else {
+                // Solo admin/supervisor o chi gestisce sessioni globali può forzare sblocco di sessione già rimossa
+                assertCanManageMaterialSession(verifiedOp, '__orphan_session__');
+            }
             
             // EMERGENCY LOCK RELEASE (FASE 89: Rimuove activeSessionId: null su TUTTI i sub-batch del lotto normalizzato)
             if (matSnap.exists && lotto) {
@@ -346,7 +367,7 @@ export async function abortMaterialSession(sessionId: string, materialId: string
         return { success: true, message: "Sessione annullata e lotto sbloccato con successo." };
     } catch (e) {
         console.error("Abort session error:", e);
-        return { success: false, message: "Errore durante l'annullamento della sessione." };
+        return { success: false, message: e instanceof Error ? e.message : "Errore durante l'annullamento della sessione." };
     }
 }
 
