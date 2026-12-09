@@ -37,14 +37,14 @@ export const ActiveJobProvider = ({ children }: { children: ReactNode }) => {
   const [localViewedJobId, setLocalViewedJobId] = useState<string | null>(null);
 
   // The source of truth for the active job ID is local (scanned) or the operator context (active work)
-  const activeJobId = localViewedJobId || operator?.activeJobId || null;
+  const activeJobId = localViewedJobId || operator?.activeJobDocId || operator?.activeJobId || null;
 
   const setActiveJobId = useCallback(async (jobId: string | null) => {
     if (!operator) return;
     try {
         if (jobId === null) {
             // FASE 76: Abbandono esplicito — chiude eventuali workPeriods aperti (end === null) nel DB prima di azzerare activeJobId
-            const previousJobId = localViewedJobId || operator.activeJobId || null;
+            const previousJobId = localViewedJobId || operator.activeJobDocId || operator.activeJobId || null;
             setLocalViewedJobId(null);
             setActiveJobState(null);
             try {
@@ -52,7 +52,13 @@ export const ActiveJobProvider = ({ children }: { children: ReactNode }) => {
                 await abandonOperatorActiveJob(operator.id, previousJobId);
             } catch {
                 const operatorRef = doc(db, "operators", operator.id);
-                await updateDoc(operatorRef, { activeJobId: null, activePhaseName: null, stato: 'inattivo' });
+                await updateDoc(operatorRef, {
+                    activeJobId: null,
+                    activeJobDocId: null,
+                    activePhaseName: null,
+                    activeSessionStart: null,
+                    stato: 'inattivo',
+                });
             }
         } else {
             // Just scanning/viewing: ONLY update local state. Do NOT mutate DB!

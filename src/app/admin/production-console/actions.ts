@@ -10,7 +10,7 @@ import { ensureAdmin } from '@/lib/server-auth';
 import type { JobOrder, JobPhase, Department, Operator, WorkGroup, MaterialWithdrawal, RawMaterial, WorkPhaseTemplate, Article } from '@/types';
 import { getProductionTimeAnalysisReport as fetchProductionTimeAnalysisReport } from '@/app/admin/reports/actions';
 import { pulseOperatorsForJob } from '@/lib/job-sync-server';
-import { convertTimestampsToDates, normalizeDateStr, parseRobustDate } from '@/lib/utils';
+import { areJobIdsEquivalent, convertTimestampsToDates, normalizeDateStr, parseRobustDate } from '@/lib/utils';
 import { getOverallStatus } from '@/lib/types';
 import { getGlobalSettings } from '@/lib/settings-actions';
 import { DEFAULT_GLOBAL_SETTINGS } from '@/lib/settings-types';
@@ -232,11 +232,15 @@ export async function forceFinishProduction(jobId: string, uid: string | undefin
         }
 
         // Also update operators' status if they were working on these phases
+        const pulseNow = Date.now();
         for (const opId of Array.from(operatorIdsToPulse)) {
             transaction.update(adminDb.collection('operators').doc(opId), {
                 stato: 'inattivo',
                 activePhaseName: null,
-                activeJobId: null
+                activeJobId: null,
+                activeJobDocId: null,
+                activeSessionStart: null,
+                syncPulse: pulseNow,
             });
         }
     });
@@ -355,36 +359,89 @@ export async function revertPhaseCompletion(jobId: string, phaseId: string, uid:
   } catch (error) { return { success: false, message: error instanceof Error ? error.message : "Errore." }; }
 }
 
-export async function forcePauseOperators(jobId: string, operatorIdsToPause: string[], uid: string | undefined | null, reason?: string, notes?: string): Promise<{ success: boolean; message: string }> {
+export async function forcePauseOperators(
+  jobId: string,
+  operatorIdsToPause: string[],
+  uid: string | undefined | null,
+  reason?: string,
+  notes?: string,
+  customEndTimeIso?: string
+): Promise<{ success: boolean; message: string }> {
   try {
     await ensureAdmin(uid);
-    const isGroup = jobId.startsWith('group-');
-    await adminDb.runTransaction(async (transaction: admin.firestore.Transaction) => {
-        const { itemRef, itemSnap: itemSnap } = await getItemRefAndSnap(adminDb, jobId, transaction);
-      if (!itemSnap.exists) throw new Error('Non trovato.');
-      const itemData = itemSnap.data() as any;
-      
-      const updatedPhases = itemData.phases.map((phase: JobPhase) => {
-        if (phase.status === 'in-progress') {
-          const updatedWorkPeriods = (phase.workPeriods || []).map(wp => { 
-            if (wp.end === null && operatorIdsToPause.includes(wp.operatorId)) { 
-              return { ...wp, end: new Date(), reason }; 
-            } 
-            return wp; 
-          });
-          const isAnyoneStillWorking = updatedWorkPeriods.some(wp => wp.end === null);
-          
-          let newPhaseStatus = isAnyoneStillWorking ? 'in-progress' : 'paused' as const;
-          let newPauseReason = isAnyoneStillWorking ? phase.pauseReason : reason;
+    const { phaseTypes } = await loadConsolePhaseRuntimeContext();
+    const now = new Date();
+    let endDate = now;
+    if (customEndTimeIso) {
+      const parsedEnd = new Date(customEndTimeIso);
+      if (isNaN(parsedEnd.getTime())) {
+        throw new Error('Orario di chiusura personalizzato non valido.');
+      }
+      if (parsedEnd.getTime() > now.getTime()) {
+        throw new Error("L'orario di chiusura non può essere nel futuro.");
+      }
+      endDate = parsedEnd;
+    }
 
-          const updatedPhase = { 
-            ...phase, 
-            workPeriods: updatedWorkPeriods, 
+    const isGroup = jobId.startsWith('group-');
+    const pulseNow = Date.now();
+    const pulseTargets = new Set<string>([jobId]);
+    let unlockedOrphanProfile = false;
+
+    await adminDb.runTransaction(async (transaction: admin.firestore.Transaction) => {
+      const { itemRef, itemSnap } = await getItemRefAndSnap(adminDb, jobId, transaction);
+      const opSnaps = await Promise.all(
+        operatorIdsToPause.map((opId) => transaction.get(adminDb.collection('operators').doc(opId)))
+      );
+
+      if (!itemSnap.exists) {
+        // Sblocca comunque i profili operatore se la commessa è stata eliminata
+        unlockedOrphanProfile = true;
+        opSnaps.forEach((opSnap) => {
+          if (opSnap.exists) {
+            transaction.update(opSnap.ref, {
+              stato: 'inattivo',
+              activePhaseName: null,
+              activeJobId: null,
+              activeJobDocId: null,
+              activeSessionStart: null,
+              syncPulse: pulseNow,
+            });
+          }
+        });
+        return;
+      }
+
+      const itemData = itemSnap.data() as any;
+      pulseTargets.add(itemRef.id);
+      if (itemData.ordinePF) {
+        pulseTargets.add(itemData.ordinePF);
+      }
+
+      const updatedPhases = (itemData.phases || []).map((phase: JobPhase) => {
+        if (phase.status === 'in-progress') {
+          const updatedWorkPeriods = (phase.workPeriods || []).map((wp) => {
+            if (wp.end === null && operatorIdsToPause.includes(wp.operatorId)) {
+              const wpStart = parseRobustDate(wp.start);
+              if (customEndTimeIso && wpStart && endDate.getTime() < wpStart.getTime()) {
+                throw new Error("L'orario di chiusura non può essere precedente all'inizio della timbratura.");
+              }
+              return { ...wp, end: endDate, reason };
+            }
+            return wp;
+          });
+          const isAnyoneStillWorking = updatedWorkPeriods.some((wp) => wp.end === null);
+
+          const newPhaseStatus = isAnyoneStillWorking ? 'in-progress' : ('paused' as const);
+          const newPauseReason = isAnyoneStillWorking ? phase.pauseReason : reason;
+
+          const updatedPhase = {
+            ...phase,
+            workPeriods: updatedWorkPeriods,
             status: newPhaseStatus,
-            pauseReason: newPauseReason
+            pauseReason: newPauseReason,
           };
 
-          // Handle 'Manca Materiale' automatically
           if (reason === 'Manca Materiale') {
             updatedPhase.materialStatus = 'missing';
             updatedPhase.materialReady = false;
@@ -395,16 +452,19 @@ export async function forcePauseOperators(jobId: string, operatorIdsToPause: str
         return phase;
       });
 
-      const dummyJobForStatus = { ...itemData, phases: updatedPhases, isProblemReported: reason === 'Manca Materiale' || (reason === 'Altro' && !!notes) };
-      const newStatus = getOverallStatus(dummyJobForStatus);
-      
+      const dummyJobForStatus = {
+        ...itemData,
+        phases: updatedPhases,
+        isProblemReported: reason === 'Manca Materiale' || (reason === 'Altro' && !!notes),
+      };
+      const newStatus = getOverallStatus(dummyJobForStatus, phaseTypes);
+
       const updatePayload: any = { phases: updatedPhases, status: newStatus };
 
-      // Update global problem status if 'Manca Materiale' or 'Altro' with notes
       if (reason === 'Manca Materiale') {
         updatePayload.isProblemReported = true;
         updatePayload.problemType = 'MANCA_MATERIALE';
-        updatePayload.problemNotes = notes || 'Sospeso forzatamente dall\'Admin per mancanza materiale.';
+        updatePayload.problemNotes = notes || "Sospeso forzatamente dall'Admin per mancanza materiale.";
         updatePayload.problemReportedBy = 'Admin';
       } else if (reason === 'Altro' && notes) {
         updatePayload.isProblemReported = true;
@@ -413,24 +473,37 @@ export async function forcePauseOperators(jobId: string, operatorIdsToPause: str
         updatePayload.problemReportedBy = 'Admin';
       }
 
-      transaction.update(itemRef, updatePayload);
-      
-      // --- CASCADE UPDATE TO CHILDREN ---
       if (isGroup) {
-          await propagateGroupUpdatesToJobs(transaction, { ...itemData, ...updatePayload } as WorkGroup);
+        await propagateGroupUpdatesToJobs(transaction, { ...itemData, ...updatePayload } as WorkGroup);
       }
-      // ----------------------------------
-      
-      operatorIdsToPause.forEach(opId => { 
-          transaction.update(adminDb.collection("operators").doc(opId), { stato: 'inattivo', activePhaseName: null, activeJobId: null }); 
+
+      transaction.update(itemRef, updatePayload);
+
+      opSnaps.forEach((opSnap) => {
+        if (opSnap.exists) {
+          transaction.update(opSnap.ref, {
+            stato: 'inattivo',
+            activePhaseName: null,
+            activeJobId: null,
+            activeJobDocId: null,
+            activeSessionStart: null,
+            syncPulse: pulseNow,
+          });
+        }
       });
-
     });
-    revalidatePath('/admin/production-console');
-    await pulseOperatorsForJob(jobId);
-    return { success: true, message: `Pausa forzata registrata con causale.` };
 
-  } catch (error) { return { success: false, message: error instanceof Error ? error.message : "Errore." }; }
+    revalidatePath('/admin/production-console');
+    await pulseOperatorsForJob(Array.from(pulseTargets));
+    return {
+      success: true,
+      message: unlockedOrphanProfile
+        ? 'Commessa non trovata su Firestore: profilo operatore sbloccato.'
+        : 'Pausa forzata registrata con causale.',
+    };
+  } catch (error) {
+    return { success: false, message: error instanceof Error ? error.message : 'Errore.' };
+  }
 }
 
 async function internalForceCompleteJob(transaction: admin.firestore.Transaction, jobId: string, uid: string) {
@@ -506,11 +579,15 @@ async function internalForceCompleteJob(transaction: admin.firestore.Transaction
     }
 
     // De-attivazione operatori
+    const pulseNow = Date.now();
     for (const opId of Array.from(operatorIdsToPulse)) {
         transaction.update(adminDb.collection('operators').doc(opId), {
             stato: 'inattivo',
             activePhaseName: null,
-            activeJobId: null
+            activeJobId: null,
+            activeJobDocId: null,
+            activeSessionStart: null,
+            syncPulse: pulseNow,
         });
     }
 
@@ -590,11 +667,15 @@ export async function resetSingleCompletedJobOrder(jobId: string, uid: string): 
       }
 
       // De-activate operators
+      const pulseNow = Date.now();
       for (const opId of Array.from(operatorIdsToPulse)) {
           transaction.update(adminDb.collection('operators').doc(opId), {
               stato: 'inattivo',
               activePhaseName: null,
-              activeJobId: null // For reset, we actually want to kick them out as the job is now 'planned' or deleted (if group)
+              activeJobId: null, // For reset, we actually want to kick them out as the job is now 'planned' or deleted (if group)
+              activeJobDocId: null,
+              activeSessionStart: null,
+              syncPulse: pulseNow,
           });
       }
     });
@@ -1022,7 +1103,14 @@ export async function getRawMaterialsByCodes(codes: string[]): Promise<RawMateri
     return materials;
 }
 
-export async function getOperatorDashboardData(operatorId: string, activeJobId?: string | null, activePhaseName?: string | null) {
+export async function getOperatorDashboardData(
+    operatorId: string,
+    activeJobId?: string | null,
+    activePhaseName?: string | null,
+    uid?: string | null
+) {
+    await ensureAdmin(uid);
+
     const startOfToday = new Date();
     startOfToday.setHours(0, 0, 0, 0);
     // Buffer per assorbire differenze di fuso orario (es. CEST vs UTC)
@@ -1031,34 +1119,70 @@ export async function getOperatorDashboardData(operatorId: string, activeJobId?:
     const timeline: any[] = [];
     const activeOrPausedJobs: any[] = [];
 
-    // Fetch recently updated jobs AND jobs in active/custom statuses to guarantee we don't miss anything
-    const [recentSnap, activeSnap1, activeSnap2] = await Promise.all([
+    const ACTIVE_DASHBOARD_STATUSES = [
+        'IN_PREPARAZIONE',
+        'IN_PRODUZIONE',
+        'QLTY_PACK',
+        'FINE_PRODUZIONE',
+        'FINE PRODUZIONE',
+        'paused',
+        'suspended',
+        'production',
+        'In Lavorazione',
+        'in-progress',
+    ];
+
+    // FASE 129-BIS: Interrogazioni mirate senza CHIUSO / In Pianificazione / In Attesa su jobOrders + workGroups
+    const [opSnap, recentJobsSnap, activeJobsSnap, recentGroupsSnap, activeGroupsSnap] = await Promise.all([
+        adminDb.collection('operators').doc(operatorId).get(),
         adminDb.collection('jobOrders').where('updatedAt', '>=', admin.firestore.Timestamp.fromDate(startOfToday)).get(),
-        adminDb.collection('jobOrders').where('status', 'in', ['production', 'suspended', 'paused', 'FINE PRODUZIONE', 'QLTY_PACK', 'IN_PRODUZIONE', 'FINE_PRODUZIONE', 'CHIUSO', 'In Lavorazione', 'In Pianificazione']).get(),
-        adminDb.collection('jobOrders').where('status', 'in', ['DA_INIZIARE', 'IN_PREPARAZIONE', 'PRONTO_PROD', 'in_preparazione', 'da_iniziare', 'pronto_prod', 'In Attesa']).get()
+        adminDb.collection('jobOrders').where('status', 'in', ACTIVE_DASHBOARD_STATUSES).get(),
+        adminDb.collection('workGroups').where('updatedAt', '>=', admin.firestore.Timestamp.fromDate(startOfToday)).get(),
+        adminDb.collection('workGroups').where('status', 'in', ACTIVE_DASHBOARD_STATUSES).get(),
     ]);
 
-    const allDocs = new Map();
-    recentSnap.docs.forEach(d => allDocs.set(d.id, d.data()));
-    activeSnap1.docs.forEach(d => allDocs.set(d.id, d.data()));
-    activeSnap2.docs.forEach(d => allDocs.set(d.id, d.data()));
+    const opProfile = opSnap.exists ? (opSnap.data() as Partial<Operator>) : null;
+    const allDocs = new Map<string, { data: any; isGroup: boolean }>();
+    recentJobsSnap.docs.forEach((d) => allDocs.set(d.id, { data: d.data(), isGroup: false }));
+    activeJobsSnap.docs.forEach((d) => allDocs.set(d.id, { data: d.data(), isGroup: false }));
+    recentGroupsSnap.docs.forEach((d) => allDocs.set(d.id, { data: d.data(), isGroup: true }));
+    activeGroupsSnap.docs.forEach((d) => allDocs.set(d.id, { data: d.data(), isGroup: true }));
 
-    // Ensure we have the operator's active job even if it's old and not updated
-    const sanitizedActiveJobId = activeJobId ? decodeURIComponent(activeJobId) : null;
+    const resolvedActiveJobDocId = opProfile?.activeJobDocId || null;
+    const sanitizedActiveJobId = opProfile?.activeJobId
+        ? decodeURIComponent(opProfile.activeJobId)
+        : activeJobId
+            ? decodeURIComponent(activeJobId)
+            : null;
+    const resolvedActivePhaseName = opProfile?.activePhaseName ?? activePhaseName ?? null;
+    const lookupTarget = resolvedActiveJobDocId || sanitizedActiveJobId;
 
-    if (sanitizedActiveJobId && !allDocs.has(sanitizedActiveJobId)) {
-        const isGroup = sanitizedActiveJobId.startsWith('group-');
-        const activeDoc = await adminDb.collection(isGroup ? 'workGroups' : 'jobOrders').doc(sanitizedActiveJobId).get();
-        if (activeDoc.exists) {
-            allDocs.set(sanitizedActiveJobId, activeDoc.data());
+    if (lookupTarget && !allDocs.has(lookupTarget)) {
+        const { itemRef, itemSnap } = await getItemRefAndSnap(adminDb, lookupTarget);
+        if (itemSnap.exists) {
+            allDocs.set(itemRef.id, { data: itemSnap.data(), isGroup: itemRef.id.startsWith('group-') });
         }
     }
 
-    allDocs.forEach((jobData, id) => {
+    allDocs.forEach(({ data: jobData, isGroup }, id) => {
+        // Evita duplicazione su job figli quando il workGroup genitore è già presente nella mappa
+        if (!isGroup && jobData.workGroupId && allDocs.has(jobData.workGroupId)) {
+            return;
+        }
+
         try {
+            const displayJobPF = jobData.ordinePF || (Array.isArray(jobData.jobOrderPFs) ? jobData.jobOrderPFs.join(', ') : null) || id;
+            const matchesOperatorJob = Boolean(
+                (resolvedActiveJobDocId && areJobIdsEquivalent(resolvedActiveJobDocId, id)) ||
+                (sanitizedActiveJobId && (
+                    areJobIdsEquivalent(sanitizedActiveJobId, id) ||
+                    areJobIdsEquivalent(sanitizedActiveJobId, jobData.ordinePF) ||
+                    areJobIdsEquivalent(sanitizedActiveJobId, displayJobPF)
+                ))
+            );
+
             (jobData.phases || []).forEach((phase: any) => {
                 let isOperatorActiveInPhase = false;
-                let unclosedWpStart: any = null;
 
                 (phase.workPeriods || []).forEach((wp: any, wpIndex: number) => {
                     if (wp.operatorId === operatorId) {
@@ -1068,13 +1192,12 @@ export async function getOperatorDashboardData(operatorId: string, activeJobId?:
 
                             if (!wp.end) {
                                 isOperatorActiveInPhase = true;
-                                unclosedWpStart = wpStart;
                             }
-                            
+
                             if (wpStart && !isNaN(wpStart.getTime()) && (!wp.end || wpStart >= startOfToday)) {
                                 timeline.push({
                                     jobId: id,
-                                    jobOrderPF: jobData.ordinePF,
+                                    jobOrderPF: displayJobPF,
                                     details: jobData.details,
                                     phaseId: phase.id,
                                     phaseName: phase.name,
@@ -1090,8 +1213,8 @@ export async function getOperatorDashboardData(operatorId: string, activeJobId?:
                     }
                 });
 
-                // If this is the operator's officially active/paused phase, OR they are actively working on it
-                if ((sanitizedActiveJobId === id && phase.name === activePhaseName) || isOperatorActiveInPhase) {
+                // Se è la fase ufficialmente agganciata dell'operatore oppure ha un workPeriod aperto
+                if ((matchesOperatorJob && resolvedActivePhaseName && phase.name === resolvedActivePhaseName) || isOperatorActiveInPhase) {
                     try {
                         const calculateMs = (p: any) => (p.workPeriods || []).reduce((acc: number, w: any) => {
                             if (!w.start) return acc;
@@ -1108,9 +1231,9 @@ export async function getOperatorDashboardData(operatorId: string, activeJobId?:
                         const detectedMinutes = calculateMs(phase) / 60000;
                         const expectedMinutes = (phase.expectedMinutesPerPiece || 0) * (jobData.qta || jobData.totalQuantity || 0);
 
-                        if (!activeOrPausedJobs.some(j => j.jobId === id && j.phaseId === phase.id)) {
-                            // Find the very first workPeriod start time for this operator in this phase
-                            const firstWpForOp = (phase.workPeriods || []).find((w: any) => w.operatorId === operatorId && w.start);
+                        if (!activeOrPausedJobs.some((j) => j.jobId === id && j.phaseId === phase.id)) {
+                            const openWp = (phase.workPeriods || []).find((w: any) => w.operatorId === operatorId && w.end === null && w.start);
+                            const firstWpForOp = openWp || (phase.workPeriods || []).find((w: any) => w.operatorId === operatorId && w.start);
                             let globalSessionStart = null;
                             if (firstWpForOp && firstWpForOp.start) {
                                 try {
@@ -1118,19 +1241,19 @@ export async function getOperatorDashboardData(operatorId: string, activeJobId?:
                                     if (!isNaN(stDate.getTime())) {
                                         globalSessionStart = stDate.toISOString();
                                     }
-                                } catch(e) {}
+                                } catch (e) {}
                             }
 
                             activeOrPausedJobs.push({
                                 jobId: id,
-                                jobOrderPF: jobData.ordinePF || jobData.cliente,
+                                jobOrderPF: displayJobPF || jobData.cliente,
                                 details: jobData.details,
                                 phaseId: phase.id,
                                 phaseName: phase.name,
                                 phaseStatus: phase.status,
                                 expectedMinutes,
                                 detectedMinutes,
-                                sessionStart: globalSessionStart
+                                sessionStart: globalSessionStart,
                             });
                         }
                     } catch (err) {
@@ -1158,6 +1281,21 @@ export async function editOperatorWorkPeriodTime(
     await ensureAdmin(uid);
     const isGroup = jobId.startsWith('group-');
     try {
+        const startDate = new Date(newStartIso);
+        if (isNaN(startDate.getTime())) {
+            throw new Error("Orario di inizio non valido.");
+        }
+        let endDate: Date | null = null;
+        if (newEndIso) {
+            endDate = new Date(newEndIso);
+            if (isNaN(endDate.getTime())) {
+                throw new Error("Orario di fine non valido.");
+            }
+            if (endDate.getTime() < startDate.getTime()) {
+                throw new Error("L'orario di fine non può essere precedente all'inizio.");
+            }
+        }
+
         let articleCodeToUpdate = '';
 
         await adminDb.runTransaction(async (t) => {
@@ -1174,22 +1312,27 @@ export async function editOperatorWorkPeriodTime(
                 throw new Error("Log di lavoro non trovato.");
             }
 
-            phase.workPeriods[workPeriodIndex].start = admin.firestore.Timestamp.fromDate(new Date(newStartIso));
-            if (newEndIso) {
-                phase.workPeriods[workPeriodIndex].end = admin.firestore.Timestamp.fromDate(new Date(newEndIso));
-            }
-
-            t.update(itemRef, { phases, updatedAt: admin.firestore.FieldValue.serverTimestamp() });
-
+            const childRefs: admin.firestore.DocumentReference[] = [];
             if (isGroup) {
                 const groupData = itemData as WorkGroup;
                 for (const id of groupData.jobOrderIds || []) {
                     const { itemRef: childRef } = await getItemRefAndSnap(adminDb, id, t);
-                    t.update(childRef, { phases, updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+                    childRefs.push(childRef);
                 }
                 articleCodeToUpdate = groupData.details;
             } else {
                 articleCodeToUpdate = (itemData as JobOrder).details;
+            }
+
+            phase.workPeriods[workPeriodIndex].start = admin.firestore.Timestamp.fromDate(startDate);
+            if (endDate) {
+                phase.workPeriods[workPeriodIndex].end = admin.firestore.Timestamp.fromDate(endDate);
+            }
+
+            t.update(itemRef, { phases, updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+
+            for (const childRef of childRefs) {
+                t.update(childRef, { phases, updatedAt: admin.firestore.FieldValue.serverTimestamp() });
             }
         });
 
@@ -1208,10 +1351,26 @@ export async function reopenOperatorPhase(jobId: string, phaseId: string, operat
     await ensureAdmin(uid);
     const isGroup = jobId.startsWith('group-');
     try {
+        const { phaseTypes } = await loadConsolePhaseRuntimeContext();
+        const pulseTargets = new Set<string>([jobId]);
+        const pulseNow = Date.now();
+
         await adminDb.runTransaction(async (t) => {
             const { itemRef, itemSnap: snap } = await getItemRefAndSnap(adminDb, jobId, t);
             if (!snap.exists) throw new Error("Elemento non trovato.");
             const itemData = snap.data() as JobOrder | WorkGroup;
+            pulseTargets.add(itemRef.id);
+            if ((itemData as any).ordinePF) {
+                pulseTargets.add((itemData as any).ordinePF);
+            }
+
+            const childRefs: admin.firestore.DocumentReference[] = [];
+            if (isGroup) {
+                for (const id of itemData.jobOrderIds || []) {
+                    const { itemRef: childRef } = await getItemRefAndSnap(adminDb, id, t);
+                    childRefs.push(childRef);
+                }
+            }
             
             const phases = [...(itemData.phases || [])];
             const pIdx = phases.findIndex(p => p.id === phaseId);
@@ -1221,7 +1380,7 @@ export async function reopenOperatorPhase(jobId: string, phaseId: string, operat
             phases[pIdx].forced = false;
 
             const dummyJob = { ...itemData, phases } as any;
-            const newStatus = getOverallStatus(dummyJob);
+            const newStatus = getOverallStatus(dummyJob, phaseTypes);
 
             const updates: any = { 
                 phases, 
@@ -1235,22 +1394,22 @@ export async function reopenOperatorPhase(jobId: string, phaseId: string, operat
 
             t.update(itemRef, updates);
 
-            if (isGroup) {
-                for (const id of itemData.jobOrderIds || []) {
-                    const { itemRef: childRef } = await getItemRefAndSnap(adminDb, id, t);
-                    t.update(childRef, updates);
-                }
+            for (const childRef of childRefs) {
+                t.update(childRef, updates);
             }
 
             t.update(adminDb.collection('operators').doc(operatorId), {
                 stato: 'in pausa',
                 activeJobId: (itemData as any).ordinePF || jobId,
-                activePhaseName: null
+                activeJobDocId: itemRef.id,
+                activePhaseName: null,
+                activeSessionStart: null,
+                syncPulse: pulseNow,
             });
         });
 
         revalidatePath('/admin/production-console');
-        await pulseOperatorsForJob(jobId);
+        await pulseOperatorsForJob(Array.from(pulseTargets));
         return { success: true, message: "Fase riaperta. Operatore in pausa." };
     } catch (e) {
         return { success: false, message: e instanceof Error ? e.message : "Errore durante la riapertura." };

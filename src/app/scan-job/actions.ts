@@ -43,6 +43,20 @@ import { computeEarlyCompletionSchedulePatch } from '@/lib/early-completion-util
 export { dissolveWorkGroup };
 
 import { pulseOperatorsForJob } from '@/lib/job-sync-server';
+import { getItemRefAndSnap } from '@/lib/firestore-utils';
+
+const ACTIVE_TIMER_STATUSES = [
+    'IN_PREPARAZIONE',
+    'IN_PRODUZIONE',
+    'QLTY_PACK',
+    'FINE_PRODUZIONE',
+    'FINE PRODUZIONE',
+    'in-progress',
+    'production',
+    'paused',
+    'suspended',
+    'In Lavorazione',
+];
 
 function convertTimestampsToDates(obj: any): any {
     if (obj === null || typeof obj !== 'object') return obj;
@@ -145,6 +159,7 @@ export async function fastForwardToPackaging(jobId: string, _opId?: string): Pro
 
         const { phaseTypes, departments } = await loadPhaseRuntimeContext();
         const isGroup = jobId.startsWith('group-');
+        const pulseTargets = new Set<string>([jobId]);
         await adminDb.runTransaction(async (transaction) => {
             let itemRef;
             let snap;
@@ -158,6 +173,8 @@ export async function fastForwardToPackaging(jobId: string, _opId?: string): Pro
             }
             if (!snap.exists) throw new Error("Commessa non trovata.");
             const data = snap.data() as JobOrder;
+            pulseTargets.add(itemRef.id);
+            if (data.ordinePF) pulseTargets.add(data.ordinePF);
 
             const phs = [...(data.phases || [])];
             let modified = false;
@@ -230,11 +247,15 @@ export async function fastForwardToPackaging(jobId: string, _opId?: string): Pro
                 transaction.update(childRef, updates);
             }
 
+            const pulseNow = Date.now();
             for (const kickedOpId of Array.from(operatorIdsToPulse)) {
                 transaction.update(adminDb.collection('operators').doc(kickedOpId), {
                     stato: 'inattivo',
                     activePhaseName: null,
-                    activeJobId: null
+                    activeJobId: null,
+                    activeJobDocId: null,
+                    activeSessionStart: null,
+                    syncPulse: pulseNow,
                 });
             }
         });
@@ -242,7 +263,7 @@ export async function fastForwardToPackaging(jobId: string, _opId?: string): Pro
         await bumpMrpSyncVersion('jobsBom', 'scan-job:fastForwardProductionPhases');
         revalidatePath('/scan-job');
         revalidatePath('/admin/production-console');
-        await pulseOperatorsForJob(jobId);
+        await pulseOperatorsForJob(Array.from(pulseTargets));
 
         return { success: true, message: "Fast-Forward completato. La commessa è ora pronta per il Collaudo/Packaging." };
     } catch (e) {
@@ -463,15 +484,23 @@ export async function updateOperatorStatus(opId: string, jobId: string | null, p
     if (!opId) return;
 
     let displayJobId = jobId;
+    let resolvedDocId = jobId;
     if (jobId && !jobId.startsWith('group-')) {
-        const { jobSnap } = await getJobOrderRefAndSnap(jobId);
+        const { jobRef, jobSnap } = await getJobOrderRefAndSnap(jobId);
         if (jobSnap.exists) {
             const data = jobSnap.data() as any;
             displayJobId = data.ordinePF || jobId;
+            resolvedDocId = jobRef.id;
         }
     }
 
-    await adminDb.collection('operators').doc(opId).update({ activeJobId: displayJobId || null, activePhaseName: phaseName || null, stato: displayJobId ? 'attivo' : 'inattivo' });
+    await adminDb.collection('operators').doc(opId).update({
+        activeJobId: displayJobId || null,
+        activeJobDocId: displayJobId ? resolvedDocId : null,
+        activePhaseName: phaseName || null,
+        ...(displayJobId && phaseName ? {} : { activeSessionStart: null }),
+        stato: displayJobId ? 'attivo' : 'inattivo',
+    });
     return { success: true };
 }
 
@@ -675,7 +704,10 @@ export async function isOperatorActiveOnAnyJob(
                 return { available: true };
             }
             // Confronto normalizzato case-insensitive ignorando differenza tra '/' e '-'
-            if (areJobIdsEquivalent(data.activeJobId, currentJobId)) {
+            if (
+                areJobIdsEquivalent(data.activeJobId, currentJobId) ||
+                (data.activeJobDocId && areJobIdsEquivalent(data.activeJobDocId, currentJobId))
+            ) {
                 return { available: true };
             }
             return {
@@ -704,17 +736,10 @@ export async function abandonOperatorActiveJob(
         if (!opId) return { success: false, error: "ID operatore mancante." };
         const { phaseTypes, departments } = await loadPhaseRuntimeContext();
         const now = new Date();
-        const statusesToCheck = [
-            'DA_INIZIARE',
-            'IN_PREPARAZIONE',
-            'IN_PRODUZIONE',
-            'PRONTO_PROD',
-            'FINE_PRODUZIONE',
-            'in-progress',
-            'production',
-            'paused',
-            'suspended',
-        ];
+        const opDocSnap = await adminDb.collection('operators').doc(opId).get();
+        const opDocData = opDocSnap.exists ? (opDocSnap.data() as any) : null;
+
+        let healedAnyTargeted = false;
 
         const healDocPhases = async (docRef: admin.firestore.DocumentReference, docData: any, isGroupDoc: boolean) => {
             const phases = Array.isArray(docData.phases) ? [...docData.phases] : [];
@@ -740,6 +765,7 @@ export async function abandonOperatorActiveJob(
             }
 
             if (modified) {
+                healedAnyTargeted = true;
                 const dependsOnPreparation = resolveDepartmentDependsOnPreparation(docData.department, departments);
                 const updatedPhases = updatePhasesMaterialReadiness(phases, { dependsOnPreparation, phaseTypes });
                 const newStatus = getOverallStatus({ ...docData, phases: updatedPhases }, phaseTypes);
@@ -760,52 +786,51 @@ export async function abandonOperatorActiveJob(
             }
         };
 
-        // 1. Se conosciamo currentJobId, curiamo subito il documento specifico
-        if (currentJobId) {
-            if (currentJobId.startsWith('group-')) {
-                const gRef = adminDb.collection('workGroups').doc(currentJobId);
-                const gSnap = await gRef.get();
-                if (gSnap.exists) {
-                    await healDocPhases(gRef, gSnap.data(), true);
-                }
-            } else {
-                const lookup = await getJobOrderRefAndSnap(currentJobId);
-                if (lookup.jobSnap.exists) {
-                    await healDocPhases(lookup.jobRef, lookup.jobSnap.data(), false);
-                }
+        // 1. Lookup mirato su currentJobId e activeJobDocId / activeJobId prima della scansione di fallback
+        const targetedCandidateIds = Array.from(
+            new Set([currentJobId, opDocData?.activeJobDocId, opDocData?.activeJobId].filter(Boolean) as string[])
+        );
+        for (const candidateId of targetedCandidateIds) {
+            const { itemRef, itemSnap } = await getItemRefAndSnap(adminDb, candidateId);
+            if (itemSnap.exists) {
+                await healDocPhases(itemRef, itemSnap.data(), candidateId.startsWith('group-'));
             }
         }
 
-        // 2. Scansione globale di sicurezza per chiudere eventuali altri workPeriods orfani dell'operatore
-        const [activeJobsSnap, activeGroupsSnap] = await Promise.all([
-            adminDb.collection('jobOrders').where('status', 'in', statusesToCheck).get(),
-            adminDb.collection('workGroups').where('status', 'in', statusesToCheck).get(),
-        ]);
+        // 2. Fallback ristretto ai soli stati che possono avere cronometri aperti (incluso QLTY_PACK)
+        if (!healedAnyTargeted && targetedCandidateIds.length === 0) {
+            const [activeJobsSnap, activeGroupsSnap] = await Promise.all([
+                adminDb.collection('jobOrders').where('status', 'in', ACTIVE_TIMER_STATUSES).get(),
+                adminDb.collection('workGroups').where('status', 'in', ACTIVE_TIMER_STATUSES).get(),
+            ]);
 
-        for (const doc of activeJobsSnap.docs) {
-            const jData = doc.data();
-            const hasOpenWp = (jData.phases || []).some((p: any) =>
-                (p.workPeriods || []).some((wp: any) => wp && wp.operatorId === opId && wp.end === null)
-            );
-            if (hasOpenWp) {
-                await healDocPhases(doc.ref, jData, false);
+            for (const doc of activeJobsSnap.docs) {
+                const jData = doc.data();
+                const hasOpenWp = (jData.phases || []).some((p: any) =>
+                    (p.workPeriods || []).some((wp: any) => wp && wp.operatorId === opId && wp.end === null)
+                );
+                if (hasOpenWp) {
+                    await healDocPhases(doc.ref, jData, false);
+                }
             }
-        }
 
-        for (const doc of activeGroupsSnap.docs) {
-            const gData = doc.data();
-            const hasOpenWp = (gData.phases || []).some((p: any) =>
-                (p.workPeriods || []).some((wp: any) => wp && wp.operatorId === opId && wp.end === null)
-            );
-            if (hasOpenWp) {
-                await healDocPhases(doc.ref, gData, true);
+            for (const doc of activeGroupsSnap.docs) {
+                const gData = doc.data();
+                const hasOpenWp = (gData.phases || []).some((p: any) =>
+                    (p.workPeriods || []).some((wp: any) => wp && wp.operatorId === opId && wp.end === null)
+                );
+                if (hasOpenWp) {
+                    await healDocPhases(doc.ref, gData, true);
+                }
             }
         }
 
         // 3. Azzera stato operatore
         await adminDb.collection('operators').doc(opId).update({
             activeJobId: null,
+            activeJobDocId: null,
             activePhaseName: null,
+            activeSessionStart: null,
             stato: 'inattivo',
         });
 
@@ -834,67 +859,53 @@ export async function handlePhaseScanResult(
         const opId = verifiedOp.id;
         const { globalSettings, phaseTypes, departments } = await loadPhaseRuntimeContext();
         if (!isCompletion) {
-            // GLOBAL PRE-TRANSACTION CHECK & AUTO-HEALING OF ORPHAN WORKPERIODS
+            // FASE 129-BIS: Lookup mirato su activeJobDocId/activeJobId prima di fallback su ACTIVE_TIMER_STATUSES
             const preOpSnap = await adminDb.collection('operators').doc(opId).get();
             const preOpData = preOpSnap.exists ? (preOpSnap.data() as any) : null;
-
-            const statusesToCheck = [
-                'DA_INIZIARE',
-                'IN_PREPARAZIONE',
-                'IN_PRODUZIONE',
-                'PRONTO_PROD',
-                'FINE_PRODUZIONE',
-                'in-progress',
-                'production',
-                'paused',
-                'suspended',
-            ];
-
-            const [activeJobsQuery, activeGroupsQuery] = await Promise.all([
-                adminDb.collection('jobOrders').where('status', 'in', statusesToCheck).get(),
-                adminDb.collection('workGroups').where('status', 'in', statusesToCheck).get(),
-            ]);
-
             const now = new Date();
 
-            for (const doc of activeJobsQuery.docs) {
-                const jobDoc = doc.data() as JobOrder;
-                const isSameJobDoc =
-                    areJobIdsEquivalent(doc.id, jobId) ||
-                    areJobIdsEquivalent(jobDoc.ordinePF, jobId);
+            const checkAndHealDocForOp = async (
+                docRef: admin.firestore.DocumentReference,
+                docData: any,
+                isGroupDoc: boolean
+            ): Promise<{ blockedError?: string }> => {
+                const isSameDoc =
+                    areJobIdsEquivalent(docRef.id, jobId) ||
+                    areJobIdsEquivalent(docData?.ordinePF, jobId);
 
                 let docModified = false;
-                const healedPhases = [...(jobDoc.phases || [])];
+                const healedPhases = [...(docData?.phases || [])];
 
                 for (const p of healedPhases) {
                     for (const wp of (p.workPeriods || [])) {
                         if (wp && wp.operatorId === opId && wp.end === null) {
-                            // Ignore if it's the exact same job and exact same phase
-                            if (isSameJobDoc && p.id === phaseId) continue;
+                            if (isSameDoc && p.id === phaseId) continue;
 
-                            // Verifica se il workPeriod è orfano (es. operatore in pausa/inattivo, activePhaseName null,
-                            // oppure workPeriod su commessa/fase diversa da quella attiva sul profilo operatore, o sulla stessa commessa)
                             const isOperatorPausedOrIdle =
                                 !preOpData ||
                                 !preOpData.activePhaseName ||
-                                !preOpData.activeJobId ||
+                                (!preOpData.activeJobId && !preOpData.activeJobDocId) ||
                                 preOpData.stato === 'in pausa' ||
                                 preOpData.stato === 'inattivo';
 
                             const matchesOperatorActiveProfile =
                                 !isOperatorPausedOrIdle &&
-                                (areJobIdsEquivalent(preOpData.activeJobId, doc.id) ||
-                                    areJobIdsEquivalent(preOpData.activeJobId, jobDoc.ordinePF)) &&
+                                (areJobIdsEquivalent(preOpData.activeJobDocId, docRef.id) ||
+                                    areJobIdsEquivalent(preOpData.activeJobId, docRef.id) ||
+                                    areJobIdsEquivalent(preOpData.activeJobId, docData?.ordinePF)) &&
                                 preOpData.activePhaseName === p.name;
 
-                            if (isOperatorPausedOrIdle || isSameJobDoc || !matchesOperatorActiveProfile) {
-                                // AUTO-HEALING: chiude automaticamente il workPeriod orfano invece di far crashare l'operatore
+                            if (isOperatorPausedOrIdle || isSameDoc || !matchesOperatorActiveProfile) {
                                 wp.end = now;
                                 wp.reason = wp.reason || 'Auto-Healing: chiusura periodo orfano';
                                 docModified = true;
                             } else {
-                                const msg = `Impossibile iniziare: hai già un'attività in corso sulla commessa ${jobDoc.ordinePF || doc.id} (Fase: ${p.name}). Devi prima metterla in pausa o concluderla.`;
-                                return { success: false, error: msg, message: msg };
+                                const label = isGroupDoc
+                                    ? `sul gruppo ${docRef.id}`
+                                    : `sulla commessa ${docData?.ordinePF || docRef.id}`;
+                                return {
+                                    blockedError: `Impossibile iniziare: hai già un'attività in corso ${label} (Fase: ${p.name}). Devi prima metterla in pausa o concluderla.`,
+                                };
                             }
                         }
                     }
@@ -910,68 +921,53 @@ export async function handlePhaseScanResult(
                 }
 
                 if (docModified) {
-                    const dependsOnPreparation = resolveDepartmentDependsOnPreparation(jobDoc.department, departments);
+                    const dependsOnPreparation = resolveDepartmentDependsOnPreparation(docData?.department, departments);
                     const updatedPhases = updatePhasesMaterialReadiness(healedPhases, { dependsOnPreparation, phaseTypes });
-                    await doc.ref.update({
+                    await docRef.update({
                         phases: updatedPhases,
-                        status: getOverallStatus({ ...jobDoc, phases: updatedPhases }, phaseTypes),
+                        status: getOverallStatus({ ...(docData || {}), phases: updatedPhases }, phaseTypes),
                     });
+                }
+
+                return {};
+            };
+
+            const targetedPrevId = preOpData?.activeJobDocId || preOpData?.activeJobId || null;
+            let resolvedTargetedDoc = false;
+
+            if (targetedPrevId) {
+                const targetedLookup = await getItemRefAndSnap(adminDb, targetedPrevId);
+                if (targetedLookup.itemSnap.exists) {
+                    resolvedTargetedDoc = true;
+                    const res = await checkAndHealDocForOp(
+                        targetedLookup.itemRef,
+                        targetedLookup.itemSnap.data(),
+                        targetedLookup.itemRef.id.startsWith('group-')
+                    );
+                    if (res.blockedError) {
+                        return { success: false, error: res.blockedError, message: res.blockedError };
+                    }
                 }
             }
 
-            for (const doc of activeGroupsQuery.docs) {
-                const groupDoc = doc.data() as WorkGroup;
-                const isSameGroupDoc = areJobIdsEquivalent(doc.id, jobId);
+            if (!resolvedTargetedDoc) {
+                const [activeJobsQuery, activeGroupsQuery] = await Promise.all([
+                    adminDb.collection('jobOrders').where('status', 'in', ACTIVE_TIMER_STATUSES).get(),
+                    adminDb.collection('workGroups').where('status', 'in', ACTIVE_TIMER_STATUSES).get(),
+                ]);
 
-                let groupModified = false;
-                const healedPhases = [...(groupDoc.phases || [])];
-
-                for (const p of healedPhases) {
-                    for (const wp of (p.workPeriods || [])) {
-                        if (wp && wp.operatorId === opId && wp.end === null) {
-                            if (isSameGroupDoc && p.id === phaseId) continue;
-
-                            const isOperatorPausedOrIdle =
-                                !preOpData ||
-                                !preOpData.activePhaseName ||
-                                !preOpData.activeJobId ||
-                                preOpData.stato === 'in pausa' ||
-                                preOpData.stato === 'inattivo';
-
-                            const matchesOperatorActiveProfile =
-                                !isOperatorPausedOrIdle &&
-                                areJobIdsEquivalent(preOpData.activeJobId, doc.id) &&
-                                preOpData.activePhaseName === p.name;
-
-                            if (isOperatorPausedOrIdle || isSameGroupDoc || !matchesOperatorActiveProfile) {
-                                // AUTO-HEALING: chiude il workPeriod di gruppo orfano
-                                wp.end = now;
-                                wp.reason = wp.reason || 'Auto-Healing: chiusura periodo orfano';
-                                groupModified = true;
-                            } else {
-                                const msg = `Impossibile iniziare: hai già un'attività in corso sul gruppo ${doc.id} (Fase: ${p.name}). Devi prima metterla in pausa o concluderla.`;
-                                return { success: false, error: msg, message: msg };
-                            }
-                        }
-                    }
-
-                    if (
-                        groupModified &&
-                        p.status === 'in-progress' &&
-                        !(p.workPeriods || []).some((wp: any) => wp && wp.end === null)
-                    ) {
-                        p.status = 'paused';
-                        p.pauseReason = p.pauseReason || 'Auto-Healing';
+                for (const doc of activeJobsQuery.docs) {
+                    const res = await checkAndHealDocForOp(doc.ref, doc.data(), false);
+                    if (res.blockedError) {
+                        return { success: false, error: res.blockedError, message: res.blockedError };
                     }
                 }
 
-                if (groupModified) {
-                    const dependsOnPreparation = resolveDepartmentDependsOnPreparation(groupDoc.department, departments);
-                    const updatedPhases = updatePhasesMaterialReadiness(healedPhases, { dependsOnPreparation, phaseTypes });
-                    await doc.ref.update({
-                        phases: updatedPhases,
-                        status: getOverallStatus({ ...(groupDoc as any), phases: updatedPhases }, phaseTypes),
-                    });
+                for (const doc of activeGroupsQuery.docs) {
+                    const res = await checkAndHealDocForOp(doc.ref, doc.data(), true);
+                    if (res.blockedError) {
+                        return { success: false, error: res.blockedError, message: res.blockedError };
+                    }
                 }
             }
         }
@@ -1153,10 +1149,14 @@ export async function handlePhaseScanResult(
                 }
 
                 if (opSnap.exists) {
+                    const finalStatusUpper = String(updates.status || '').toUpperCase().trim();
+                    const isTerminal = ['CHIUSO', 'SPEDITA', 'SPEDITO', 'COMPLETED', 'SHIPPED'].includes(finalStatusUpper);
                     transaction.update(opRef, {
-                        activeJobId: data.ordinePF || jobId,
+                        stato: 'inattivo',
+                        activeJobId: isTerminal ? null : (data.ordinePF || jobId),
+                        activeJobDocId: isTerminal ? null : itemRef.id,
                         activePhaseName: null,
-                        stato: 'attivo'
+                        activeSessionStart: null,
                     });
                 }
 
@@ -1165,14 +1165,15 @@ export async function handlePhaseScanResult(
                 if (opData) {
                     // FASE 76: Se opData.stato === 'in pausa' o 'inattivo' (es. dopo reopenOperatorPhase), NON bloccare!
                     const isPausedOrIdle = opData.stato === 'in pausa' || opData.stato === 'inattivo';
-                    if (!isPausedOrIdle && opData.activeJobId && opData.activePhaseName) {
+                    if (!isPausedOrIdle && (opData.activeJobId || opData.activeJobDocId) && opData.activePhaseName) {
                         const isSameJob =
+                            areJobIdsEquivalent(opData.activeJobDocId, itemRef.id) ||
                             areJobIdsEquivalent(opData.activeJobId, data.ordinePF) ||
                             areJobIdsEquivalent(opData.activeJobId, jobId) ||
                             areJobIdsEquivalent(opData.activeJobId, snap.id);
 
                         if (!isSameJob) {
-                            throw new Error(`Impossibile iniziare: hai già un'attività in corso sulla commessa ${opData.activeJobId} (Fase: ${opData.activePhaseName}). Devi prima metterla in pausa o concluderla.`);
+                            throw new Error(`Impossibile iniziare: hai già un'attività in corso sulla commessa ${opData.activeJobId || opData.activeJobDocId} (Fase: ${opData.activePhaseName}). Devi prima metterla in pausa o concluderla.`);
                         }
                     }
                 }
@@ -1198,9 +1199,14 @@ export async function handlePhaseScanResult(
                 phs[idx].isEstimated = false;
                 if (!phs[idx].workPeriods) phs[idx].workPeriods = [];
 
-                if (!phs[idx].workPeriods.some((wp: any) => wp.operatorId === opId && wp.end === null)) {
-                    phs[idx].workPeriods.push({ start: new Date(), end: null, operatorId: opId });
+                const sessionStartDate = new Date();
+                const existingOpenWp = phs[idx].workPeriods.find((wp: any) => wp.operatorId === opId && wp.end === null);
+                if (!existingOpenWp) {
+                    phs[idx].workPeriods.push({ start: sessionStartDate, end: null, operatorId: opId });
                 }
+                const resolvedSessionStart = existingOpenWp?.start
+                    ? (existingOpenWp.start.toDate ? existingOpenWp.start.toDate() : new Date(existingOpenWp.start))
+                    : sessionStartDate;
 
                 const updatedPhases = updatePhasesMaterialReadiness(phs, { dependsOnPreparation, phaseTypes });
                 const dummyJob = { ...data, phases: updatedPhases };
@@ -1209,7 +1215,7 @@ export async function handlePhaseScanResult(
                 const startUpdates: any = {
                     phases: updatedPhases,
                     status: newStatus,
-                    overallStartTime: data.overallStartTime || new Date(),
+                    overallStartTime: data.overallStartTime || sessionStartDate,
                     isSuspended: false,
                     isProblemReported: false
                 };
@@ -1236,9 +1242,13 @@ export async function handlePhaseScanResult(
 
                 if (opSnap.exists) {
                     transaction.update(opRef, {
+                        stato: 'attivo',
                         activeJobId: data.ordinePF || jobId,
+                        activeJobDocId: itemRef.id,
                         activePhaseName: phs[idx].name,
-                        stato: 'attivo'
+                        activeSessionStart: !isNaN(resolvedSessionStart.getTime())
+                            ? resolvedSessionStart.toISOString()
+                            : sessionStartDate.toISOString(),
                     });
                 }
             }
@@ -1391,9 +1401,11 @@ export async function handlePhasePause(
 
             if (opSnap.exists) {
                 transaction.update(opRef, {
+                    stato: 'in pausa',
                     activeJobId: data.ordinePF || jobId,
+                    activeJobDocId: itemRef.id,
                     activePhaseName: null,
-                    stato: 'attivo'
+                    activeSessionStart: null,
                 });
             }
         });

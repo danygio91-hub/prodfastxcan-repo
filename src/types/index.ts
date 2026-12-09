@@ -207,7 +207,9 @@ export interface Operator {
   canAccessMaterialWithdrawal?: boolean;
   isReal?: boolean;
   activeJobId?: string | null;
+  activeJobDocId?: string | null;
   activePhaseName?: string | null;
+  activeSessionStart?: string | null;
   syncPulse?: number;
   activeMaterialSessions?: ActiveMaterialSessionData[];
   skills?: OperatorSkill[];

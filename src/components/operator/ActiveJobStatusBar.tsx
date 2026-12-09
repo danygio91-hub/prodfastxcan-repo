@@ -124,7 +124,11 @@ export default function ActiveJobStatusBar() {
 
   if (!myRelevantPhase) {
     // If there is no active or paused phase for me, but I am still "on a job", show a generic bar.
-    if (areJobIdsEquivalent(operator.activeJobId, activeJob.id) || areJobIdsEquivalent(operator.activeJobId, activeJob.ordinePF)) {
+    if (
+      areJobIdsEquivalent(operator.activeJobId, activeJob.id) ||
+      areJobIdsEquivalent(operator.activeJobId, activeJob.ordinePF) ||
+      areJobIdsEquivalent(operator.activeJobDocId, activeJob.id)
+    ) {
         return (
              <div className="fixed bottom-0 left-0 right-0 z-50 p-2 sm:p-4 pointer-events-none">
                  <Card className={cn(
