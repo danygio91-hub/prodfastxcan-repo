@@ -12,6 +12,7 @@ import type { GlobalSettings } from '@/lib/settings-types';
 
 import { getODLConfig } from '@/app/admin/settings/odl-actions';
 import { readMrpSyncMeta } from '@/lib/mrp-sync';
+import { validateAndNormalizeCompanyClosures, type CompanyClosure } from '@/lib/company-calendar-utils';
 
 export const dynamic = 'force-dynamic';
 
@@ -20,7 +21,7 @@ export default async function ProgrammazionePage() {
   const currentWeek = getISOWeek(now);
   const currentYear = getISOWeekYear(now);
 
-  const [jobs, departments, cycles, articlesSnap, settingsSnap, odlConfig, initialCapacities, activeSessionsSnap, phaseTemplatesSnap, initialNextOdl, initialMrpSyncMeta] = await Promise.all([
+  const [jobs, departments, cycles, articlesSnap, settingsSnap, odlConfig, initialCapacities, activeSessionsSnap, phaseTemplatesSnap, initialNextOdl, initialMrpSyncMeta, companyCalendarSnap] = await Promise.all([
     getActiveJobOrders(),
     getDepartments(),
     getWorkCycles(),
@@ -37,6 +38,7 @@ export default async function ProgrammazionePage() {
       "expectedMinutesSecondary",
       "phaseTimes",
       "phaseTimesSecondary",
+      "historicalTimes",
       "technicalNotes",
       "technicalDrawingUrl"
     ).get(),
@@ -47,6 +49,7 @@ export default async function ProgrammazionePage() {
     adminDb.collection("workPhaseTemplates").get(),
     getNextOdlNumber().catch(() => ''),
     readMrpSyncMeta(),
+    adminDb.collection("settings").doc("companyCalendar").get(),
   ]);
 
   const phaseTemplates = phaseTemplatesSnap.docs.map(doc => ({
@@ -67,6 +70,10 @@ export default async function ProgrammazionePage() {
     id: doc.id,
     ...convertTimestampsToDates(doc.data()),
   }));
+  const rawClosures = companyCalendarSnap.exists ? companyCalendarSnap.data()?.closures : [];
+  const initialCompanyClosures: CompanyClosure[] = validateAndNormalizeCompanyClosures(
+    Array.isArray(rawClosures) ? rawClosures : []
+  ).closures;
 
   return (
     <AdminAuthGuard>
@@ -93,6 +100,7 @@ export default async function ProgrammazionePage() {
             initialMaterialSessions={serializeForClient(initialMaterialSessions)}
             initialNextOdl={initialNextOdl}
             initialMrpSyncMeta={serializeForClient(initialMrpSyncMeta)}
+            initialCompanyClosures={serializeForClient(initialCompanyClosures)}
           />
         </Suspense>
       </AppShell>

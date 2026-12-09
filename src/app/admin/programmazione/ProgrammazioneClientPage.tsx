@@ -54,7 +54,8 @@ import {
   Split,
   ChevronDown,
   Users,
-  FastForward
+  FastForward,
+  BarChart3
 } from 'lucide-react';
 import { format, startOfISOWeek, endOfISOWeek, getISOWeek, getISOWeekYear, addWeeks, subWeeks } from 'date-fns';
 import { it } from 'date-fns/locale';
@@ -164,6 +165,8 @@ import { EditStandardJobModal } from '@/components/mrp/EditStandardJobModal';
 import { ContoLavoroModal } from '@/components/mrp/ContoLavoroModal';
 import { QuickArticleEditDrawer } from '@/components/mrp/QuickArticleEditDrawer';
 import { WeeklyCapacityDrawer } from '@/components/admin/WeeklyCapacityDrawer';
+import { WorkloadReportDrawer } from '@/components/admin/WorkloadReportDrawer';
+import type { CompanyClosure } from '@/lib/company-calendar-utils';
 import { MagProgrammingHeader, type MagWeeklyCapacitySummary } from '@/components/admin/MagProgrammingHeader';
 import { useAuth } from '@/components/auth/AuthProvider';
 import { syncJobOrderDates } from '@/app/admin/data-management/actions';
@@ -285,6 +288,7 @@ interface ProgrammazioneClientPageProps {
   initialMaterialSessions?: any[];
   initialNextOdl?: string;
   initialMrpSyncMeta?: MrpSyncMeta;
+  initialCompanyClosures?: CompanyClosure[];
 }
 
 // 5 Macro-Gruppi Reparti (CP, CG, BF + MAG)
@@ -2342,6 +2346,7 @@ export default function ProgrammazioneClientPage({
   initialMaterialSessions = [],
   initialNextOdl = '',
   initialMrpSyncMeta = DEFAULT_MRP_SYNC_META,
+  initialCompanyClosures = [],
 }: ProgrammazioneClientPageProps) {
   const { toast } = useToast();
   const router = useRouter();
@@ -3355,6 +3360,12 @@ export default function ProgrammazioneClientPage({
   const [isCapacityDrawerOpen, setIsCapacityDrawerOpen] = useState(false);
   const [capacityDrawerHighlightDept, setCapacityDrawerHighlightDept] =
     useState<ProductionDepartmentCode | 'MAG' | null>(null);
+
+  // FASE 133: Stato Drawer "Report & Simulatore Carichi" + chiusure aziendali
+  const [isWorkloadReportOpen, setIsWorkloadReportOpen] = useState(false);
+  const [companyClosures, setCompanyClosures] = useState<CompanyClosure[]>(
+    initialCompanyClosures
+  );
 
   const handleOpenCapacityDrawer = useCallback(
     (dept?: ProductionDepartmentCode | 'MAG' | null) => {
@@ -7451,13 +7462,26 @@ export default function ProgrammazioneClientPage({
             </button>
           </div>
 
-          <div className="text-[11px] text-muted-foreground flex items-center gap-2 px-1">
+          <div className="text-[11px] text-muted-foreground flex items-center gap-2 px-1 flex-wrap">
             {selectedDept === 'MAG' ? (
               <span>Vista coordinata Magazzino su commessa madre (Preparazione su Data Fine Prep. · Finitura &amp; Imballo su Data Consegna)</span>
             ) : viewMode === 'settimana' ? (
               <span>Visualizzazione a secchielli di carico settimanale con bilancio ore</span>
             ) : (
               <span>Panoramica complessiva aziendale per stato (Pianificate, Avviate, Concluse)</span>
+            )}
+            {(selectedDept === 'MAG' || viewMode === 'globale') && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setIsWorkloadReportOpen(true)}
+                className="h-7 px-2.5 text-xs font-bold gap-1.5 border-indigo-500/40 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/20 hover:border-indigo-500/60 transition-colors shrink-0 cursor-pointer"
+                title="Apri Report & Simulatore Carichi con festività italiane e What-If"
+              >
+                <BarChart3 className="h-3.5 w-3.5" />
+                <span>Report &amp; Simulatore</span>
+              </Button>
             )}
           </div>
         </div>
@@ -7812,6 +7836,18 @@ export default function ProgrammazioneClientPage({
                   >
                     <Users className="h-3.5 w-3.5" />
                     <span>Capacità &amp; Addetti</span>
+                  </Button>
+
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setIsWorkloadReportOpen(true)}
+                    className="h-8 px-3 text-xs font-bold gap-1.5 border-indigo-500/40 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/20 hover:border-indigo-500/60 transition-colors shrink-0 cursor-pointer"
+                    title="Apri Report & Simulatore Carichi con festività italiane, chiusure e simulazione What-If"
+                  >
+                    <BarChart3 className="h-3.5 w-3.5" />
+                    <span>Report &amp; Simulatore</span>
                   </Button>
 
                   {!showAllWeeks && primaryCapacity.departmentBreakdowns.length > 0 ? (
@@ -8841,6 +8877,20 @@ export default function ProgrammazioneClientPage({
           }}
           highlightedDept={capacityDrawerHighlightDept}
           onCapacitiesUpdated={handleCapacitiesUpdatedFromDrawer}
+        />
+
+        {/* =========================================================================
+            7-TER. DRAWER REPORT & SIMULATORE CARICHI DA DESTRA (FASE 133)
+        ========================================================================== */}
+        <WorkloadReportDrawer
+          isOpen={isWorkloadReportOpen}
+          onClose={() => setIsWorkloadReportOpen(false)}
+          jobs={jobs}
+          articles={articles}
+          phaseTypes={globalSettings?.phaseTypes as PhaseTypeConfig[] | undefined}
+          capacitiesByBucket={capacitiesByBucket}
+          initialCompanyClosures={companyClosures}
+          onCompanyClosuresChange={setCompanyClosures}
         />
 
         {/* =========================================================================

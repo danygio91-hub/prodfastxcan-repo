@@ -62,6 +62,10 @@ import {
     getRemainingIsoWeeksInYear,
     sanitizeCapacityConfig,
 } from '@/lib/capacity-drawer-utils';
+import {
+    validateAndNormalizeCompanyClosures,
+    type CompanyClosure,
+} from '@/lib/company-calendar-utils';
 import { computeWeekFieldsFromDeliveryDate } from '@/lib/job-week-utils';
 import {
     buildResyncedJobBom,
@@ -2068,6 +2072,168 @@ export async function getCapacityBuckets(year: number, week: number): Promise<Re
     } catch (err) {
         console.error("Error fetching capacity buckets:", err);
         return {};
+    }
+}
+
+/**
+ * FASE 133: Caricamento batch in sola lettura dei bucket capacità per un insieme di settimane ISO
+ * (es. quando nel Simulatore Carichi si seleziona "Prossimi 15 gg" o "Fine Mese"),
+ * applicando le baseline `settings/default_capacity_${DEPT}` ove mancanti.
+ */
+export async function getCapacityBucketsForWeeks(
+    weeks: Array<{ year: number; week: number }>
+): Promise<{
+    buckets: Record<string, DayCapacityConfigData>;
+    defaultCapacities: Record<string, DefaultCapacityBaselineData>;
+}> {
+    await ensureAdmin();
+
+    const uniqueMap = new Map<string, { year: number; week: number }>();
+    for (const w of weeks || []) {
+        const year = Math.floor(Number(w?.year));
+        const week = Math.floor(Number(w?.week));
+        if (year >= 2020 && year <= 2099 && week >= 1 && week <= 53) {
+            uniqueMap.set(`${year}_W${week}`, { year, week });
+        }
+    }
+
+    const uniqueWeeks = Array.from(uniqueMap.values()).slice(0, 60);
+    const baselineRefs = ALL_TRACKED_CAPACITY_DEPTS.map((dept) =>
+        adminDb.collection('settings').doc(`default_capacity_${dept}`)
+    );
+
+    const [weekSnaps, baselineSnaps] = await Promise.all([
+        Promise.all(
+            uniqueWeeks.map(({ year, week }) =>
+                adminDb
+                    .collection('capacityBuckets')
+                    .where('year', '==', year)
+                    .where('week', '==', week)
+                    .get()
+            )
+        ),
+        Promise.all(baselineRefs.map((ref) => ref.get())),
+    ]);
+
+    const defaultCapacities: Record<string, DefaultCapacityBaselineData> = {};
+    ALL_TRACKED_CAPACITY_DEPTS.forEach((dept, idx) => {
+        const snap = baselineSnaps[idx];
+        if (snap?.exists) {
+            const raw = snap.data() || {};
+            defaultCapacities[dept] = {
+                L: Number(raw.L) || 0,
+                M: Number(raw.M) || 0,
+                Me: Number(raw.Me) || 0,
+                G: Number(raw.G) || 0,
+                V: Number(raw.V) || 0,
+                overtime: Number(raw.overtime) || 0,
+                ...(typeof raw.effectiveFromYear === 'number'
+                    ? { effectiveFromYear: raw.effectiveFromYear }
+                    : {}),
+                ...(typeof raw.effectiveFromWeek === 'number'
+                    ? { effectiveFromWeek: raw.effectiveFromWeek }
+                    : {}),
+            };
+        }
+    });
+
+    const rawBuckets: Record<string, DayCapacityConfigData> = {};
+    for (const snap of weekSnaps) {
+        snap.docs.forEach((docSnap) => {
+            const data = docSnap.data() || {};
+            const dept = String(data.dept || data.department || docSnap.id.split('_')[0] || '')
+                .toUpperCase()
+                .trim();
+            const yr = Number(data.year);
+            const wk = Number(data.week);
+            if (!dept || !yr || !wk) return;
+            const key = `${dept}_${yr}_W${wk}`;
+            rawBuckets[key] = {
+                L: Number(data.L) || 0,
+                M: Number(data.M) || 0,
+                Me: Number(data.Me) || 0,
+                G: Number(data.G) || 0,
+                V: Number(data.V) || 0,
+                overtime: Number(data.overtime) || 0,
+            };
+        });
+    }
+
+    const buckets: Record<string, DayCapacityConfigData> = { ...rawBuckets };
+    for (const { year, week } of uniqueWeeks) {
+        for (const dept of ALL_TRACKED_CAPACITY_DEPTS) {
+            const key = `${dept}_${year}_W${week}`;
+            const resolved = resolveBucketWithBaseline(
+                rawBuckets[key],
+                defaultCapacities[dept],
+                year,
+                week
+            );
+            if (resolved) {
+                buckets[key] = resolved;
+            }
+        }
+    }
+
+    return serializeForClient({ buckets, defaultCapacities });
+}
+
+/**
+ * FASE 133: Legge le chiusure aziendali & festività extra salvate in `settings/companyCalendar`.
+ */
+export async function getCompanyCalendarSettings(): Promise<{ closures: CompanyClosure[] }> {
+    await ensureAdmin();
+    try {
+        const snap = await adminDb.collection('settings').doc('companyCalendar').get();
+        if (!snap.exists) {
+            return { closures: [] };
+        }
+        const raw = snap.data()?.closures;
+        const normalized = validateAndNormalizeCompanyClosures(Array.isArray(raw) ? raw : []);
+        return serializeForClient({ closures: normalized.closures });
+    } catch (err) {
+        console.error('[getCompanyCalendarSettings] Errore:', err);
+        return { closures: [] };
+    }
+}
+
+/**
+ * FASE 133: Salva in modo validato le chiusure aziendali in `settings/companyCalendar`.
+ */
+export async function saveCompanyCalendarClosures(
+    closures: CompanyClosure[]
+): Promise<{ success: boolean; closures?: CompanyClosure[]; message: string }> {
+    try {
+        const actor = await ensureAdmin();
+        const validation = validateAndNormalizeCompanyClosures(closures);
+        if (!validation.valid) {
+            return {
+                success: false,
+                message: validation.error || 'Dati chiusure aziendali non validi.',
+            };
+        }
+
+        await adminDb.collection('settings').doc('companyCalendar').set(
+            {
+                closures: validation.closures,
+                updatedAt: admin.firestore.Timestamp.now(),
+                updatedBy: actor.nome || actor.id || actor.uid || 'Admin',
+            },
+            { merge: true }
+        );
+
+        revalidatePath('/admin/programmazione');
+        return {
+            success: true,
+            closures: validation.closures,
+            message: `Calendario aziendale salvato (${validation.closures.length} chiusure/festività configurate).`,
+        };
+    } catch (err: any) {
+        console.error('[saveCompanyCalendarClosures] Errore:', err);
+        return {
+            success: false,
+            message: err?.message || 'Errore durante il salvataggio delle chiusure aziendali.',
+        };
     }
 }
 

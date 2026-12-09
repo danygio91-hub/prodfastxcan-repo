@@ -1,0 +1,1286 @@
+'use client';
+
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+} from '@/components/ui/sheet';
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from '@/components/ui/tooltip';
+import { Button } from '@/components/ui/button';
+import { Badge } from '@/components/ui/badge';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import { Switch } from '@/components/ui/switch';
+import { useToast } from '@/hooks/use-toast';
+import {
+  AlertTriangle,
+  BarChart3,
+  CalendarDays,
+  CalendarOff,
+  CheckCircle2,
+  Download,
+  Loader2,
+  Minus,
+  Plus,
+  RotateCcw,
+  Search,
+  Sparkles,
+} from 'lucide-react';
+import { cn } from '@/lib/utils';
+import type { Article, JobOrder } from '@/types';
+import type { PhaseTypeConfig } from '@/lib/phase-utils';
+import type {
+  DayCapacityConfigData,
+  DefaultCapacityBaselineData,
+} from '@/lib/capacity-utils';
+import {
+  getDateRangeForPreset,
+  type CompanyClosure,
+  type DateRangePresetKey,
+} from '@/lib/company-calendar-utils';
+import {
+  SIMULATOR_PRODUCTION_DEPTS,
+  enumerateIsoWeeksInDateRange,
+  simulateWorkloadReport,
+  type SimulatorDept,
+  type SimulatorHoursMode,
+  type SimulatorProductionDept,
+  type WhatIfAdjustment,
+} from '@/lib/workload-simulator-utils';
+import { exportWorkloadReportToExcel } from '@/lib/workload-report-excel-export';
+import {
+  getCapacityBucketsForWeeks,
+  getCompanyCalendarSettings,
+} from '@/app/admin/programmazione/actions';
+import { CompanyClosuresDialog } from './CompanyClosuresDialog';
+
+interface WorkloadReportDrawerProps {
+  isOpen: boolean;
+  onClose: () => void;
+  jobs: JobOrder[];
+  articles: Article[];
+  phaseTypes?: PhaseTypeConfig[] | null;
+  capacitiesByBucket: Record<string, DayCapacityConfigData>;
+  initialCompanyClosures?: CompanyClosure[];
+  onCompanyClosuresChange?: (closures: CompanyClosure[]) => void;
+}
+
+const PRESET_OPTIONS: Array<{ key: DateRangePresetKey; label: string }> = [
+  { key: 'WEEK_END', label: 'Fine Settimana' },
+  { key: 'NEXT_7_DAYS', label: 'Prossimi 7 gg' },
+  { key: 'NEXT_15_DAYS', label: 'Prossimi 15 gg' },
+  { key: 'MONTH_END', label: 'Fine Mese' },
+];
+
+function formatDateIt(isoDate: string): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(isoDate || '');
+  if (!m) return isoDate;
+  return `${m[3]}/${m[2]}/${m[1]}`;
+}
+
+function formatHours(val: number): string {
+  if (!Number.isFinite(val)) return '0';
+  const rounded = Math.round(val * 10) / 10;
+  return Number.isInteger(rounded) ? `${rounded}` : rounded.toFixed(1);
+}
+
+export function WorkloadReportDrawer({
+  isOpen,
+  onClose,
+  jobs,
+  articles,
+  phaseTypes,
+  capacitiesByBucket,
+  initialCompanyClosures = [],
+  onCompanyClosuresChange,
+}: WorkloadReportDrawerProps) {
+  const { toast } = useToast();
+
+  // Parametri periodo & filtri report
+  const [activePreset, setActivePreset] = useState<DateRangePresetKey | 'CUSTOM'>('NEXT_15_DAYS');
+  const [startDate, setStartDate] = useState<string>(
+    () => getDateRangeForPreset('NEXT_15_DAYS').startDate
+  );
+  const [endDate, setEndDate] = useState<string>(
+    () => getDateRangeForPreset('NEXT_15_DAYS').endDate
+  );
+  const [selectedProductionDepts, setSelectedProductionDepts] = useState<
+    SimulatorProductionDept[]
+  >([...SIMULATOR_PRODUCTION_DEPTS]);
+  const [includeMag, setIncludeMag] = useState(false);
+  const [includeOverdue, setIncludeOverdue] = useState(true);
+  const [hoursMode, setHoursMode] = useState<SimulatorHoursMode>('RESIDUAL');
+  const [hoursPerDayPerOperator, setHoursPerDayPerOperator] = useState<number>(8);
+
+  // Simulazione What-If locale (100% non distruttiva)
+  const [whatIfByDept, setWhatIfByDept] = useState<
+    Partial<Record<SimulatorDept, WhatIfAdjustment>>
+  >({});
+
+  // Cache lazy multi-settimana capacità + baseline reparti + chiusure aziendali
+  const [extraBuckets, setExtraBuckets] = useState<Record<string, DayCapacityConfigData>>({});
+  const [defaultCapacities, setDefaultCapacities] = useState<
+    Partial<Record<SimulatorDept, DefaultCapacityBaselineData>>
+  >({});
+  const loadedWeekKeysRef = useRef<Set<string>>(new Set());
+  const [isLoadingCapacity, setIsLoadingCapacity] = useState(false);
+
+  const [closures, setClosures] = useState<CompanyClosure[]>(initialCompanyClosures);
+  const hasLoadedClosuresRef = useRef(false);
+  const [isClosuresDialogOpen, setIsClosuresDialogOpen] = useState(false);
+
+  // Tabs dettagli + ricerca commesse + stato export
+  const [bottomTab, setBottomTab] = useState<'WEEKLY' | 'JOBS'>('WEEKLY');
+  const [jobSearch, setJobSearch] = useState('');
+  const [jobDeptFilter, setJobDeptFilter] = useState<'ALL' | SimulatorDept>('ALL');
+  const [isExporting, setIsExporting] = useState(false);
+
+  useEffect(() => {
+    setClosures(initialCompanyClosures);
+  }, [initialCompanyClosures]);
+
+  // Carica chiusure aggiornate all'apertura (una sola volta finché non salvate manualmente)
+  useEffect(() => {
+    if (!isOpen || hasLoadedClosuresRef.current) return;
+    let cancelled = false;
+    getCompanyCalendarSettings()
+      .then((res) => {
+        if (cancelled) return;
+        hasLoadedClosuresRef.current = true;
+        if (Array.isArray(res?.closures)) {
+          setClosures(res.closures);
+          onCompanyClosuresChange?.(res.closures);
+        }
+      })
+      .catch((err) => {
+        console.error('[WorkloadReportDrawer] Errore caricamento chiusure:', err);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, onCompanyClosuresChange]);
+
+  // Caricamento lazy multi-settimana per tutte le settimane toccate da [startDate, endDate]
+  useEffect(() => {
+    if (!isOpen || !startDate || !endDate || endDate < startDate) return;
+
+    const weeksInRange = enumerateIsoWeeksInDateRange(startDate, endDate);
+    const missingWeeks = weeksInRange.filter(
+      ({ year, week }) => !loadedWeekKeysRef.current.has(`${year}-W${week}`)
+    );
+
+    if (missingWeeks.length === 0) return;
+
+    let cancelled = false;
+    setIsLoadingCapacity(true);
+    getCapacityBucketsForWeeks(missingWeeks)
+      .then((res) => {
+        if (cancelled) return;
+        for (const { year, week } of missingWeeks) {
+          loadedWeekKeysRef.current.add(`${year}-W${week}`);
+        }
+        if (res?.buckets) {
+          setExtraBuckets((prev) => ({ ...prev, ...res.buckets }));
+        }
+        if (res?.defaultCapacities) {
+          setDefaultCapacities((prev) => ({
+            ...prev,
+            ...(res.defaultCapacities as Partial<Record<SimulatorDept, DefaultCapacityBaselineData>>),
+          }));
+        }
+      })
+      .catch((err) => {
+        console.error('[WorkloadReportDrawer] Errore caricamento capacità multi-settimana:', err);
+        toast({
+          variant: 'destructive',
+          title: 'Errore caricamento capacità',
+          description: 'Impossibile recuperare la capacità di alcune settimane future.',
+        });
+      })
+      .finally(() => {
+        if (!cancelled) setIsLoadingCapacity(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, startDate, endDate, toast]);
+
+  const mergedCapacityBuckets = useMemo(
+    () => ({
+      ...extraBuckets,
+      ...capacitiesByBucket,
+    }),
+    [extraBuckets, capacitiesByBucket]
+  );
+
+  const safeHoursPerDay = useMemo(() => {
+    const parsed = Number(hoursPerDayPerOperator);
+    return Number.isFinite(parsed) && parsed > 0 ? Math.min(24, parsed) : 8;
+  }, [hoursPerDayPerOperator]);
+
+  // Esecuzione reattiva simulazione pura
+  const simulationResult = useMemo(() => {
+    const validStart = startDate || getDateRangeForPreset('NEXT_15_DAYS').startDate;
+    const validEnd = endDate && endDate >= validStart ? endDate : validStart;
+
+    return simulateWorkloadReport({
+      startDate: validStart,
+      endDate: validEnd,
+      selectedProductionDepts,
+      includeMag,
+      includeOverdue,
+      hoursMode,
+      hoursPerDayPerOperator: safeHoursPerDay,
+      whatIfByDept,
+      jobs,
+      articles,
+      phaseTypes,
+      capacityBuckets: mergedCapacityBuckets,
+      defaultCapacities,
+      companyClosures: closures,
+    });
+  }, [
+    startDate,
+    endDate,
+    selectedProductionDepts,
+    includeMag,
+    includeOverdue,
+    hoursMode,
+    safeHoursPerDay,
+    whatIfByDept,
+    jobs,
+    articles,
+    phaseTypes,
+    mergedCapacityBuckets,
+    defaultCapacities,
+    closures,
+  ]);
+
+  const activeHeadlineSummary =
+    simulationResult.totalWithMag ?? simulationResult.productionSubtotal;
+
+  const hasWhatIfChanges = useMemo(
+    () =>
+      Object.values(whatIfByDept).some(
+        (adj) => adj && (adj.deltaOperators !== 0 || adj.extraHours !== 0)
+      ),
+    [whatIfByDept]
+  );
+
+  const handleSelectPreset = useCallback((preset: DateRangePresetKey) => {
+    const nextRange = getDateRangeForPreset(preset);
+    setActivePreset(preset);
+    setStartDate(nextRange.startDate);
+    setEndDate(nextRange.endDate);
+  }, []);
+
+  const handleToggleProdDept = useCallback((dept: SimulatorProductionDept) => {
+    setSelectedProductionDepts((prev) => {
+      const exists = prev.includes(dept);
+      if (exists) {
+        return prev.filter((d) => d !== dept);
+      }
+      return SIMULATOR_PRODUCTION_DEPTS.filter((d) => prev.includes(d) || d === dept);
+    });
+  }, []);
+
+  const handleDeltaOperatorChange = useCallback((dept: SimulatorDept, delta: number) => {
+    setWhatIfByDept((prev) => {
+      const current = prev[dept] ?? { deltaOperators: 0, extraHours: 0 };
+      const nextVal = Math.max(-50, Math.min(50, (current.deltaOperators || 0) + delta));
+      return {
+        ...prev,
+        [dept]: {
+          deltaOperators: nextVal,
+          extraHours: current.extraHours || 0,
+        },
+      };
+    });
+  }, []);
+
+  const handleExtraHoursChange = useCallback((dept: SimulatorDept, rawVal: string) => {
+    const parsed = Number(rawVal);
+    const nextExtra = Number.isFinite(parsed) ? Math.max(-5000, Math.min(5000, parsed)) : 0;
+    setWhatIfByDept((prev) => {
+      const current = prev[dept] ?? { deltaOperators: 0, extraHours: 0 };
+      return {
+        ...prev,
+        [dept]: {
+          deltaOperators: current.deltaOperators || 0,
+          extraHours: nextExtra,
+        },
+      };
+    });
+  }, []);
+
+  const handleResetWhatIf = useCallback(() => {
+    setWhatIfByDept({});
+  }, []);
+
+  const handleClosuresSaved = useCallback(
+    (saved: CompanyClosure[]) => {
+      setClosures(saved);
+      hasLoadedClosuresRef.current = true;
+      onCompanyClosuresChange?.(saved);
+    },
+    [onCompanyClosuresChange]
+  );
+
+  const handleExportExcel = async () => {
+    setIsExporting(true);
+    try {
+      const { fileName } = await exportWorkloadReportToExcel(simulationResult);
+      toast({
+        title: 'Report Excel esportato',
+        description: `Scaricato ${fileName} (3 fogli: Riepilogo, Spaccato Settimanale, Commesse).`,
+      });
+    } catch (error) {
+      console.error('[WorkloadReportDrawer] Errore export Excel:', error);
+      toast({
+        variant: 'destructive',
+        title: 'Errore export Excel',
+        description: 'Impossibile generare il file Excel del report carichi.',
+      });
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
+  const filteredIncludedJobs = useMemo(() => {
+    const needle = jobSearch.trim().toLowerCase();
+    return simulationResult.includedJobs.filter((item) => {
+      if (jobDeptFilter !== 'ALL' && item.dept !== jobDeptFilter) return false;
+      if (!needle) return true;
+      return (
+        item.ordinePF.toLowerCase().includes(needle) ||
+        item.odlNumber.toLowerCase().includes(needle) ||
+        item.cliente.toLowerCase().includes(needle) ||
+        item.articleCode.toLowerCase().includes(needle) ||
+        item.dept.toLowerCase().includes(needle)
+      );
+    });
+  }, [simulationResult.includedJobs, jobSearch, jobDeptFilter]);
+
+  return (
+    <TooltipProvider delayDuration={150}>
+      <Sheet open={isOpen} onOpenChange={(open) => !open && onClose()}>
+        <SheetContent
+          side="right"
+          className="w-[96vw] sm:max-w-[1120px] p-0 flex flex-col gap-0 overflow-hidden"
+        >
+          {/* HEADER DRAWER */}
+          <SheetHeader className="px-5 py-3.5 border-b bg-muted/30 shrink-0">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pr-8">
+              <div>
+                <div className="flex items-center gap-2">
+                  <BarChart3 className="h-5 w-5 text-indigo-600 dark:text-indigo-400" />
+                  <SheetTitle className="text-base font-bold">
+                    Report &amp; Simulatore Carichi (What-If)
+                  </SheetTitle>
+                  {isLoadingCapacity && (
+                    <Badge variant="outline" className="text-[10px] gap-1 font-normal">
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                      Caricamento settimane...
+                    </Badge>
+                  )}
+                </div>
+                <SheetDescription className="text-xs mt-0.5">
+                  Confronta ore residue di lavoro e capacità reale su finestra date personalizzata,
+                  escludendo festività italiane e chiusure aziendali.
+                </SheetDescription>
+              </div>
+
+              <div className="flex items-center gap-2 flex-wrap">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setIsClosuresDialogOpen(true)}
+                  className="h-8 px-3 text-xs font-semibold gap-1.5 cursor-pointer"
+                >
+                  <CalendarOff className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+                  <span>Festività &amp; Chiusure</span>
+                  <Badge variant="secondary" className="text-[10px] px-1.5 py-0 font-mono">
+                    {closures.length}
+                  </Badge>
+                </Button>
+
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={handleExportExcel}
+                  disabled={isExporting}
+                  className="h-8 px-3.5 text-xs font-bold gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer"
+                >
+                  {isExporting ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Download className="h-3.5 w-3.5" />
+                  )}
+                  <span>Esporta Excel (.xlsx)</span>
+                </Button>
+              </div>
+            </div>
+          </SheetHeader>
+
+          {/* CORPO SCROLLABILE */}
+          <div className="flex-1 overflow-y-auto px-5 py-3.5 space-y-4">
+            {/* BARRA FILTRI COMPATTA */}
+            <div className="border rounded-lg bg-card p-3 space-y-2.5 shadow-2xs">
+              <div className="flex flex-wrap items-center justify-between gap-2.5">
+                {/* PRESET RAPIDI */}
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground mr-1">
+                    Periodo:
+                  </span>
+                  {PRESET_OPTIONS.map((preset) => (
+                    <button
+                      key={preset.key}
+                      type="button"
+                      onClick={() => handleSelectPreset(preset.key)}
+                      className={cn(
+                        'px-2.5 py-1 rounded text-xs font-semibold border transition-colors cursor-pointer',
+                        activePreset === preset.key
+                          ? 'bg-primary text-primary-foreground border-primary'
+                          : 'bg-background hover:bg-muted border-border text-muted-foreground hover:text-foreground'
+                      )}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+
+                {/* CAMPI DATA MANUALI */}
+                <div className="flex items-center gap-2 flex-wrap">
+                  <div className="flex items-center gap-1.5">
+                    <Label htmlFor="sim-start-date" className="text-[11px] text-muted-foreground">
+                      Da
+                    </Label>
+                    <Input
+                      id="sim-start-date"
+                      type="date"
+                      value={startDate}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setActivePreset('CUSTOM');
+                        setStartDate(val);
+                        if (endDate && val && endDate < val) {
+                          setEndDate(val);
+                        }
+                      }}
+                      className="h-7 w-[132px] text-xs font-mono px-2"
+                    />
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <Label htmlFor="sim-end-date" className="text-[11px] text-muted-foreground">
+                      A
+                    </Label>
+                    <Input
+                      id="sim-end-date"
+                      type="date"
+                      value={endDate}
+                      min={startDate || undefined}
+                      onChange={(e) => {
+                        setActivePreset('CUSTOM');
+                        setEndDate(e.target.value);
+                      }}
+                      className="h-7 w-[132px] text-xs font-mono px-2"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t text-xs">
+                {/* MULTI-SELEZIONE REPARTI + INCLUDI MAG */}
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
+                    Reparti:
+                  </span>
+                  {SIMULATOR_PRODUCTION_DEPTS.map((dept) => {
+                    const isActive = selectedProductionDepts.includes(dept);
+                    return (
+                      <button
+                        key={dept}
+                        type="button"
+                        onClick={() => handleToggleProdDept(dept)}
+                        className={cn(
+                          'px-2.5 py-0.5 rounded-full text-xs font-bold border transition-colors cursor-pointer',
+                          isActive
+                            ? 'bg-sky-600 text-white border-sky-600'
+                            : 'bg-background text-muted-foreground border-border hover:bg-muted'
+                        )}
+                      >
+                        {dept}
+                      </button>
+                    );
+                  })}
+
+                  <div className="h-4 w-px bg-border mx-1" />
+
+                  <label className="flex items-center gap-1.5 cursor-pointer select-none">
+                    <Switch
+                      checked={includeMag}
+                      onCheckedChange={setIncludeMag}
+                      className="scale-90"
+                    />
+                    <span className="text-xs font-semibold text-foreground">
+                      Includi MAG
+                    </span>
+                    <span className="text-[10px] text-muted-foreground hidden sm:inline">
+                      (Prep. + Finitura)
+                    </span>
+                  </label>
+                </div>
+
+                {/* SWITCH ARRETRATO + ORE RESIDUE/TOTALI + H/GG */}
+                <div className="flex items-center gap-3 flex-wrap">
+                  <label className="flex items-center gap-1.5 cursor-pointer select-none">
+                    <Switch
+                      checked={includeOverdue}
+                      onCheckedChange={setIncludeOverdue}
+                      className="scale-90"
+                    />
+                    <span className="text-xs font-semibold">Includi arretrato</span>
+                  </label>
+
+                  <div className="flex items-center border rounded-md overflow-hidden bg-background">
+                    <button
+                      type="button"
+                      onClick={() => setHoursMode('RESIDUAL')}
+                      className={cn(
+                        'px-2 py-1 text-[11px] font-semibold transition-colors cursor-pointer',
+                        hoursMode === 'RESIDUAL'
+                          ? 'bg-primary text-primary-foreground'
+                          : 'text-muted-foreground hover:text-foreground'
+                      )}
+                    >
+                      Ore Residue
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setHoursMode('TOTAL')}
+                      className={cn(
+                        'px-2 py-1 text-[11px] font-semibold transition-colors cursor-pointer',
+                        hoursMode === 'TOTAL'
+                          ? 'bg-primary text-primary-foreground'
+                          : 'text-muted-foreground hover:text-foreground'
+                      )}
+                    >
+                      Ore Totali
+                    </button>
+                  </div>
+
+                  <div className="flex items-center gap-1">
+                    <Label htmlFor="sim-hours-day" className="text-[11px] text-muted-foreground">
+                      h/gg
+                    </Label>
+                    <Input
+                      id="sim-hours-day"
+                      type="number"
+                      min={1}
+                      max={24}
+                      step={0.5}
+                      value={hoursPerDayPerOperator}
+                      onChange={(e) => setHoursPerDayPerOperator(Number(e.target.value) || 8)}
+                      className="h-7 w-14 text-xs font-mono text-center px-1"
+                    />
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* 4 CARD KPI SINTETICHE */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              {/* KPI 1: Finestra & Giorni Lavorativi */}
+              <div className="border rounded-lg bg-card p-3 flex flex-col justify-between gap-1.5 shadow-2xs">
+                <div className="flex items-center justify-between text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
+                  <span>Finestra &amp; Giorni Lav.</span>
+                  <CalendarDays className="h-3.5 w-3.5 text-primary" />
+                </div>
+                <div className="text-xl font-black text-foreground font-mono">
+                  {simulationResult.workingDaysCount} gg lav.
+                </div>
+                <div className="flex items-center justify-between gap-1 flex-wrap text-[11px] text-muted-foreground">
+                  <span className="font-mono">
+                    {formatDateIt(simulationResult.startDate)} →{' '}
+                    {formatDateIt(simulationResult.endDate)}
+                  </span>
+                  {simulationResult.excludedHolidays.length > 0 ? (
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <Badge
+                          variant="outline"
+                          className="text-[10px] px-1.5 py-0 border-amber-500/50 bg-amber-500/10 text-amber-800 dark:text-amber-300 cursor-help"
+                        >
+                          {simulationResult.excludedHolidays.length} festivi esclusi
+                        </Badge>
+                      </TooltipTrigger>
+                      <TooltipContent side="bottom" className="max-w-xs text-xs space-y-1">
+                        <div className="font-bold">Feriali esclusi dal calcolo capacità:</div>
+                        {simulationResult.excludedHolidays.map((ex) => (
+                          <div key={ex.date} className="font-mono text-[11px]">
+                            {formatDateIt(ex.date)} · {ex.label} (
+                            {ex.source === 'NATIONAL' ? 'Nazionale' : 'Azienda'})
+                          </div>
+                        ))}
+                      </TooltipContent>
+                    </Tooltip>
+                  ) : (
+                    <span className="text-[10px]">0 feriali esclusi</span>
+                  )}
+                </div>
+              </div>
+
+              {/* KPI 2: Carico Totale */}
+              <div className="border rounded-lg bg-card p-3 flex flex-col justify-between gap-1.5 shadow-2xs">
+                <div className="flex items-center justify-between text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
+                  <span>Carico Totale ({hoursMode === 'RESIDUAL' ? 'Residuo' : 'Totale'})</span>
+                  {activeHeadlineSummary.missingTimeCount > 0 && (
+                    <Badge
+                      variant="outline"
+                      className="text-[10px] px-1.5 py-0 border-red-500/50 bg-red-500/10 text-red-700 dark:text-red-300 gap-0.5"
+                    >
+                      <AlertTriangle className="h-2.5 w-2.5" />
+                      {activeHeadlineSummary.missingTimeCount} senza tempo
+                    </Badge>
+                  )}
+                </div>
+                <div className="text-xl font-black text-foreground font-mono">
+                  {formatHours(activeHeadlineSummary.totalLoadHours)} h
+                </div>
+                <div className="text-[11px] text-muted-foreground flex items-center justify-between gap-2 flex-wrap">
+                  <span>
+                    Nel periodo:{' '}
+                    <strong className="font-mono text-foreground">
+                      {formatHours(activeHeadlineSummary.inRangeHours)} h
+                    </strong>
+                  </span>
+                  <span>
+                    Arretrato:{' '}
+                    <strong
+                      className={cn(
+                        'font-mono',
+                        activeHeadlineSummary.overdueHours > 0
+                          ? 'text-amber-700 dark:text-amber-300'
+                          : 'text-foreground'
+                      )}
+                    >
+                      {formatHours(activeHeadlineSummary.overdueHours)} h
+                    </strong>
+                  </span>
+                </div>
+              </div>
+
+              {/* KPI 3: Capacità Periodo */}
+              <div className="border rounded-lg bg-card p-3 flex flex-col justify-between gap-1.5 shadow-2xs">
+                <div className="flex items-center justify-between text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
+                  <span>Capacità Periodo</span>
+                  {hasWhatIfChanges && (
+                    <Badge
+                      variant="outline"
+                      className="text-[10px] px-1.5 py-0 border-indigo-500/50 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 gap-0.5"
+                    >
+                      <Sparkles className="h-2.5 w-2.5" />
+                      What-If
+                    </Badge>
+                  )}
+                </div>
+                <div className="text-xl font-black font-mono flex items-baseline gap-1.5 flex-wrap">
+                  <span className="text-foreground">
+                    {formatHours(activeHeadlineSummary.realCapacity)} h
+                  </span>
+                  {hasWhatIfChanges && (
+                    <span className="text-sm font-bold text-indigo-600 dark:text-indigo-400">
+                      → {formatHours(activeHeadlineSummary.simulatedCapacity)} h
+                    </span>
+                  )}
+                </div>
+                <div className="text-[11px] text-muted-foreground flex items-center justify-between">
+                  <span>Saturazione simulata:</span>
+                  <strong className="font-mono text-foreground">
+                    {activeHeadlineSummary.saturationSimulatedPct !== null
+                      ? `${activeHeadlineSummary.saturationSimulatedPct}%`
+                      : activeHeadlineSummary.totalLoadHours > 0
+                        ? '>100%'
+                        : '0%'}
+                  </strong>
+                </div>
+              </div>
+
+              {/* KPI 4: Bilancio & Verdetto */}
+              <div
+                className={cn(
+                  'border rounded-lg p-3 flex flex-col justify-between gap-1.5 shadow-2xs',
+                  activeHeadlineSummary.balanceSimulated < 0
+                    ? 'border-red-500/40 bg-red-500/5'
+                    : 'border-emerald-500/40 bg-emerald-500/5'
+                )}
+              >
+                <div className="flex items-center justify-between text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
+                  <span>Bilancio &amp; Verdetto</span>
+                  {activeHeadlineSummary.balanceSimulated < 0 ? (
+                    <AlertTriangle className="h-3.5 w-3.5 text-red-600 dark:text-red-400" />
+                  ) : (
+                    <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                  )}
+                </div>
+                <div
+                  className={cn(
+                    'text-base sm:text-lg font-black font-mono leading-tight',
+                    activeHeadlineSummary.balanceSimulated < 0
+                      ? 'text-red-700 dark:text-red-300'
+                      : 'text-emerald-700 dark:text-emerald-300'
+                  )}
+                >
+                  {activeHeadlineSummary.balanceSimulated < 0
+                    ? `Sotto di ${formatHours(Math.abs(activeHeadlineSummary.balanceSimulated))} h · ≈ +${activeHeadlineSummary.extraOperatorsNeeded} addetti`
+                    : `Coperto · +${formatHours(activeHeadlineSummary.balanceSimulated)} h`}
+                </div>
+                <div className="text-[11px] text-muted-foreground">
+                  {activeHeadlineSummary.balanceSimulated < 0
+                    ? `Fabbisogno stimato: ${activeHeadlineSummary.extraManDaysNeeded} gg/uomo (${safeHoursPerDay}h/gg)`
+                    : simulationResult.includeMag
+                      ? `Prod. CP/CG/BF: ${simulationResult.productionSubtotal.balanceSimulated >= 0 ? '+' : ''}${formatHours(simulationResult.productionSubtotal.balanceSimulated)} h`
+                      : `${activeHeadlineSummary.jobsCount} commesse nel carico`}
+                </div>
+              </div>
+            </div>
+
+            {/* TABELLA SIMULATORE WHAT-IF PER REPARTO */}
+            <div className="border rounded-lg bg-card overflow-hidden shadow-2xs">
+              <div className="px-3.5 py-2 border-b bg-muted/25 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-xs font-bold uppercase tracking-wider text-foreground">
+                    Simulatore Interattivo What-If per Reparto
+                  </span>
+                  <span className="text-[11px] text-muted-foreground">
+                    Simulazione temporanea — non modifica la capacità salvata su Firestore
+                  </span>
+                </div>
+                {hasWhatIfChanges && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={handleResetWhatIf}
+                    className="h-7 px-2.5 text-[11px] font-semibold gap-1 cursor-pointer"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    <span>Ripristina Reali</span>
+                  </Button>
+                )}
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs">
+                  <thead className="bg-muted/40 text-[11px] text-muted-foreground border-b">
+                    <tr>
+                      <th className="text-left px-3 py-2 font-semibold">Reparto</th>
+                      <th className="text-right px-2.5 py-2 font-semibold">Carico Tot.</th>
+                      <th className="text-right px-2.5 py-2 font-semibold">Arretr. / Periodo</th>
+                      <th className="text-right px-2.5 py-2 font-semibold">Cap. Reale</th>
+                      <th className="text-center px-2.5 py-2 font-semibold">± Addetti / gg</th>
+                      <th className="text-center px-2.5 py-2 font-semibold">± Ore Extra</th>
+                      <th className="text-right px-2.5 py-2 font-semibold">Cap. Simulata</th>
+                      <th className="text-right px-3 py-2 font-semibold">Bilancio &amp; Sat.</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y">
+                    {simulationResult.departments.length === 0 ? (
+                      <tr>
+                        <td
+                          colSpan={8}
+                          className="text-center py-6 text-muted-foreground text-xs"
+                        >
+                          Seleziona almeno un reparto produttivo oppure attiva &ldquo;Includi MAG&rdquo;.
+                        </td>
+                      </tr>
+                    ) : (
+                      simulationResult.departments.map((row) => {
+                        const isOverloaded = row.balanceSimulated < 0;
+                        const satLabel =
+                          row.saturationSimulatedPct !== null
+                            ? `${row.saturationSimulatedPct}%`
+                            : row.totalLoadHours > 0
+                              ? '>100%'
+                              : '0%';
+
+                        return (
+                          <tr
+                            key={row.dept}
+                            className={cn(
+                              'hover:bg-muted/20 transition-colors',
+                              row.dept === 'MAG' && 'bg-purple-500/5'
+                            )}
+                          >
+                            <td className="px-3 py-2">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <Badge
+                                  variant="outline"
+                                  className={cn(
+                                    'font-mono font-bold text-[11px]',
+                                    row.dept === 'MAG'
+                                      ? 'border-purple-500/50 bg-purple-500/10 text-purple-700 dark:text-purple-300'
+                                      : 'border-sky-500/50 bg-sky-500/10 text-sky-700 dark:text-sky-300'
+                                  )}
+                                >
+                                  {row.dept}
+                                </Badge>
+                                <span className="text-[11px] text-muted-foreground">
+                                  {row.jobsCount} comm.
+                                </span>
+                                {row.missingTimeCount > 0 && (
+                                  <Badge
+                                    variant="outline"
+                                    className="text-[10px] px-1 py-0 border-red-500/40 text-red-600 dark:text-red-400"
+                                  >
+                                    {row.missingTimeCount} s/tempo
+                                  </Badge>
+                                )}
+                              </div>
+                            </td>
+                            <td className="px-2.5 py-2 text-right font-mono font-bold">
+                              {formatHours(row.totalLoadHours)} h
+                            </td>
+                            <td className="px-2.5 py-2 text-right font-mono text-[11px] text-muted-foreground">
+                              {formatHours(row.overdueHours)} / {formatHours(row.inRangeHours)} h
+                            </td>
+                            <td className="px-2.5 py-2 text-right font-mono">
+                              {formatHours(row.realCapacity)} h
+                            </td>
+                            <td className="px-2.5 py-2">
+                              <div className="flex items-center justify-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeltaOperatorChange(row.dept, -1)}
+                                  className="h-6 w-6 rounded border bg-background hover:bg-muted flex items-center justify-center cursor-pointer"
+                                  title="Rimuovi 1 addetto simulato"
+                                >
+                                  <Minus className="h-3 w-3" />
+                                </button>
+                                <span
+                                  className={cn(
+                                    'w-9 text-center font-mono font-bold text-xs',
+                                    row.deltaOperators > 0
+                                      ? 'text-emerald-600 dark:text-emerald-400'
+                                      : row.deltaOperators < 0
+                                        ? 'text-red-600 dark:text-red-400'
+                                        : 'text-muted-foreground'
+                                  )}
+                                >
+                                  {row.deltaOperators > 0
+                                    ? `+${row.deltaOperators}`
+                                    : row.deltaOperators}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeltaOperatorChange(row.dept, 1)}
+                                  className="h-6 w-6 rounded border bg-background hover:bg-muted flex items-center justify-center cursor-pointer"
+                                  title="Aggiungi 1 addetto simulato"
+                                >
+                                  <Plus className="h-3 w-3" />
+                                </button>
+                              </div>
+                            </td>
+                            <td className="px-2.5 py-2 text-center">
+                              <Input
+                                type="number"
+                                step={1}
+                                value={row.extraHours}
+                                onChange={(e) =>
+                                  handleExtraHoursChange(row.dept, e.target.value)
+                                }
+                                className="h-7 w-20 mx-auto text-xs font-mono text-center px-1"
+                              />
+                            </td>
+                            <td className="px-2.5 py-2 text-right font-mono font-bold text-indigo-700 dark:text-indigo-300">
+                              {formatHours(row.simulatedCapacity)} h
+                            </td>
+                            <td className="px-3 py-2 text-right">
+                              <div className="flex flex-col items-end">
+                                <span
+                                  className={cn(
+                                    'font-mono font-bold',
+                                    isOverloaded
+                                      ? 'text-red-600 dark:text-red-400'
+                                      : 'text-emerald-600 dark:text-emerald-400'
+                                  )}
+                                >
+                                  {row.balanceSimulated >= 0 ? '+' : ''}
+                                  {formatHours(row.balanceSimulated)} h · {satLabel}
+                                </span>
+                                {isOverloaded && (
+                                  <span className="text-[10px] font-mono text-red-600/90 dark:text-red-400/90">
+                                    ≈ +{row.extraOperatorsNeeded} add. ({row.extraManDaysNeeded}{' '}
+                                    gg/u)
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                  {simulationResult.departments.length > 0 && (
+                    <tfoot className="border-t-2 bg-muted/35 font-semibold">
+                      <tr>
+                        <td className="px-3 py-2 text-xs font-bold">
+                          {simulationResult.productionSubtotal.label}
+                        </td>
+                        <td className="px-2.5 py-2 text-right font-mono font-bold">
+                          {formatHours(simulationResult.productionSubtotal.totalLoadHours)} h
+                        </td>
+                        <td className="px-2.5 py-2 text-right font-mono text-[11px] text-muted-foreground">
+                          {formatHours(simulationResult.productionSubtotal.overdueHours)} /{' '}
+                          {formatHours(simulationResult.productionSubtotal.inRangeHours)} h
+                        </td>
+                        <td className="px-2.5 py-2 text-right font-mono">
+                          {formatHours(simulationResult.productionSubtotal.realCapacity)} h
+                        </td>
+                        <td className="px-2.5 py-2 text-center text-[11px] text-muted-foreground">
+                          —
+                        </td>
+                        <td className="px-2.5 py-2 text-center text-[11px] text-muted-foreground">
+                          —
+                        </td>
+                        <td className="px-2.5 py-2 text-right font-mono font-bold text-indigo-700 dark:text-indigo-300">
+                          {formatHours(simulationResult.productionSubtotal.simulatedCapacity)} h
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono">
+                          <span
+                            className={cn(
+                              'font-bold',
+                              simulationResult.productionSubtotal.balanceSimulated < 0
+                                ? 'text-red-600 dark:text-red-400'
+                                : 'text-emerald-600 dark:text-emerald-400'
+                            )}
+                          >
+                            {simulationResult.productionSubtotal.balanceSimulated >= 0 ? '+' : ''}
+                            {formatHours(simulationResult.productionSubtotal.balanceSimulated)} h ·{' '}
+                            {simulationResult.productionSubtotal.saturationSimulatedPct !== null
+                              ? `${simulationResult.productionSubtotal.saturationSimulatedPct}%`
+                              : simulationResult.productionSubtotal.totalLoadHours > 0
+                                ? '>100%'
+                                : '0%'}
+                          </span>
+                        </td>
+                      </tr>
+
+                      {simulationResult.totalWithMag && (
+                        <tr className="bg-indigo-500/10 border-t">
+                          <td className="px-3 py-2 text-xs font-bold text-indigo-900 dark:text-indigo-200">
+                            {simulationResult.totalWithMag.label}
+                          </td>
+                          <td className="px-2.5 py-2 text-right font-mono font-bold">
+                            {formatHours(simulationResult.totalWithMag.totalLoadHours)} h
+                          </td>
+                          <td className="px-2.5 py-2 text-right font-mono text-[11px] text-muted-foreground">
+                            {formatHours(simulationResult.totalWithMag.overdueHours)} /{' '}
+                            {formatHours(simulationResult.totalWithMag.inRangeHours)} h
+                          </td>
+                          <td className="px-2.5 py-2 text-right font-mono">
+                            {formatHours(simulationResult.totalWithMag.realCapacity)} h
+                          </td>
+                          <td className="px-2.5 py-2 text-center text-[11px] text-muted-foreground">
+                            —
+                          </td>
+                          <td className="px-2.5 py-2 text-center text-[11px] text-muted-foreground">
+                            —
+                          </td>
+                          <td className="px-2.5 py-2 text-right font-mono font-bold text-indigo-700 dark:text-indigo-300">
+                            {formatHours(simulationResult.totalWithMag.simulatedCapacity)} h
+                          </td>
+                          <td className="px-3 py-2 text-right font-mono">
+                            <span
+                              className={cn(
+                                'font-bold',
+                                simulationResult.totalWithMag.balanceSimulated < 0
+                                  ? 'text-red-600 dark:text-red-400'
+                                  : 'text-emerald-600 dark:text-emerald-400'
+                              )}
+                            >
+                              {simulationResult.totalWithMag.balanceSimulated >= 0 ? '+' : ''}
+                              {formatHours(simulationResult.totalWithMag.balanceSimulated)} h ·{' '}
+                              {simulationResult.totalWithMag.saturationSimulatedPct !== null
+                                ? `${simulationResult.totalWithMag.saturationSimulatedPct}%`
+                                : simulationResult.totalWithMag.totalLoadHours > 0
+                                  ? '>100%'
+                                  : '0%'}
+                            </span>
+                          </td>
+                        </tr>
+                      )}
+                    </tfoot>
+                  )}
+                </table>
+              </div>
+            </div>
+
+            {/* MINI-TAB INFERIORI: SPACCATO SETTIMANALE & ELENCO COMMESSE */}
+            <div className="border rounded-lg bg-card overflow-hidden shadow-2xs">
+              <div className="px-3.5 py-2 border-b bg-muted/25 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setBottomTab('WEEKLY')}
+                    className={cn(
+                      'px-3 py-1 rounded text-xs font-bold border transition-colors cursor-pointer',
+                      bottomTab === 'WEEKLY'
+                        ? 'bg-primary text-primary-foreground border-primary'
+                        : 'bg-background text-muted-foreground border-border hover:text-foreground'
+                    )}
+                  >
+                    Spaccato Settimanale ({simulationResult.weeklyBreakdown.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setBottomTab('JOBS')}
+                    className={cn(
+                      'px-3 py-1 rounded text-xs font-bold border transition-colors cursor-pointer',
+                      bottomTab === 'JOBS'
+                        ? 'bg-primary text-primary-foreground border-primary'
+                        : 'bg-background text-muted-foreground border-border hover:text-foreground'
+                    )}
+                  >
+                    Elenco Commesse ({simulationResult.includedJobs.length})
+                  </button>
+                </div>
+
+                {bottomTab === 'JOBS' && (
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <div className="flex items-center gap-1">
+                      {(['ALL', 'CP', 'CG', 'BF', ...(includeMag ? (['MAG'] as const) : [])] as const).map(
+                        (deptOpt) => (
+                          <button
+                            key={deptOpt}
+                            type="button"
+                            onClick={() => setJobDeptFilter(deptOpt)}
+                            className={cn(
+                              'px-2 py-0.5 rounded text-[11px] font-semibold border cursor-pointer',
+                              jobDeptFilter === deptOpt
+                                ? 'bg-secondary text-secondary-foreground border-primary/40'
+                                : 'bg-background text-muted-foreground border-border hover:text-foreground'
+                            )}
+                          >
+                            {deptOpt === 'ALL' ? 'Tutti' : deptOpt}
+                          </button>
+                        )
+                      )}
+                    </div>
+                    <div className="relative">
+                      <Search className="h-3.5 w-3.5 text-muted-foreground absolute left-2 top-1/2 -translate-y-1/2" />
+                      <Input
+                        value={jobSearch}
+                        onChange={(e) => setJobSearch(e.target.value)}
+                        placeholder="Cerca Ordine PF, ODL, cliente, articolo..."
+                        className="h-7 pl-7 pr-2 text-xs w-[220px] sm:w-[260px]"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {bottomTab === 'WEEKLY' ? (
+                <div className="overflow-x-auto max-h-[260px]">
+                  <table className="w-full text-xs">
+                    <thead className="bg-muted/40 text-[11px] text-muted-foreground border-b sticky top-0">
+                      <tr>
+                        <th className="text-left px-3 py-2 font-semibold">Settimana</th>
+                        <th className="text-left px-2.5 py-2 font-semibold">Reparto</th>
+                        <th className="text-center px-2.5 py-2 font-semibold">Gg Lav.</th>
+                        <th className="text-left px-2.5 py-2 font-semibold">Festivi / Chiusure</th>
+                        <th className="text-right px-2.5 py-2 font-semibold">Cap. Reale</th>
+                        <th className="text-right px-2.5 py-2 font-semibold">Cap. Sim.</th>
+                        <th className="text-right px-2.5 py-2 font-semibold">Carico Tot.</th>
+                        <th className="text-right px-3 py-2 font-semibold">Bilancio Sim.</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y">
+                      {simulationResult.weeklyBreakdown.length === 0 ? (
+                        <tr>
+                          <td
+                            colSpan={8}
+                            className="text-center py-6 text-muted-foreground text-xs"
+                          >
+                            Nessuna settimana nel periodo selezionato.
+                          </td>
+                        </tr>
+                      ) : (
+                        simulationResult.weeklyBreakdown.map((wRow) => (
+                          <tr key={`${wRow.weekKey}_${wRow.dept}`} className="hover:bg-muted/20">
+                            <td className="px-3 py-1.5 font-mono font-semibold">
+                              Sett. {wRow.isoWeek} / {wRow.weekYear}
+                            </td>
+                            <td className="px-2.5 py-1.5">
+                              <Badge variant="outline" className="font-mono text-[10px] px-1.5 py-0">
+                                {wRow.dept}
+                              </Badge>
+                            </td>
+                            <td className="px-2.5 py-1.5 text-center font-mono">
+                              {wRow.workingDaysCount} gg
+                            </td>
+                            <td className="px-2.5 py-1.5 text-[11px] text-muted-foreground">
+                              {wRow.excludedHolidaysLabels.length > 0
+                                ? wRow.excludedHolidaysLabels.join(', ')
+                                : '-'}
+                            </td>
+                            <td className="px-2.5 py-1.5 text-right font-mono">
+                              {formatHours(wRow.realCapacity)} h
+                            </td>
+                            <td className="px-2.5 py-1.5 text-right font-mono font-semibold text-indigo-700 dark:text-indigo-300">
+                              {formatHours(wRow.simulatedCapacity)} h
+                            </td>
+                            <td className="px-2.5 py-1.5 text-right font-mono">
+                              {formatHours(wRow.totalLoadHours)} h
+                              {wRow.overdueHours > 0 && (
+                                <span className="text-[10px] text-amber-600 dark:text-amber-400 ml-1">
+                                  ({formatHours(wRow.overdueHours)} arr.)
+                                </span>
+                              )}
+                            </td>
+                            <td
+                              className={cn(
+                                'px-3 py-1.5 text-right font-mono font-bold',
+                                wRow.balanceSimulated < 0
+                                  ? 'text-red-600 dark:text-red-400'
+                                  : 'text-emerald-600 dark:text-emerald-400'
+                              )}
+                            >
+                              {wRow.balanceSimulated >= 0 ? '+' : ''}
+                              {formatHours(wRow.balanceSimulated)} h
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <div className="overflow-x-auto max-h-[280px]">
+                  <table className="w-full text-xs">
+                    <thead className="bg-muted/40 text-[11px] text-muted-foreground border-b sticky top-0">
+                      <tr>
+                        <th className="text-left px-3 py-2 font-semibold">Ordine PF / ODL</th>
+                        <th className="text-left px-2.5 py-2 font-semibold">Rep. / Area</th>
+                        <th className="text-left px-2.5 py-2 font-semibold">Cliente</th>
+                        <th className="text-left px-2.5 py-2 font-semibold">Articolo</th>
+                        <th className="text-right px-2.5 py-2 font-semibold">Q.tà</th>
+                        <th className="text-left px-2.5 py-2 font-semibold">Data Target</th>
+                        <th className="text-left px-2.5 py-2 font-semibold">Stato</th>
+                        <th className="text-right px-3 py-2 font-semibold">Ore</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y">
+                      {filteredIncludedJobs.length === 0 ? (
+                        <tr>
+                          <td
+                            colSpan={8}
+                            className="text-center py-6 text-muted-foreground text-xs"
+                          >
+                            Nessuna commessa corrisponde ai filtri attuali.
+                          </td>
+                        </tr>
+                      ) : (
+                        filteredIncludedJobs.map((item) => (
+                          <tr
+                            key={`${item.jobId}_${item.dept}_${item.magArea ?? 'PROD'}`}
+                            className="hover:bg-muted/20"
+                          >
+                            <td className="px-3 py-1.5">
+                              <div className="font-mono font-bold text-foreground">
+                                {item.ordinePF}
+                              </div>
+                              {item.odlNumber && (
+                                <div className="text-[10px] font-mono text-muted-foreground">
+                                  ODL {item.odlNumber}
+                                </div>
+                              )}
+                            </td>
+                            <td className="px-2.5 py-1.5">
+                              <div className="flex items-center gap-1 flex-wrap">
+                                <Badge
+                                  variant="outline"
+                                  className="font-mono text-[10px] px-1.5 py-0"
+                                >
+                                  {item.dept}
+                                </Badge>
+                                {item.magArea && (
+                                  <span className="text-[10px] text-purple-700 dark:text-purple-300 font-medium">
+                                    {item.magArea === 'PREPARAZIONE' ? 'Prep.' : 'Fin.'}
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+                            <td className="px-2.5 py-1.5 max-w-[160px] truncate" title={item.cliente}>
+                              {item.cliente}
+                            </td>
+                            <td
+                              className="px-2.5 py-1.5 font-mono max-w-[140px] truncate"
+                              title={item.articleCode}
+                            >
+                              {item.articleCode}
+                            </td>
+                            <td className="px-2.5 py-1.5 text-right font-mono">{item.qta}</td>
+                            <td className="px-2.5 py-1.5">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="font-mono">{formatDateIt(item.targetDate)}</span>
+                                {item.isOverdue && (
+                                  <Badge
+                                    variant="outline"
+                                    className="text-[10px] px-1 py-0 border-amber-500/50 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+                                  >
+                                    Arretrato
+                                  </Badge>
+                                )}
+                              </div>
+                            </td>
+                            <td className="px-2.5 py-1.5 text-[11px]">{item.statusLabel}</td>
+                            <td className="px-3 py-1.5 text-right font-mono font-bold">
+                              <span
+                                className={cn(
+                                  item.hasMissingTime && 'text-red-600 dark:text-red-400'
+                                )}
+                              >
+                                {formatHours(item.hours)} h
+                              </span>
+                              {item.hasMissingTime && (
+                                <span className="ml-1 text-[10px] text-red-600 dark:text-red-400">
+                                  (!)
+                                </span>
+                              )}
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+        </SheetContent>
+      </Sheet>
+
+      <CompanyClosuresDialog
+        isOpen={isClosuresDialogOpen}
+        onClose={() => setIsClosuresDialogOpen(false)}
+        closures={closures}
+        onClosuresSaved={handleClosuresSaved}
+        defaultYear={
+          startDate ? Number(startDate.slice(0, 4)) || new Date().getFullYear() : undefined
+        }
+      />
+    </TooltipProvider>
+  );
+}
+
