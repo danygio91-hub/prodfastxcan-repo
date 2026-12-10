@@ -83,6 +83,7 @@ export interface JobPhase {
   forced?: boolean;
   postponed?: boolean;
   isIndependent?: boolean;
+  forcedBlockingByCycle?: boolean;
   pauseReason?: string;
   isSanatoria?: boolean;
   paper_tracked?: boolean;

@@ -11,7 +11,7 @@ import {
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Eye, Printer } from 'lucide-react';
-import type { Article, Department, JobOrder, RawMaterial } from '@/types';
+import type { Article, Department, JobOrder, RawMaterial, WorkCycle, WorkPhaseTemplate } from '@/types';
 import type { ODLConfig } from '@/lib/odl-config';
 import type { GlobalSettings } from '@/lib/settings-types';
 import ODLPrintTemplate from '@/components/production-console/ODLPrintTemplate';
@@ -36,6 +36,8 @@ export interface ODLPreviewModalProps {
   qrRule?: string;
   globalSettings?: GlobalSettings | null;
   departments?: Department[];
+  phaseTemplates?: WorkPhaseTemplate[];
+  workCycles?: WorkCycle[];
   onConfirmPrint: (originalJob: JobOrder) => void;
 }
 
@@ -50,6 +52,8 @@ export function ODLPreviewModal({
   qrRule,
   globalSettings,
   departments = [],
+  phaseTemplates,
+  workCycles,
   onConfirmPrint,
 }: ODLPreviewModalProps) {
   const viewportRef = useRef<HTMLDivElement | null>(null);
@@ -209,6 +213,8 @@ export function ODLPreviewModal({
                 qrRule={qrRule}
                 globalSettings={globalSettings}
                 departments={departments}
+                phaseTemplates={phaseTemplates}
+                workCycles={workCycles}
                 contoLavoroMap={previewData.contoLavoroMap}
                 materialsByCode={previewData.materialsByCode}
                 articlesByCode={previewData.articlesByCode}

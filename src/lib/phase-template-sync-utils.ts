@@ -3,6 +3,8 @@ import { getProductionHandoffBadge } from './mag-projection-utils';
 import {
   isExternalPhase,
   isPhaseEffectivelyNonBlocking,
+  isPreparationPhase,
+  resolveCyclePrepOverrideMode,
   resolveDepartmentDependsOnPreparation,
   updatePhasesMaterialReadiness,
   type PhaseTypeConfig,
@@ -255,6 +257,21 @@ export function computeJobPhasesTemplateSync(
       anyMetadataChanged = true;
     }
 
+    const nextForcedBlocking =
+      !nextIndependent &&
+      Boolean(jobCycle) &&
+      resolveCyclePrepOverrideMode(tpl, jobCycle, phaseTypes) === 'blocking';
+    const currForcedBlocking = Boolean(origPhase.forcedBlockingByCycle);
+    if (currForcedBlocking !== nextForcedBlocking) {
+      if (nextForcedBlocking) {
+        nextPhase.forcedBlockingByCycle = true;
+      } else {
+        delete nextPhase.forcedBlockingByCycle;
+      }
+      changedFieldSet.add('forcedBlockingByCycle');
+      anyMetadataChanged = true;
+    }
+
     const nextDeptCodes = cleanStringArray(tpl.departmentCodes);
     const currDeptCodes = cleanStringArray(origPhase.departmentCodes);
     if (!stringArraysEqual(currDeptCodes, nextDeptCodes)) {
@@ -364,5 +381,82 @@ export function computeJobPhasesTemplateSync(
     ...(prevBadge?.label ? { prevBadgeHint: prevBadge.label } : {}),
     ...(nextBadge?.label ? { nextBadgeHint: nextBadge.label } : {}),
   };
+}
+
+function isForcedBlockingPrepPhaseWithLookup(
+  phase: JobPhase | null | undefined,
+  lookup: { byId: Map<string, WorkPhaseTemplate>; byUpperName: Map<string, WorkPhaseTemplate> } | null,
+  phaseTypes?: ReadonlyArray<PhaseTypeConfig> | null
+): boolean {
+  if (!phase) return false;
+  if (String(phase.status || '').trim().toLowerCase() === 'skipped') {
+    return false;
+  }
+  if (phase.forcedBlockingByCycle === true) {
+    return true;
+  }
+  if (!lookup) {
+    return false;
+  }
+
+  const tpl = findMatchingTemplate(phase, lookup);
+  if (!tpl) {
+    return false;
+  }
+
+  const hasPhaseType = Boolean(String(phase.type || '').trim());
+  const hasTplType = Boolean(String(tpl.type || '').trim());
+  const isPrep =
+    isPreparationPhase(phase.type, phaseTypes) ||
+    isPreparationPhase(tpl.type, phaseTypes) ||
+    (!hasPhaseType && !hasTplType);
+
+  return isPrep && tpl.isIndependent === true && phase.isIndependent === false;
+}
+
+/**
+ * Restituisce gli oggetti `JobPhase` di preparazione forzati bloccanti dal ciclo
+ * (primariamente `phase.forcedBlockingByCycle === true`, o fallback retrocompatibile via template),
+ * escludendo sempre eventuali fasi `skipped`.
+ */
+export function getForcedBlockingPrepPhaseItems(
+  job: Pick<JobOrder, 'phases'> | null | undefined,
+  templatesByIdOrName?: TemplatesLookupInput | null,
+  phaseTypes?: ReadonlyArray<PhaseTypeConfig> | null
+): JobPhase[] {
+  const phases = Array.isArray(job?.phases) ? job!.phases : [];
+  if (phases.length === 0) return [];
+
+  const lookup = templatesByIdOrName ? resolveTemplateMap(templatesByIdOrName) : null;
+  const sorted = [...phases].sort((a, b) => (a?.sequence ?? 0) - (b?.sequence ?? 0));
+
+  return sorted.filter((phase) => isForcedBlockingPrepPhaseWithLookup(phase, lookup, phaseTypes));
+}
+
+/**
+ * Restituisce l'elenco dei nomi (deduplicati in ordine di sequenza) delle fasi di preparazione
+ * forzate bloccanti dal ciclo (`phase.forcedBlockingByCycle === true`, con fallback retrocompatibile
+ * `template.isIndependent === true && phase.isIndependent === false` quando disponibili i template),
+ * escludendo eventuali fasi già `skipped`.
+ */
+export function getForcedBlockingPrepPhases(
+  job: Pick<JobOrder, 'phases'> | null | undefined,
+  templatesByIdOrName?: TemplatesLookupInput | null,
+  phaseTypes?: ReadonlyArray<PhaseTypeConfig> | null
+): string[] {
+  const matched = getForcedBlockingPrepPhaseItems(job, templatesByIdOrName, phaseTypes);
+  const names: string[] = [];
+  const seenUpper = new Set<string>();
+
+  for (const phase of matched) {
+    const cleanName = String(phase.name || '').trim();
+    if (!cleanName) continue;
+    const upper = cleanName.toUpperCase();
+    if (seenUpper.has(upper)) continue;
+    seenUpper.add(upper);
+    names.push(cleanName);
+  }
+
+  return names;
 }
 

@@ -1,7 +1,8 @@
 import React from 'react';
 import QRCode from 'react-qr-code';
 import { format, isValid, parseISO } from 'date-fns';
-import type { JobOrder, RawMaterial, Article, Department } from '@/types';
+import type { JobOrder, JobPhase, RawMaterial, Article, Department, WorkCycle, WorkPhaseTemplate } from '@/types';
+import { getForcedBlockingPrepPhaseItems, getForcedBlockingPrepPhases } from '@/lib/phase-template-sync-utils';
 import { ODLConfig, DEFAULT_ODL_CONFIG, resolveOdlSectionPageBreakMode, resolveOdlRepeatFooterOnDedicatedPages, resolveOdlLegacyCategorySplitThreshold } from '@/lib/odl-config';
 import { calculateBOMRequirement } from '@/lib/inventory-utils';
 import {
@@ -33,6 +34,10 @@ interface ODLPrintTemplateProps {
   articlesByCode?: Record<string, Article>;
   /** FASE 96: Permette il rendering simultaneo in batch dentro un unico container #odl-pdf-pages */
   omitRootId?: boolean;
+  /** FASE 136-QUATER: Template fasi e cicli per fallback retrocompatibile banner/tag fasi forzate bloccanti */
+  phaseTemplates?: WorkPhaseTemplate[];
+  workCycles?: WorkCycle[];
+  workCycleName?: string;
 }
 
 const USABLE_PAGE_HEIGHT_MM = 197;
@@ -179,6 +184,9 @@ function ODLPrintTemplate({
   materialsByCode,
   articlesByCode,
   omitRootId = false,
+  phaseTemplates,
+  workCycles,
+  workCycleName,
 }: ODLPrintTemplateProps) {
   const jobArticleKey = ((job as any).articolo || job.details || (job as any).articleCode || '').trim().toUpperCase();
   const resolvedArticle = article || (jobArticleKey && articlesByCode ? articlesByCode[jobArticleKey] || null : null);
@@ -378,6 +386,82 @@ function ODLPrintTemplate({
     const m = totalMins % 60;
     return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
   };
+
+  const forcedBlockingPrepItems = React.useMemo(
+    () => getForcedBlockingPrepPhaseItems(job, phaseTemplates, globalSettings?.phaseTypes),
+    [job, phaseTemplates, globalSettings?.phaseTypes]
+  );
+
+  const forcedBlockingPrepNames = React.useMemo(
+    () => getForcedBlockingPrepPhases(job, phaseTemplates, globalSettings?.phaseTypes),
+    [job, phaseTemplates, globalSettings?.phaseTypes]
+  );
+
+  const hasForcedBlockingPrep = forcedBlockingPrepNames.length > 0;
+
+  const resolvedCycleName = React.useMemo(() => {
+    const direct = String(workCycleName || (job as any).workCycleName || '').trim();
+    if (direct && direct.toLowerCase() !== 'manual') return direct;
+    const cid = String(job.workCycleId || resolvedArticle?.workCycleId || '').trim();
+    if (!cid || cid === 'manual') return '';
+    const matchedCycle = workCycles?.find((c) => c.id === cid);
+    return String(matchedCycle?.name || '').trim();
+  }, [workCycleName, job, resolvedArticle?.workCycleId, workCycles]);
+
+  const forcedPhaseNamesBySection = React.useMemo(() => {
+    const bySection: Record<OdlSectionType, string[]> = {
+      treccia: [],
+      tubi: [],
+      guaina: [],
+    };
+    if (forcedBlockingPrepItems.length === 0) return bySection;
+
+    const addUnique = (section: OdlSectionType, phaseName: string) => {
+      const clean = phaseName.trim();
+      if (!clean) return;
+      const upper = clean.toUpperCase();
+      if (!bySection[section].some((existing) => existing.toUpperCase() === upper)) {
+        bySection[section].push(clean);
+      }
+    };
+
+    const resolvePhaseSections = (phase: JobPhase): OdlSectionType[] => {
+      const matched: OdlSectionType[] = [];
+      const allowed = (phase.allowedMaterialTypes || []).map((t) => String(t || '').trim().toUpperCase());
+      const upperName = String(phase.name || '').trim().toUpperCase();
+
+      if (
+        phase.id === 'phase-template-1' ||
+        allowed.some((t) => t.includes('TRECC') || t.includes('CORD') || t === 'BOB') ||
+        /TRECC|CORD/.test(upperName)
+      ) {
+        matched.push('treccia');
+      }
+      if (
+        phase.id === 'phase-template-7' ||
+        allowed.some((t) => t.includes('TUB')) ||
+        /TUB/.test(upperName)
+      ) {
+        matched.push('tubi');
+      }
+      if (
+        phase.id === 'phase-template-6' ||
+        allowed.some((t) => t.includes('GUAIN')) ||
+        /GUAIN/.test(upperName)
+      ) {
+        matched.push('guaina');
+      }
+      return matched;
+    };
+
+    for (const phase of forcedBlockingPrepItems) {
+      for (const sec of resolvePhaseSections(phase)) {
+        addUnique(sec, String(phase.name || ''));
+      }
+    }
+
+    return bySection;
+  }, [forcedBlockingPrepItems]);
 
   const styles = React.useMemo(
     () => ({
@@ -939,17 +1023,136 @@ function ODLPrintTemplate({
     );
   };
 
-  const renderSectionHeader = (typeStr: string, isContinuation: boolean = false) => (
-    <table style={{ ...styles.masterTable, marginBottom: '0' }}>
-      <tbody>
-        <tr>
-          <td style={{ ...styles.cell, backgroundColor: config.colors.tableHeaderBg, color: config.colors.tableHeaderText, height: "6mm", border: `1.5px solid ${config.colors.border}`, fontWeight: 'bold' }}>
-            <div style={getCellFlexStyles()}>PREPARAZIONE {typeStr.toUpperCase()} {isContinuation ? "(CONTINUA)" : ""}</div>
-          </td>
-        </tr>
-      </tbody>
-    </table>
-  );
+  const renderForcedBlockingBanner = () => {
+    if (!hasForcedBlockingPrep) return null;
+    const phaseListLabel = forcedBlockingPrepNames.map((n) => n.toUpperCase()).join(', ');
+    const cycleSuffix = resolvedCycleName ? ` · Ciclo ${resolvedCycleName}` : '';
+
+    return (
+      <div
+        data-odl-forced-prep-banner="true"
+        style={{
+          marginBottom: '1.2mm',
+          border: '2px solid #000000',
+          backgroundColor: '#ffffff',
+          color: '#000000',
+          padding: '0.6mm 1.5mm',
+          display: 'flex',
+          alignItems: 'center',
+          gap: '1.6mm',
+          boxSizing: 'border-box',
+          flexShrink: 0,
+          WebkitPrintColorAdjust: 'exact',
+          printColorAdjust: 'exact',
+        }}
+      >
+        <span
+          style={{
+            backgroundColor: '#000000',
+            color: '#ffffff',
+            fontSize: '7pt',
+            fontWeight: 900,
+            padding: '0.35mm 1.6mm',
+            letterSpacing: '0.3px',
+            lineHeight: '1.1',
+            whiteSpace: 'nowrap',
+            flexShrink: 0,
+            WebkitPrintColorAdjust: 'exact',
+            printColorAdjust: 'exact',
+          }}
+        >
+          ATTENZIONE MAGAZZINO
+        </span>
+        <span style={{ fontWeight: 900, fontSize: '8pt', lineHeight: '1', flexShrink: 0 }}>|</span>
+        <span
+          style={{
+            fontSize: '7.5pt',
+            fontWeight: 900,
+            color: '#000000',
+            lineHeight: '1.15',
+            whiteSpace: 'nowrap',
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            minWidth: 0,
+          }}
+        >
+          {`${phaseListLabel}: OBBLIGATORIO PRIMA DELLA PRODUZIONE${cycleSuffix}`}
+        </span>
+      </div>
+    );
+  };
+
+  const renderSectionHeader = (
+    typeStr: string,
+    isContinuation: boolean = false,
+    sectionType?: OdlSectionType
+  ) => {
+    const forcedPhasesForSection = sectionType ? forcedPhaseNamesBySection[sectionType] : [];
+    const hasForcedSectionTag = forcedPhasesForSection.length > 0;
+    const baseCellStyle = getCellFlexStyles();
+
+    return (
+      <table style={{ ...styles.masterTable, marginBottom: '0' }}>
+        <tbody>
+          <tr>
+            <td style={{ ...styles.cell, backgroundColor: config.colors.tableHeaderBg, color: config.colors.tableHeaderText, height: "6mm", border: `1.5px solid ${config.colors.border}`, fontWeight: 'bold' }}>
+              <div
+                style={
+                  hasForcedSectionTag
+                    ? {
+                        ...baseCellStyle,
+                        gap: '2.5mm',
+                        flexWrap: 'nowrap',
+                        justifyContent: 'space-between',
+                        paddingLeft: '2mm',
+                        paddingRight: '2mm',
+                      }
+                    : baseCellStyle
+                }
+              >
+                <span style={{ whiteSpace: 'nowrap' }}>
+                  PREPARAZIONE {typeStr.toUpperCase()} {isContinuation ? "(CONTINUA)" : ""}
+                </span>
+                {hasForcedSectionTag && (
+                  <span
+                    data-odl-forced-phase-tag={sectionType}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '1.2mm',
+                      whiteSpace: 'nowrap',
+                      flexShrink: 0,
+                      fontSize: '7pt',
+                      fontWeight: 900,
+                      color: config.colors.tableHeaderText || '#000000',
+                    }}
+                  >
+                    <span>{forcedPhasesForSection.join(', ')}</span>
+                    <span
+                      style={{
+                        border: '1.5px solid #000000',
+                        backgroundColor: '#ffffff',
+                        color: '#000000',
+                        padding: '0.15mm 1.3mm',
+                        fontSize: '6.5pt',
+                        fontWeight: 900,
+                        lineHeight: '1.1',
+                        whiteSpace: 'nowrap',
+                        WebkitPrintColorAdjust: 'exact',
+                        printColorAdjust: 'exact',
+                      }}
+                    >
+                      [OBBLIG. PRIMA PROD.]
+                    </span>
+                  </span>
+                )}
+              </div>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    );
+  };
 
   const renderTableRows = (items: any[], columnConfigs: any[], sectionType: 'treccia' | 'tubi' | 'guaina', hasAnyNoteSection: boolean) => {
     if (items.length === 0) return null;
@@ -1228,6 +1431,7 @@ function ODLPrintTemplate({
   const headerFirstMeasureRef = React.useRef<HTMLDivElement | null>(null);
   const headerContMeasureRef = React.useRef<HTMLDivElement | null>(null);
   const jobDetailsMeasureRef = React.useRef<HTMLDivElement | null>(null);
+  const forcedBannerMeasureRef = React.useRef<HTMLDivElement | null>(null);
   const footerMeasureRef = React.useRef<HTMLDivElement | null>(null);
   const pageMetaMeasureRef = React.useRef<HTMLDivElement | null>(null);
 
@@ -1261,6 +1465,7 @@ function ODLPrintTemplate({
       const hHeader1 = toMm(headerFirstMeasureRef.current, 32);
       const hHeaderCont = toMm(headerContMeasureRef.current, DEFAULT_CONTINUATION_HEADER_MM);
       const hDetails = toMm(jobDetailsMeasureRef.current, 45);
+      const hForcedBanner = hasForcedBlockingPrep ? toMm(forcedBannerMeasureRef.current, 6.5) : 0;
       const hFooter = toMm(footerMeasureRef.current, 23);
       const hPageMeta = toMm(pageMetaMeasureRef.current, 6);
 
@@ -1301,7 +1506,7 @@ function ODLPrintTemplate({
       const nextPages = paginateOdlSectionsByHeight({
         usablePageHeightMm: USABLE_PAGE_HEIGHT_MM,
         safetyMarginMm: 1.5,
-        page1HeaderPlusDetailsMm: hHeader1 + hDetails,
+        page1HeaderPlusDetailsMm: hHeader1 + hDetails + hForcedBanner,
         subsequentHeaderMm: hHeaderCont,
         footerMm: hFooter,
         pageMetaFooterMm: hPageMeta,
@@ -1347,6 +1552,9 @@ function ODLPrintTemplate({
     resolvedArticle?.technicalDrawingUrl,
     resolvedArticle?.technicalNotes,
     resolvedArticle?.phaseTimes,
+    hasForcedBlockingPrep,
+    forcedBlockingPrepNames,
+    resolvedCycleName,
   ]);
 
   const pages = measuredPlan?.pages ?? initialPages;
@@ -1375,6 +1583,11 @@ function ODLPrintTemplate({
         <div ref={jobDetailsMeasureRef} style={MEASURE_FLOW_ROOT_STYLE}>
           {renderJobDetails(true, true)}
         </div>
+        {hasForcedBlockingPrep && (
+          <div ref={forcedBannerMeasureRef} style={MEASURE_FLOW_ROOT_STYLE}>
+            {renderForcedBlockingBanner()}
+          </div>
+        )}
         <div ref={footerMeasureRef} style={MEASURE_FLOW_ROOT_STYLE}>
           {renderFooter()}
         </div>
@@ -1384,7 +1597,7 @@ function ODLPrintTemplate({
         {activeSectionsData.map((sec) => (
           <div key={`m-${sec.sectionType}`} data-measure-sec={sec.sectionType}>
             <div data-measure-sec-header={sec.sectionType} style={MEASURE_FLOW_ROOT_STYLE}>
-              {renderSectionHeader(sec.categoryName, false)}
+              {renderSectionHeader(sec.categoryName, false, sec.sectionType)}
             </div>
             <div data-measure-sec-table={sec.sectionType} style={MEASURE_FLOW_ROOT_STYLE}>
               {renderTableRows(sec.items, sec.colConfig, sec.sectionType, sec.hasNotes)}
@@ -1403,6 +1616,7 @@ function ODLPrintTemplate({
           <div key={idx} className="odl-page" style={styles.page} data-odl-station-mode={page.stationMode}>
              {renderHeader(!isFirstPageOfDoc, false, stationLabel)}
              {isFirstPageOfDoc && renderJobDetails(true)}
+             {isFirstPageOfDoc && hasForcedBlockingPrep && renderForcedBlockingBanner()}
              
              <div style={{ flex: 1 }}>
                 {page.chunks.map((chunk, cIdx) => {
@@ -1414,7 +1628,7 @@ function ODLPrintTemplate({
 
                     return (
                       <React.Fragment key={`${chunk.sectionType}-${chunk.isContinuation ? 'cont' : 'main'}-${cIdx}`}>
-                        {renderSectionHeader(chunk.categoryName, chunk.isContinuation)}
+                        {renderSectionHeader(chunk.categoryName, chunk.isContinuation, chunk.sectionType)}
                         {sec && chunkItems.length > 0 && renderTableRows(chunkItems, sec.colConfig, chunk.sectionType, sec.hasNotes)}
                       </React.Fragment>
                     );

@@ -2,6 +2,7 @@ import type { Article, ArticlePhaseTime, Department, JobOrder, JobPhase, WorkCyc
 import {
   isPhaseEffectivelyNonBlocking,
   isPreparationPhase,
+  resolveCyclePrepOverrideMode,
   resolveDepartmentDependsOnPreparation,
   updatePhasesMaterialReadiness,
   type PhaseTypeConfig,
@@ -78,6 +79,10 @@ export function createJobPhaseFromTemplate(
     typeof options?.isIndependentOverride === 'boolean'
       ? options.isIndependentOverride
       : isPhaseEffectivelyNonBlocking(template, options?.cycle, options?.phaseTypes);
+  const forcedBlocking =
+    !effectiveIndependent &&
+    Boolean(options?.cycle) &&
+    resolveCyclePrepOverrideMode(template, options?.cycle, options?.phaseTypes) === 'blocking';
   const defaultReady = Boolean(
     effectiveIndependent || isPreparationPhase(phaseType, options?.phaseTypes)
   );
@@ -128,6 +133,10 @@ export function createJobPhaseFromTemplate(
     built.isEstimated = options.isEstimated;
   } else if (existing?.isEstimated !== undefined) {
     built.isEstimated = existing.isEstimated;
+  }
+
+  if (forcedBlocking) {
+    built.forcedBlockingByCycle = true;
   }
 
   return built;
@@ -413,10 +422,16 @@ export function computeArticleCycleSyncForJob({
           templatesById.get(p.id) ||
           templatesByNameUpper.get((p.name || '').toUpperCase().trim());
         if (!tpl) return p;
+        const nextIndep = isPhaseEffectivelyNonBlocking(tpl, selectedCycle, phaseTypes);
+        const forcedBlocking =
+          !nextIndep &&
+          resolveCyclePrepOverrideMode(tpl, selectedCycle, phaseTypes) === 'blocking';
+        const { forcedBlockingByCycle: _staleForced, ...restPhase } = p;
         return {
-          ...p,
+          ...restPhase,
           type: tpl.type || p.type || 'production',
-          isIndependent: isPhaseEffectivelyNonBlocking(tpl, selectedCycle, phaseTypes),
+          isIndependent: nextIndep,
+          ...(forcedBlocking ? { forcedBlockingByCycle: true } : {}),
           departmentCodes: Array.isArray(tpl.departmentCodes) ? [...tpl.departmentCodes] : [],
           allowedMaterialTypes: Array.isArray(tpl.allowedMaterialTypes) ? [...tpl.allowedMaterialTypes] : [],
           tracksTime: tpl.tracksTime !== false,
@@ -436,8 +451,9 @@ export function computeArticleCycleSyncForJob({
       const expectedMinutesPerPiece = targetPhaseTimes
         ? resolvePhaseExpectedMinutes(tpl, p)
         : (p.expectedMinutesPerPiece ?? 0);
+      const { forcedBlockingByCycle: _staleForced, ...restPhase } = p;
       return {
-        ...p,
+        ...restPhase,
         type: tpl.type || p.type || 'production',
         isIndependent: isPhaseEffectivelyNonBlocking(tpl, selectedCycle, phaseTypes),
         departmentCodes: Array.isArray(tpl.departmentCodes) ? [...tpl.departmentCodes] : [],

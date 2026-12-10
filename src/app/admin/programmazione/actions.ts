@@ -3550,6 +3550,7 @@ const ODL_JOB_SELECT_FIELDS: string[] = [
     'department',
     'status',
     'workCycleId',
+    'phases',
     'dataFinePreparazione',
     'dataConsegnaFinale',
     'dataConsegnaCliente',

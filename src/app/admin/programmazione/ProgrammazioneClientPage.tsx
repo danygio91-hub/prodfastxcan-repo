@@ -133,7 +133,7 @@ import {
   buildJobComponentWithdrawalIndex,
   getJobComponentWithdrawnQty,
 } from '@/lib/mrp-utils';
-import { isJobEligibleForArticleSync, computeArticleCycleSyncForJob } from '@/lib/article-cycle-sync';
+import { isJobEligibleForArticleSync, computeArticleCycleSyncForJob, buildInitialJobPhasesFromMaster } from '@/lib/article-cycle-sync';
 import { syncJobBOMItems, calculateBOMRequirement } from '@/lib/inventory-utils';
 import { getCleanOdlValue, getJobCleanOdl } from '@/lib/odl-numerator';
 import { evaluateJobStartEligibility } from '@/lib/job-status';
@@ -6023,6 +6023,16 @@ export default function ProgrammazioneClientPage({
         const cycle = workCycles.find((c) => c.id === cycleId);
         if (cycle && (cycle as any).phases) {
           jobPhases = (cycle as any).phases;
+        } else if (cycle && phaseTemplates.length > 0) {
+          jobPhases = buildInitialJobPhasesFromMaster({
+            cycle,
+            phaseTemplates,
+            article,
+            workCycleId: cycleId,
+            departmentCode: mergedJob.department,
+            departments,
+            phaseTypes: (globalSettingsRef.current || globalSettings)?.phaseTypes,
+          });
         }
       }
 
@@ -6047,7 +6057,7 @@ export default function ProgrammazioneClientPage({
         currentOdl,
       };
     });
-  }, [articleMap, workCycles]);
+  }, [articleMap, workCycles, phaseTemplates, departments, globalSettings]);
 
   // FASE 96, FASE 107-BIS & FASE 107-QUINQUIES: Helper reattivo per attendere commit React, sonde layout e immagini nel container ODL
   const waitForOdlDomAndImagesReady = useCallback((expectedMinPages: number = 1) => {
@@ -9177,6 +9187,8 @@ export default function ProgrammazioneClientPage({
               qrRule={qrRule}
               globalSettings={globalSettingsRef.current || globalSettings}
               departments={departments}
+              phaseTemplates={phaseTemplates}
+              workCycles={workCycles}
               contoLavoroMap={item.contoLavoroMap}
               materialsByCode={item.materialsByCode}
               articlesByCode={item.articlesByCode}
@@ -9340,6 +9352,8 @@ export default function ProgrammazioneClientPage({
           qrRule={qrRule}
           globalSettings={globalSettingsRef.current || globalSettings}
           departments={departments}
+          phaseTemplates={phaseTemplates}
+          workCycles={workCycles}
           onConfirmPrint={handleConfirmPrintFromPreview}
         />
 

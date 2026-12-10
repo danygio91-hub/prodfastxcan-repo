@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import type { Article, Department, JobOrder, JobPhase, WorkCycle, WorkPhaseTemplate } from '@/types';
 import { DEFAULT_GLOBAL_SETTINGS } from './settings-types';
-import { computeJobPhasesTemplateSync } from './phase-template-sync-utils';
+import {
+  computeJobPhasesTemplateSync,
+  getForcedBlockingPrepPhaseItems,
+  getForcedBlockingPrepPhases,
+} from './phase-template-sync-utils';
 import { buildInitialJobPhasesFromMaster, computeArticleCycleSyncForJob } from './article-cycle-sync';
 import { isPhaseEffectivelyNonBlocking, updatePhasesMaterialReadiness } from './phase-utils';
 
@@ -752,6 +756,189 @@ describe('phase-template-sync-utils (FASE 134)', () => {
     expect(articleSync.phases[0].workPeriods).toEqual(completedWorkPeriods);
     expect(articleSync.phases[2].isIndependent).toBe(false);
     expect(articleSync.phases[3].materialReady).toBe(false);
+    expect(articleSync.phases[2].forcedBlockingByCycle).toBe(true);
+    expect(articleSync.phases[0].forcedBlockingByCycle).toBeUndefined();
+  });
+
+  it('FASE 136-QUATER: getForcedBlockingPrepPhases rileva fasi forzate dal ciclo (STANDARD_M+G), ignora cicli normali/fasi skipped e supporta fallback via template', () => {
+    const templates: WorkPhaseTemplate[] = [
+      {
+        id: 'tpl-treccia',
+        name: 'Taglio Treccia',
+        description: 'Treccia',
+        type: 'preparation',
+        departmentCodes: ['MAG'],
+        isIndependent: false, // Default Blocca Prod.
+        tracksTime: true,
+        allowedMaterialTypes: ['TRECCIA'],
+      },
+      {
+        id: 'tpl-tubi',
+        name: 'Preparazione Tubi',
+        description: 'Tubi',
+        type: 'preparation',
+        departmentCodes: ['MAG'],
+        isIndependent: false, // Default Blocca Prod.
+        tracksTime: true,
+        allowedMaterialTypes: ['TUBI'],
+      },
+      {
+        id: 'tpl-guaina',
+        name: 'Taglio Guaina',
+        description: 'Guaina',
+        type: 'preparation',
+        departmentCodes: ['MAG'],
+        isIndependent: true, // Default template Non blocca Prod.
+        tracksTime: true,
+        allowedMaterialTypes: ['GUAINA'],
+      },
+      {
+        id: 'tpl-prod',
+        name: 'Crimpatura',
+        description: 'Produzione CP',
+        type: 'production',
+        departmentCodes: ['CP'],
+        isIndependent: false,
+        tracksTime: true,
+      },
+    ];
+
+    const cpDepartments: Department[] = [
+      { id: 'CP', code: 'CP', name: 'CP', macroAreas: ['PRODUZIONE'], dependsOnPreparation: true },
+    ];
+
+    const normalCycle: WorkCycle = {
+      id: 'cyc-std',
+      name: 'STANDARD',
+      description: 'Normale',
+      phaseTemplateIds: ['tpl-treccia', 'tpl-tubi', 'tpl-guaina', 'tpl-prod'],
+      phaseWeights: [1, 1, 1, 7],
+    };
+
+    const forcedCycle: WorkCycle = {
+      id: 'cyc-std-mg',
+      name: 'STANDARD_M+G',
+      description: 'Forza Guaina prima della produzione',
+      phaseTemplateIds: ['tpl-treccia', 'tpl-tubi', 'tpl-guaina', 'tpl-prod'],
+      phaseWeights: [1, 1, 1, 7],
+      blockingPrepPhaseIds: ['tpl-guaina'],
+    };
+
+    // 1. Commessa STANDARD_M+G costruita dal ciclo con forcedBlockingByCycle: true su Taglio Guaina -> ['Taglio Guaina']
+    const forcedPhases = buildInitialJobPhasesFromMaster({
+      cycle: forcedCycle,
+      phaseTemplates: templates,
+      departmentCode: 'CP',
+      departments: cpDepartments,
+      phaseTypes,
+    });
+    expect(forcedPhases.find((p) => p.id === 'tpl-treccia')?.forcedBlockingByCycle).toBeUndefined();
+    expect(forcedPhases.find((p) => p.id === 'tpl-tubi')?.forcedBlockingByCycle).toBeUndefined();
+    expect(forcedPhases.find((p) => p.id === 'tpl-guaina')?.forcedBlockingByCycle).toBe(true);
+
+    const jobStandardMg = makeJob({
+      id: 'job-std-mg',
+      ordinePF: '1200/PF',
+      workCycleId: 'cyc-std-mg',
+      phases: forcedPhases,
+    });
+    expect(getForcedBlockingPrepPhases(jobStandardMg)).toEqual(['Taglio Guaina']);
+    expect(getForcedBlockingPrepPhaseItems(jobStandardMg).map((p) => p.id)).toEqual(['tpl-guaina']);
+
+    // 2. Commessa su ciclo normale (Taglio Treccia & Preparazione Tubi bloccanti di default, nessuna fase forzata) -> []
+    const normalPhases = buildInitialJobPhasesFromMaster({
+      cycle: normalCycle,
+      phaseTemplates: templates,
+      departmentCode: 'CP',
+      departments: cpDepartments,
+      phaseTypes,
+    });
+    const jobNormal = makeJob({
+      id: 'job-std-norm',
+      ordinePF: '1201/PF',
+      workCycleId: 'cyc-std',
+      phases: normalPhases,
+    });
+    expect(getForcedBlockingPrepPhases(jobNormal)).toEqual([]);
+    expect(getForcedBlockingPrepPhases(jobNormal, templates, phaseTypes)).toEqual([]);
+
+    // 3. Fallback tramite templatesByIdOrName su commessa storica non ancora riallineata (senza flag forcedBlockingByCycle)
+    // dove template.isIndependent === true e phase.isIndependent === false -> ['Taglio Guaina']
+    const legacyUnrealignedJob = makeJob({
+      id: 'job-legacy-mg',
+      ordinePF: '1202/PF',
+      workCycleId: 'cyc-std-mg',
+      phases: [
+        makePhase({
+          id: 'tpl-treccia',
+          name: 'Taglio Treccia',
+          type: 'preparation',
+          sequence: 1,
+          isIndependent: false,
+          materialReady: true,
+          departmentCodes: ['MAG'],
+        }),
+        makePhase({
+          id: 'tpl-tubi',
+          name: 'Preparazione Tubi',
+          type: 'preparation',
+          sequence: 2,
+          isIndependent: false,
+          materialReady: true,
+          departmentCodes: ['MAG'],
+        }),
+        makePhase({
+          id: 'tpl-guaina',
+          name: 'Taglio Guaina',
+          type: 'preparation',
+          sequence: 3,
+          isIndependent: false, // forzata ma senza forcedBlockingByCycle salvato
+          materialReady: true,
+          departmentCodes: ['MAG'],
+        }),
+        makePhase({
+          id: 'tpl-prod',
+          name: 'Crimpatura',
+          type: 'production',
+          sequence: 4,
+          isIndependent: false,
+          materialReady: false,
+          departmentCodes: ['CP'],
+        }),
+      ],
+    });
+    expect(getForcedBlockingPrepPhases(legacyUnrealignedJob)).toEqual([]);
+    expect(getForcedBlockingPrepPhases(legacyUnrealignedJob, templates, phaseTypes)).toEqual([
+      'Taglio Guaina',
+    ]);
+
+    // 4. Fase forzata ma già marcata status: 'skipped' -> esclusa sia da flag che da fallback template
+    const skippedJobStandardMg = makeJob({
+      ...jobStandardMg,
+      phases: jobStandardMg.phases.map((p) =>
+        p.id === 'tpl-guaina' ? { ...p, status: 'skipped' } : p
+      ),
+    });
+    expect(getForcedBlockingPrepPhases(skippedJobStandardMg, templates, phaseTypes)).toEqual([]);
+
+    // 5. Verifica che computeJobPhasesTemplateSync imposti forcedBlockingByCycle su fasi aperte
+    const syncedLegacy = computeJobPhasesTemplateSync(
+      makeJob({
+        ...legacyUnrealignedJob,
+        phases: legacyUnrealignedJob.phases.map((p) =>
+          p.id === 'tpl-guaina' ? { ...p, isIndependent: true } : p
+        ),
+      }),
+      templates,
+      phaseTypes,
+      true,
+      [normalCycle, forcedCycle]
+    );
+    expect(syncedLegacy.changed).toBe(true);
+    expect(syncedLegacy.changedFields).toContain('forcedBlockingByCycle');
+    expect(syncedLegacy.updatedPhases.find((p) => p.id === 'tpl-guaina')?.forcedBlockingByCycle).toBe(
+      true
+    );
   });
 });
 
