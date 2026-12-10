@@ -1,4 +1,4 @@
-import type { Department, JobPhase } from '@/types';
+import type { Department, JobPhase, WorkCycle, WorkPhaseTemplate } from '@/types';
 import { DEFAULT_GLOBAL_SETTINGS, type GlobalSettings } from './settings-types';
 
 export type PhaseMacroArea = 'PREPARAZIONE' | 'PRODUZIONE' | 'QLTY_PACK' | 'ESTERNA';
@@ -382,10 +382,36 @@ export interface PhaseCompletionEligibilityResult {
 }
 
 /**
+ * FASE 136: Risolve se una fase di preparazione è non bloccante per la Produzione
+ * combinando il flag globale del template (`template.isIndependent`) e l'eventuale override
+ * configurato sul singolo ciclo (`cycle.nonBlockingPrepPhaseIds`).
+ */
+export function isPhaseEffectivelyNonBlocking(
+  template?: Pick<WorkPhaseTemplate, 'id' | 'type' | 'isIndependent'> | null,
+  cycle?: Pick<WorkCycle, 'nonBlockingPrepPhaseIds'> | null,
+  phaseTypes?: ReadonlyArray<PhaseTypeConfig> | null
+): boolean {
+  if (!template) return false;
+  if (Boolean(template.isIndependent)) return true;
+
+  const phaseId = String(template.id ?? '').trim();
+  if (!phaseId || !isPreparationPhase(template.type, phaseTypes)) {
+    return false;
+  }
+
+  const nonBlockingIds = Array.isArray(cycle?.nonBlockingPrepPhaseIds)
+    ? cycle.nonBlockingPrepPhaseIds
+    : [];
+  return nonBlockingIds.includes(phaseId);
+}
+
+/**
  * SSoT unica (UI + Server) per verificare se una fase può essere completata:
- * - Se la fase target ha `isIndependent === true`, short-circuit immediato: è sempre completabile.
- * - Altrimenti ordina sempre per `sequence` crescente e cerca la precedente fase non indipendente
- *   (saltando le fasi di preparazione quando `dependsOnPreparation === false`).
+ * - FASE 136 Regola 1: Le fasi di PREPARAZIONE e le fasi `isIndependent === true`
+ *   sono sempre avviabili e completabili in parallelo tra loro in qualsiasi ordine.
+ * - Per Produzione/Finitura: se `dependsOnPreparation === true`, verifica prima che tutte
+ *   le preparazioni bloccanti siano chiuse, poi applica la sequenza sulla precedente fase
+ *   non indipendente in ordine di `sequence` crescente.
  */
 export function checkPhaseCompletionEligibility(
   phases: ReadonlyArray<JobPhase>,
@@ -399,19 +425,34 @@ export function checkPhaseCompletionEligibility(
   }
 
   const targetPhase = sorted[idx];
-  if (targetPhase.isIndependent) {
+  const phaseTypes = options?.phaseTypes;
+  const targetIsPrep = isPreparationPhase(targetPhase.type, phaseTypes);
+
+  if (targetPhase.isIndependent || targetIsPrep) {
     return { canComplete: true, blockingPhase: null };
   }
 
   const dependsOnPrep = options?.dependsOnPreparation ?? true;
-  const phaseTypes = options?.phaseTypes;
-  const targetIsPrep = isPreparationPhase(targetPhase.type, phaseTypes);
+  if (dependsOnPrep) {
+    const blockingPrep = sorted.find(
+      (p) =>
+        p.id !== targetPhase.id &&
+        isPreparationPhase(p.type, phaseTypes) &&
+        !p.isIndependent &&
+        !p.postponed &&
+        p.status !== 'completed' &&
+        p.status !== 'skipped'
+    );
+    if (blockingPrep) {
+      return { canComplete: false, blockingPhase: blockingPrep };
+    }
+  }
 
   let prev: JobPhase | null = null;
   for (let j = idx - 1; j >= 0; j--) {
     const candidate = sorted[j];
     if (candidate.isIndependent) continue;
-    if (!dependsOnPrep && !targetIsPrep && isPreparationPhase(candidate.type, phaseTypes)) {
+    if (isPreparationPhase(candidate.type, phaseTypes) && !dependsOnPrep) {
       continue;
     }
     prev = candidate;

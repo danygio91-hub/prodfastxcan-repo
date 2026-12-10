@@ -8,6 +8,7 @@ import { adminDb } from '@/lib/firebase-admin';
 import * as admin from 'firebase-admin';
 import { 
   type WorkPhaseTemplate, 
+  type WorkCycle,
   type RawMaterialType, // Import RawMaterialType
   type Department,
   type JobOrder,
@@ -169,8 +170,9 @@ async function scanOpenJobsForPhaseTemplateSync(): Promise<{
   sampleOrders: OpenJobsPhaseTemplateSyncSample[];
   pendingUpdates: PendingPhaseSyncUpdate[];
 }> {
-  const [templatesSnap, deptsSnap, globalSettings, jobsSnap, groupsSnap] = await Promise.all([
+  const [templatesSnap, cyclesSnap, deptsSnap, globalSettings, jobsSnap, groupsSnap] = await Promise.all([
     adminDb.collection('workPhaseTemplates').get(),
+    adminDb.collection('workCycles').get(),
     adminDb.collection('departments').get(),
     getGlobalSettings(),
     adminDb.collection('jobOrders').get(),
@@ -180,10 +182,18 @@ async function scanOpenJobsForPhaseTemplateSync(): Promise<{
   const templates: WorkPhaseTemplate[] = templatesSnap.docs.map(
     (d) => ({ ...(d.data() as WorkPhaseTemplate), id: d.id })
   );
+  const cycles: WorkCycle[] = cyclesSnap.docs.map(
+    (d) => ({ ...(d.data() as WorkCycle), id: d.id })
+  );
   const departments: Department[] = deptsSnap.docs.map(
     (d) => ({ ...(d.data() as Department), id: d.id })
   );
   const phaseTypes = (globalSettings?.phaseTypes || []) as PhaseTypeConfig[];
+  const jobCycleById = new Map<string, string>();
+  jobsSnap.docs.forEach((d) => {
+    const cycleId = String((d.data() as Partial<JobOrder>)?.workCycleId || '').trim();
+    if (cycleId) jobCycleById.set(d.id, cycleId);
+  });
 
   let totalOpenJobsScanned = 0;
   let jobsNeedingSyncCount = 0;
@@ -196,9 +206,14 @@ async function scanOpenJobsForPhaseTemplateSync(): Promise<{
     collectionName: 'jobOrders' | 'workGroups'
   ) => {
     const raw = doc.data() as Partial<JobOrder & WorkGroup>;
+    const inferredGroupCycleId =
+      collectionName === 'workGroups' && !raw.workCycleId && Array.isArray(raw.jobOrderIds)
+        ? raw.jobOrderIds.map((jid) => jobCycleById.get(jid)).find(Boolean)
+        : undefined;
     const jobLike = {
       ...raw,
       id: doc.id,
+      ...(inferredGroupCycleId ? { workCycleId: inferredGroupCycleId } : {}),
       ordinePF:
         raw.ordinePF ||
         (Array.isArray(raw.jobOrderPFs) && raw.jobOrderPFs.length > 0
@@ -220,7 +235,8 @@ async function scanOpenJobsForPhaseTemplateSync(): Promise<{
       jobLike,
       templates,
       phaseTypes,
-      deptDependsOnPrep
+      deptDependsOnPrep,
+      cycles
     );
 
     if (!syncRes.changed) {

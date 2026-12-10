@@ -1,7 +1,8 @@
-import type { Department, JobOrder, JobPhase, WorkPhaseTemplate } from '@/types';
+import type { Department, JobOrder, JobPhase, WorkCycle, WorkPhaseTemplate } from '@/types';
 import { getProductionHandoffBadge } from './mag-projection-utils';
 import {
   isExternalPhase,
+  isPhaseEffectivelyNonBlocking,
   resolveDepartmentDependsOnPreparation,
   updatePhasesMaterialReadiness,
   type PhaseTypeConfig,
@@ -11,6 +12,11 @@ export type TemplatesLookupInput =
   | Map<string, WorkPhaseTemplate>
   | Record<string, WorkPhaseTemplate>
   | ReadonlyArray<WorkPhaseTemplate>;
+
+export type CyclesLookupInput =
+  | Map<string, Partial<WorkCycle>>
+  | Record<string, Partial<WorkCycle>>
+  | ReadonlyArray<Partial<WorkCycle>>;
 
 export interface JobPhasesTemplateSyncResult {
   changed: boolean;
@@ -154,10 +160,35 @@ function buildPhaseIdentityKey(phase: JobPhase, fallbackIndex: number): string {
   return `${phase.id || ''}::${phase.sequence ?? fallbackIndex}::${String(phase.name || '').trim().toUpperCase()}`;
 }
 
+function resolveCycleMap(input?: CyclesLookupInput | null): Map<string, Partial<WorkCycle>> {
+  const byId = new Map<string, Partial<WorkCycle>>();
+  if (!input) return byId;
+
+  const register = (keyHint: string | null, cycle: Partial<WorkCycle> | undefined | null) => {
+    if (!cycle || typeof cycle !== 'object') return;
+    const id = String(cycle.id || keyHint || '').trim();
+    if (id) byId.set(id, cycle);
+  };
+
+  if (input instanceof Map) {
+    input.forEach((c, key) => register(key, c));
+  } else if (Array.isArray(input)) {
+    for (const c of input) {
+      register(c?.id ?? null, c);
+    }
+  } else if (typeof input === 'object') {
+    for (const [key, c] of Object.entries(input)) {
+      register(key, c);
+    }
+  }
+
+  return byId;
+}
+
 /**
  * Helper puro per riallineare in sicurezza le fasi NON concluse (`status !== 'completed' && status !== 'skipped'`)
- * ai metadati strutturali correnti dei `workPhaseTemplates`, ricalcolando poi `materialReady` tramite
- * `updatePhasesMaterialReadiness`.
+ * ai metadati strutturali correnti dei `workPhaseTemplates` (combinati con l'eventuale override per ciclo
+ * `nonBlockingPrepPhaseIds`), ricalcolando poi `materialReady` tramite `updatePhasesMaterialReadiness`.
  *
  * Non altera mai fasi già `completed` o `skipped`, né tocca avanzamenti/timbrature/tempi/note.
  */
@@ -165,7 +196,8 @@ export function computeJobPhasesTemplateSync(
   job: JobOrder,
   templatesByIdOrName: TemplatesLookupInput,
   phaseTypes?: ReadonlyArray<PhaseTypeConfig> | null,
-  deptDependsOnPrep?: boolean
+  deptDependsOnPrep?: boolean,
+  cyclesByIdOrArray?: CyclesLookupInput | null
 ): JobPhasesTemplateSyncResult {
   const originalPhases = Array.isArray(job?.phases) ? job.phases : [];
 
@@ -188,6 +220,10 @@ export function computeJobPhasesTemplateSync(
 
   const prevBadge = getProductionHandoffBadge(job, syntheticDepartments, phaseTypes);
   const templateLookup = resolveTemplateMap(templatesByIdOrName);
+  const cycleLookup = resolveCycleMap(cyclesByIdOrArray);
+  const cleanCycleId = String(job.workCycleId || '').trim();
+  const jobCycle =
+    cleanCycleId && cleanCycleId !== 'manual' ? cycleLookup.get(cleanCycleId) : undefined;
   const changedFieldSet = new Set<string>();
   let anyMetadataChanged = false;
 
@@ -210,7 +246,7 @@ export function computeJobPhasesTemplateSync(
       anyMetadataChanged = true;
     }
 
-    const nextIndependent = Boolean(tpl.isIndependent);
+    const nextIndependent = isPhaseEffectivelyNonBlocking(tpl, jobCycle, phaseTypes);
     const currIndependent = Boolean(origPhase.isIndependent);
     if (currIndependent !== nextIndependent) {
       nextPhase.isIndependent = nextIndependent;

@@ -15,6 +15,7 @@ import { Button } from '@/components/ui/button';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Input } from '@/components/ui/input';
 import { Checkbox } from '@/components/ui/checkbox';
+import { Badge } from '@/components/ui/badge';
 import { Timer, RefreshCcw, Save, Loader2, Copy, CheckCircle2, Calculator } from 'lucide-react';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import type { Article, Department, WorkPhaseTemplate, ArticlePhaseTime, WorkCycle } from '@/types';
@@ -36,6 +37,7 @@ import {
     isValidRadixSelectChange,
     mapArticleToQuickEditForm,
 } from '@/lib/article-quick-edit-utils';
+import { isPhaseEffectivelyNonBlocking, isPreparationPhase } from '@/lib/phase-utils';
 
 interface ArticleTimesDialogProps {
     isOpen: boolean;
@@ -122,7 +124,7 @@ export default function ArticleTimesDialog({ isOpen, onClose, article, phaseTemp
                 .then((depts) => {
                     if (!isCancelled) setAvailableDepartments(depts);
                 })
-                .catch(() => {})
+                .catch(() => { })
                 .finally(() => {
                     if (!isCancelled) setDepartmentsReady(true);
                 });
@@ -146,7 +148,7 @@ export default function ArticleTimesDialog({ isOpen, onClose, article, phaseTemp
                 .then((cycles) => {
                     if (!isCancelled) setWorkCycles(cycles);
                 })
-                .catch(() => {})
+                .catch(() => { })
                 .finally(() => {
                     if (!isCancelled) setCyclesReady(true);
                 });
@@ -235,6 +237,11 @@ export default function ArticleTimesDialog({ isOpen, onClose, article, phaseTemp
     const isHydrating = isOpen && (!cyclesReady || !departmentsReady || (Boolean(article) && hydrationVersion === 0));
 
     const currentPhaseTimes = activeView === 'default' ? localPhaseTimesDefault : localPhaseTimesSecondary;
+    const activeCycleId = activeView === 'default' ? primaryCycleId : secondaryCycleId;
+    const activeCycle = useMemo(
+        () => (activeCycleId && activeCycleId !== NO_CYCLE_VALUE ? workCycles.find((c) => c.id === activeCycleId) : undefined),
+        [workCycles, activeCycleId]
+    );
 
     const stats = useMemo(() => {
         let totalExpected = 0;
@@ -280,7 +287,7 @@ export default function ArticleTimesDialog({ isOpen, onClose, article, phaseTemp
         setIsUpdating(true);
         try {
             const result = await refreshArticleHistoricalTimes(article.code);
-            
+
             if (!result.success || !result.historicalTimes || !result.historicalTimes.averagePhaseTimes || result.historicalTimes.averagePhaseTimes.length === 0) {
                 toast({ variant: "destructive", title: "Nessun dato trovato", description: `Non ci sono nuove rilevazioni calcolabili per ${article.code}.` });
                 return;
@@ -429,11 +436,11 @@ export default function ArticleTimesDialog({ isOpen, onClose, article, phaseTemp
             department: normalizedDept || '',
             workCycleId: primaryCycleId,
             secondaryWorkCycleId: secondaryCycleId,
-            expectedMinutesDefault: defVal > 0 
-                ? defVal 
+            expectedMinutesDefault: defVal > 0
+                ? defVal
                 : (activeView === 'default' && stats.isExpectedComplete ? stats.totalExpected : 0),
-            expectedMinutesSecondary: secVal > 0 
-                ? secVal 
+            expectedMinutesSecondary: secVal > 0
+                ? secVal
                 : (activeView === 'secondary' && stats.isExpectedComplete ? stats.totalExpected : 0),
             phaseTimes: parseTimes(localPhaseTimesDefault),
             phaseTimesSecondary: parseTimes(localPhaseTimesSecondary),
@@ -552,7 +559,7 @@ export default function ArticleTimesDialog({ isOpen, onClose, article, phaseTemp
                                     </div>
                                     <div className="relative">
                                         <Input
-                                            type="number" step="0.01" 
+                                            type="number" step="0.01"
                                             className="text-lg font-black font-mono h-12 appearance-none [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
                                             placeholder="Es. 1.5"
                                             value={activeView === 'default' ? expectedTotalDefault : expectedTotalSecondary}
@@ -618,19 +625,36 @@ export default function ArticleTimesDialog({ isOpen, onClose, article, phaseTemp
                             {sortedTemplates.map((phase) => {
                                 const data = currentPhaseTimes[phase.id];
                                 const isEnabled = data ? data.enabled !== false : false;
+                                const isPrep = isPreparationPhase(phase.type);
+                                const isNonBlockingPrep =
+                                    isEnabled &&
+                                    isPrep &&
+                                    isPhaseEffectivelyNonBlocking(phase, activeCycle);
                                 return (
                                     <TableRow key={phase.id} className={cn(!isEnabled && "opacity-40")}>
                                         <TableCell><Checkbox checked={isEnabled} onCheckedChange={(c) => handleToggleEnabled(phase.id, !!c)} /></TableCell>
-                                        <TableCell><div className="flex flex-col"><span className="font-bold text-sm uppercase">{phase.name}</span><span className="text-[10px] text-muted-foreground uppercase">{phase.type}</span></div></TableCell>
+                                        <TableCell>
+                                            <div className="flex flex-col">
+                                                <span className="font-bold text-sm uppercase">{phase.name}</span>
+                                                <div className="flex items-center gap-1.5 flex-wrap">
+                                                    <span className="text-[10px] text-muted-foreground uppercase">{phase.type}</span>
+                                                    {isNonBlockingPrep && (
+                                                        <Badge variant="outline" className="text-[9px] px-1.5 py-0 border-amber-500/40 text-amber-600 dark:text-amber-300">
+                                                            Tagliabile dopo (No blocco Prod.)
+                                                        </Badge>
+                                                    )}
+                                                </div>
+                                            </div>
+                                        </TableCell>
                                         <TableCell className="text-right font-mono text-muted-foreground">{data?.detectedMinutesPerPiece ? data.detectedMinutesPerPiece.toFixed(4) : '---'}</TableCell>
                                         <TableCell className="text-right">
-                                            <Input 
-                                                type="number" 
-                                                step="0.001" 
-                                                disabled={!isEnabled} 
-                                                className="w-32 text-right h-9 font-mono" 
-                                                value={data?.expectedMinutesPerPiece ?? ''} 
-                                                onChange={(e) => handleExpectedTimeChange(phase.id, e.target.value)} 
+                                            <Input
+                                                type="number"
+                                                step="0.001"
+                                                disabled={!isEnabled}
+                                                className="w-32 text-right h-9 font-mono"
+                                                value={data?.expectedMinutesPerPiece ?? ''}
+                                                onChange={(e) => handleExpectedTimeChange(phase.id, e.target.value)}
                                                 onBlur={() => handleExpectedTimeBlur(phase.id)}
                                             />
                                         </TableCell>

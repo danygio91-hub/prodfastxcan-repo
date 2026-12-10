@@ -7,6 +7,8 @@ import { adminDb } from '@/lib/firebase-admin';
 import * as admin from 'firebase-admin';
 import { type WorkCycle, type WorkPhaseTemplate } from '@/types';
 import { ensureAdmin } from '@/lib/server-auth';
+import { getGlobalSettings } from '@/lib/settings-actions';
+import { isPreparationPhase, type PhaseTypeConfig } from '@/lib/phase-utils';
 
 // --- Schemas ---
 const workCycleSchema = z.object({
@@ -15,13 +17,14 @@ const workCycleSchema = z.object({
   description: z.string().min(10, 'La descrizione è obbligatoria.'),
   phaseTemplateIds: z.array(z.string()).min(1, 'Selezionare almeno una fase di lavorazione.'),
   phaseWeights: z.array(z.number()).optional(),
+  nonBlockingPrepPhaseIds: z.array(z.string()).default([]).optional(),
 });
 
 // --- Actions ---
 
 export async function getWorkPhaseTemplates(): Promise<WorkPhaseTemplate[]> {
   const snapshot = await adminDb.collection('workPhaseTemplates').orderBy("name").get();
-  const list = snapshot.docs.map(doc => doc.data() as WorkPhaseTemplate);
+  const list = snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id } as WorkPhaseTemplate));
   return list;
 }
 
@@ -43,6 +46,7 @@ export async function saveWorkCycle(formData: FormData) {
     description: formData.get('description'),
     phaseTemplateIds: formData.getAll('phaseTemplateIds'),
     phaseWeights: formData.getAll('phaseWeights').map(v => Number(v)),
+    nonBlockingPrepPhaseIds: formData.getAll('nonBlockingPrepPhaseIds').map(v => String(v)),
   };
 
   const validatedFields = workCycleSchema.safeParse(rawData);
@@ -55,25 +59,52 @@ export async function saveWorkCycle(formData: FormData) {
     };
   }
 
-  const { id, name, description, phaseTemplateIds, phaseWeights } = validatedFields.data;
+  const { id, name, description, phaseTemplateIds, phaseWeights, nonBlockingPrepPhaseIds } = validatedFields.data;
+
+  // Normalizza nonBlockingPrepPhaseIds alle sole fasi di PREPARAZIONE effettivamente presenti nel ciclo
+  const [templatesSnap, globalSettings] = await Promise.all([
+    adminDb.collection('workPhaseTemplates').get(),
+    getGlobalSettings(),
+  ]);
+  const templatesById = new Map<string, WorkPhaseTemplate>(
+    templatesSnap.docs.map((d) => [d.id, { ...(d.data() as WorkPhaseTemplate), id: d.id }])
+  );
+  const phaseTypes = (globalSettings?.phaseTypes || []) as PhaseTypeConfig[];
+  const selectedIdsSet = new Set(phaseTemplateIds);
+  const cleanNonBlockingPrepPhaseIds = Array.from(
+    new Set(
+      (nonBlockingPrepPhaseIds || [])
+        .map((pid) => String(pid || '').trim())
+        .filter((pid) => {
+          if (!pid || !selectedIdsSet.has(pid)) return false;
+          const tpl = templatesById.get(pid);
+          return tpl ? isPreparationPhase(tpl.type, phaseTypes) : false;
+        })
+    )
+  );
 
   const dataToSave: Omit<WorkCycle, 'id'> = {
     name,
     description,
     phaseTemplateIds,
     phaseWeights: phaseWeights || phaseTemplateIds.map(() => 1),
+    nonBlockingPrepPhaseIds: cleanNonBlockingPrepPhaseIds,
   };
 
   if (id) {
     // Update existing cycle
     await adminDb.collection("workCycles").doc(id).set(dataToSave, { merge: true });
     revalidatePath('/admin/work-cycle-management');
+    revalidatePath('/admin/work-phase-management');
+    revalidatePath('/admin/programmazione');
     return { success: true, message: 'Ciclo di lavorazione aggiornato con successo.' };
   } else {
     // Add new cycle
     const newId = `wc-${Date.now()}`;
     await adminDb.collection("workCycles").doc(newId).set(dataToSave);
     revalidatePath('/admin/work-cycle-management');
+    revalidatePath('/admin/work-phase-management');
+    revalidatePath('/admin/programmazione');
     return { success: true, message: 'Ciclo di lavorazione creato con successo.' };
   }
 }

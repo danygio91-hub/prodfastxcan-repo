@@ -360,7 +360,7 @@ export default function WorkPhaseManagementClientPage() {
 
                         <TableHead>Tipo</TableHead>
                         <TableHead className="text-center">Tempo</TableHead>
-                        <TableHead className="text-center">Indip.</TableHead>
+                        <TableHead className="text-center">Blocco / Indip.</TableHead>
                         <TableHead>Materiali</TableHead>
                         <TableHead>Descrizione</TableHead>
                         <TableHead>Reparti</TableHead>
@@ -399,7 +399,13 @@ export default function WorkPhaseManagementClientPage() {
                                 {phase.tracksTime !== false ? <Check className="h-5 w-5 text-green-500 mx-auto" /> : <X className="h-5 w-5 text-muted-foreground mx-auto" />}
                             </TableCell>
                             <TableCell className="text-center">
-                                {phase.isIndependent ? (
+                                {macroArea === 'PREPARAZIONE' ? (
+                                    phase.isIndependent ? (
+                                        <Badge variant="outline" className="text-[10px] px-1.5 border-amber-500/40 text-amber-600 dark:text-amber-300">Non blocca Prod.</Badge>
+                                    ) : (
+                                        <Badge variant="outline" className="text-[10px] px-1.5 border-purple-500/30 text-purple-600 dark:text-purple-300">Blocca Prod.</Badge>
+                                    )
+                                ) : phase.isIndependent ? (
                                     <Badge variant="outline" className="text-[10px] px-1.5 border-amber-500/40 text-amber-600 dark:text-amber-300">Sì</Badge>
                                 ) : (
                                     <span className="text-muted-foreground text-xs">-</span>
@@ -553,24 +559,43 @@ export default function WorkPhaseManagementClientPage() {
                      <FormField
                       control={form.control}
                       name="isIndependent"
-                      render={({ field }) => (
-                      <FormItem className="flex flex-row items-center justify-between rounded-lg border p-4">
-                          <div className="space-y-0.5">
-                          <FormLabel className="text-base">
-                              Lavorazione Indipendente
-                          </FormLabel>
-                          <FormDescription>
-                            Se attivo, la fase non seguirà la sequenza e sarà avviabile in qualsiasi momento.
-                          </FormDescription>
-                          </div>
-                          <FormControl>
-                          <Switch
-                              checked={field.value}
-                              onCheckedChange={field.onChange}
-                          />
-                          </FormControl>
-                      </FormItem>
-                      )}
+                      render={({ field }) => {
+                        const isPrepSelected = isPreparationPhase(form.watch('type'), settings?.phaseTypes);
+                        return (
+                          <FormItem className="flex flex-row items-center justify-between rounded-lg border p-4">
+                              <div className="space-y-1 pr-3">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <FormLabel className="text-base">
+                                  {isPrepSelected ? 'Non blocca Produzione (opzionale prima)' : 'Lavorazione Indipendente'}
+                                </FormLabel>
+                                {isPrepSelected && (
+                                  <Badge
+                                    variant="outline"
+                                    className={
+                                      field.value
+                                        ? 'text-[10px] px-1.5 border-amber-500/40 text-amber-600 dark:text-amber-300'
+                                        : 'text-[10px] px-1.5 border-purple-500/40 text-purple-600 dark:text-purple-300'
+                                    }
+                                  >
+                                    {field.value ? 'Sempre non bloccante' : 'Blocca Prod.: SÌ (Default)'}
+                                  </Badge>
+                                )}
+                              </div>
+                              <FormDescription>
+                                {isPrepSelected
+                                  ? 'Le fasi di preparazione sono sempre lavorabili in parallelo tra loro. Se spento, questa fase è richiesta prima di sbloccare la Produzione; puoi comunque renderla posticipabile sul singolo Ciclo.'
+                                  : 'Se attivo, la fase non seguirà la sequenza e sarà avviabile in qualsiasi momento.'}
+                              </FormDescription>
+                              </div>
+                              <FormControl>
+                              <Switch
+                                  checked={field.value}
+                                  onCheckedChange={field.onChange}
+                              />
+                              </FormControl>
+                          </FormItem>
+                        );
+                      }}
                     />
                     {resolvePhaseMacroArea(form.watch('type'), settings?.phaseTypes) === 'PRODUZIONE' && (
                       <FormItem className="flex flex-row items-center justify-between rounded-lg border p-4">
@@ -788,7 +813,7 @@ export default function WorkPhaseManagementClientPage() {
                             <div className="flex flex-wrap gap-2">
                               {Object.entries(syncPreview.changesByField).map(([field, count]) => {
                                 const labelMap: Record<string, string> = {
-                                  isIndependent: 'Lavorazione Indipendente',
+                                  isIndependent: 'Non blocca Prod. / Indipendente',
                                   materialReady: 'Sblocco Fasi (materialReady)',
                                   departmentCodes: 'Reparti di Competenza',
                                   allowedMaterialTypes: 'Materiali Ammessi',

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import type { Department, JobOrder, JobPhase, Operator, RawMaterial } from '@/types';
+import type { Department, JobOrder, JobPhase, Operator, RawMaterial, WorkCycle, WorkPhaseTemplate } from '@/types';
 import {
   resolvePhaseMacroArea,
   isPreparationPhase,
@@ -7,6 +7,7 @@ import {
   isFinishingPhase,
   isExternalPhase,
   isPhaseAssignedToMag,
+  isPhaseEffectivelyNonBlocking,
   phaseSupportsMaterialAssociation,
   resolveFinishingSubKind,
   resolveDepartmentDependsOnPreparation,
@@ -14,6 +15,8 @@ import {
   checkPhaseCompletionEligibility,
   type PhaseTypeConfig,
 } from './phase-utils';
+import { buildInitialJobPhasesFromMaster } from './article-cycle-sync';
+import { getProductionHandoffBadge } from './mag-projection-utils';
 import { isBOMItemPhaseCompleted, calculateMRPTimelines } from './mrp-utils';
 import {
   expandOperatorDepartments,
@@ -372,5 +375,234 @@ describe('FASE 125: Alias simmetrico MAG e SSoT Permessi', () => {
 
     const timelinesDone = calculateMRPTimelines([jobDone], [barraMat], []);
     expect(timelinesDone.get('BARRA-30X5')?.some((e) => e.jobId === 'job-bf-barra')).toBe(false);
+  });
+});
+
+describe('FASE 136: Preparazione sempre parallela + Override Blocca Produzione per Ciclo', () => {
+  const TEMPLATES: WorkPhaseTemplate[] = [
+    {
+      id: 'tpl-treccia',
+      name: 'Taglio Treccia',
+      description: 'Taglio materiale',
+      type: 'preparation',
+      departmentCodes: ['MAG'],
+      isIndependent: false, // Default SÌ = Blocca Prod.
+      tracksTime: true,
+    },
+    {
+      id: 'tpl-tubi',
+      name: 'Preparazione Tubi',
+      description: 'Taglio tubi',
+      type: 'preparation',
+      departmentCodes: ['MAG'],
+      isIndependent: false, // Default SÌ = Blocca Prod.
+      tracksTime: true,
+    },
+    {
+      id: 'tpl-guaina',
+      name: 'Taglio Guaina',
+      description: 'Taglio guaina',
+      type: 'preparation',
+      departmentCodes: ['MAG'],
+      isIndependent: false, // Default SÌ = Blocca Prod. sul template globale
+      tracksTime: true,
+    },
+    {
+      id: 'tpl-prod',
+      name: 'Assemblaggio CP',
+      description: 'Produzione',
+      type: 'production',
+      departmentCodes: ['CP'],
+      isIndependent: false,
+      tracksTime: true,
+    },
+    {
+      id: 'tpl-pack',
+      name: 'Imballaggio',
+      description: 'Imballo',
+      type: 'packaging',
+      departmentCodes: ['MAG'],
+      isIndependent: false,
+      tracksTime: true,
+    },
+  ];
+
+  it('Scenario 1: due preparazioni entrambe bloccanti sono subito avviabili e completabili in qualsiasi ordine, ma Produzione resta Attesa MAG finché non chiudono entrambe', () => {
+    const cycle2Prep: WorkCycle = {
+      id: 'cyc-2prep',
+      name: 'Ciclo 2 Prep',
+      description: 'Treccia + Tubi + Prod + Pack',
+      phaseTemplateIds: ['tpl-treccia', 'tpl-tubi', 'tpl-prod', 'tpl-pack'],
+      phaseWeights: [1, 1, 5, 1],
+    };
+
+    const initialPhases = buildInitialJobPhasesFromMaster({
+      cycle: cycle2Prep,
+      phaseTemplates: TEMPLATES,
+      departmentCode: 'CP',
+      departments: DEPARTMENTS,
+      phaseTypes: CUSTOM_PHASE_TYPES,
+    });
+
+    // Entrambe le prep immediatamente avviabili in parallelo, Produzione bloccata
+    expect(initialPhases.find((p) => p.id === 'tpl-treccia')?.materialReady).toBe(true);
+    expect(initialPhases.find((p) => p.id === 'tpl-tubi')?.materialReady).toBe(true);
+    expect(initialPhases.find((p) => p.id === 'tpl-prod')?.materialReady).toBe(false);
+
+    // L'operatore MAG può avviare e completare prima 'Preparazione Tubi' (seq 2) anche con 'Taglio Treccia' (seq 1) pending!
+    const tubiFirst = checkPhaseCompletionEligibility(initialPhases, 'tpl-tubi', {
+      dependsOnPreparation: true,
+      phaseTypes: CUSTOM_PHASE_TYPES,
+    });
+    expect(tubiFirst.canComplete).toBe(true);
+    expect(tubiFirst.blockingPhase).toBeNull();
+
+    // Completa Preparazione Tubi per prima -> Treccia resta completabile, ma Produzione resta Attesa MAG!
+    const afterTubiOnly = updatePhasesMaterialReadiness(
+      initialPhases.map((p) => (p.id === 'tpl-tubi' ? { ...p, status: 'completed' } : p)),
+      { dependsOnPreparation: true, phaseTypes: CUSTOM_PHASE_TYPES }
+    );
+    expect(afterTubiOnly.find((p) => p.id === 'tpl-treccia')?.materialReady).toBe(true);
+    expect(afterTubiOnly.find((p) => p.id === 'tpl-prod')?.materialReady).toBe(false);
+    expect(
+      checkPhaseCompletionEligibility(afterTubiOnly, 'tpl-prod', {
+        dependsOnPreparation: true,
+        phaseTypes: CUSTOM_PHASE_TYPES,
+      })
+    ).toEqual({
+      canComplete: false,
+      blockingPhase: expect.objectContaining({ id: 'tpl-treccia' }),
+    });
+    expect(
+      getProductionHandoffBadge(
+        { id: 'j-1', status: 'IN_PREPARAZIONE', department: 'CP', phases: afterTubiOnly } as JobOrder,
+        DEPARTMENTS,
+        CUSTOM_PHASE_TYPES
+      )?.label
+    ).toBe('Attesa MAG');
+
+    // Chiusa anche Taglio Treccia -> Produzione passa a Pronta Prod.
+    const afterBothPrep = updatePhasesMaterialReadiness(
+      afterTubiOnly.map((p) => (p.id === 'tpl-treccia' ? { ...p, status: 'completed' } : p)),
+      { dependsOnPreparation: true, phaseTypes: CUSTOM_PHASE_TYPES }
+    );
+    expect(afterBothPrep.find((p) => p.id === 'tpl-prod')?.materialReady).toBe(true);
+    expect(
+      getProductionHandoffBadge(
+        { id: 'j-1', status: 'IN_PREPARAZIONE', department: 'CP', phases: afterBothPrep } as JobOrder,
+        DEPARTMENTS,
+        CUSTOM_PHASE_TYPES
+      )?.label
+    ).toBe('Pronta Prod.');
+  });
+
+  it('Scenario 2: ciclo con override Taglio Guaina nonBlocking -> tutte e 3 avviabili subito, Treccia+Tubi sbloccano Produzione (Guaina resta aperta fino a chiusura)', () => {
+    const cycleGuainaDopo: WorkCycle = {
+      id: 'cyc-guaina-dopo',
+      name: 'Ciclo Standard Guaina Posticipabile',
+      description: 'Treccia + Tubi + Guaina tagliabile dopo',
+      phaseTemplateIds: ['tpl-treccia', 'tpl-tubi', 'tpl-guaina', 'tpl-prod', 'tpl-pack'],
+      phaseWeights: [1, 1, 1, 5, 1],
+      nonBlockingPrepPhaseIds: ['tpl-guaina'],
+    };
+
+    expect(isPhaseEffectivelyNonBlocking(TEMPLATES[0], cycleGuainaDopo, CUSTOM_PHASE_TYPES)).toBe(false);
+    expect(isPhaseEffectivelyNonBlocking(TEMPLATES[2], cycleGuainaDopo, CUSTOM_PHASE_TYPES)).toBe(true);
+
+    const phases = buildInitialJobPhasesFromMaster({
+      cycle: cycleGuainaDopo,
+      phaseTemplates: TEMPLATES,
+      departmentCode: 'CP',
+      departments: DEPARTMENTS,
+      phaseTypes: CUSTOM_PHASE_TYPES,
+    });
+
+    // Tutte e 3 le preparazioni sono subito avviabili in MAG; solo Guaina ha isIndependent=true
+    expect(phases.find((p) => p.id === 'tpl-treccia')?.materialReady).toBe(true);
+    expect(phases.find((p) => p.id === 'tpl-tubi')?.materialReady).toBe(true);
+    expect(phases.find((p) => p.id === 'tpl-guaina')?.materialReady).toBe(true);
+    expect(phases.find((p) => p.id === 'tpl-guaina')?.isIndependent).toBe(true);
+    expect(phases.find((p) => p.id === 'tpl-prod')?.materialReady).toBe(false);
+
+    // Chiudendo Treccia + Tubi e lasciando Taglio Guaina ancora aperta -> Produzione passa a Pronta Prod.
+    const afterTrecciaTubi = updatePhasesMaterialReadiness(
+      phases.map((p) =>
+        p.id === 'tpl-treccia' || p.id === 'tpl-tubi' ? { ...p, status: 'completed' } : p
+      ),
+      { dependsOnPreparation: true, phaseTypes: CUSTOM_PHASE_TYPES }
+    );
+    expect(afterTrecciaTubi.find((p) => p.id === 'tpl-prod')?.materialReady).toBe(true);
+    expect(
+      getProductionHandoffBadge(
+        { id: 'j-2', status: 'IN_PREPARAZIONE', department: 'CP', phases: afterTrecciaTubi } as JobOrder,
+        DEPARTMENTS,
+        CUSTOM_PHASE_TYPES
+      )?.label
+    ).toBe('Pronta Prod.');
+
+    // Anche completando Produzione e Imballaggio, finché Taglio Guaina è aperta la commessa non diventa CHIUSO (resta conteggiata nel progresso)
+    const beforeGuainaClosed = afterTrecciaTubi.map((p) =>
+      p.id === 'tpl-prod' || p.id === 'tpl-pack' ? { ...p, status: 'completed' as const } : p
+    );
+    expect(
+      getDerivedJobStatus({ id: 'j-2', status: 'IN_PRODUZIONE', phases: beforeGuainaClosed } as JobOrder, CUSTOM_PHASE_TYPES)
+    ).not.toBe('CHIUSO');
+
+    const withGuainaClosed = beforeGuainaClosed.map((p) =>
+      p.id === 'tpl-guaina' ? { ...p, status: 'completed' as const } : p
+    );
+    expect(
+      getDerivedJobStatus({ id: 'j-2', status: 'FINE_PRODUZIONE', phases: withGuainaClosed } as JobOrder, CUSTOM_PHASE_TYPES)
+    ).toBe('CHIUSO');
+  });
+
+  it('Scenario 3: ciclo speciale (tubo + guaina + tubo) senza override -> chiuse Treccia+Tubi, Produzione resta Attesa MAG finché non chiude anche Taglio Guaina', () => {
+    const cycleSpeciale: WorkCycle = {
+      id: 'cyc-speciale-tubo-guaina-tubo',
+      name: 'Ciclo Speciale Tubo+Guaina+Tubo',
+      description: 'Tutte le 3 preparazioni bloccanti',
+      phaseTemplateIds: ['tpl-treccia', 'tpl-tubi', 'tpl-guaina', 'tpl-prod', 'tpl-pack'],
+      phaseWeights: [1, 1, 1, 5, 1],
+      nonBlockingPrepPhaseIds: [],
+    };
+
+    const phases = buildInitialJobPhasesFromMaster({
+      cycle: cycleSpeciale,
+      phaseTemplates: TEMPLATES,
+      departmentCode: 'CG',
+      departments: DEPARTMENTS,
+      phaseTypes: CUSTOM_PHASE_TYPES,
+    });
+
+    expect(phases.find((p) => p.id === 'tpl-guaina')?.isIndependent).toBe(false);
+
+    const afterTrecciaTubi = updatePhasesMaterialReadiness(
+      phases.map((p) =>
+        p.id === 'tpl-treccia' || p.id === 'tpl-tubi' ? { ...p, status: 'completed' } : p
+      ),
+      { dependsOnPreparation: true, phaseTypes: CUSTOM_PHASE_TYPES }
+    );
+    expect(afterTrecciaTubi.find((p) => p.id === 'tpl-prod')?.materialReady).toBe(false);
+    expect(
+      getProductionHandoffBadge(
+        { id: 'j-3', status: 'IN_PREPARAZIONE', department: 'CG', phases: afterTrecciaTubi } as JobOrder,
+        DEPARTMENTS,
+        CUSTOM_PHASE_TYPES
+      )?.label
+    ).toBe('Attesa MAG');
+
+    // Chiusa anche Taglio Guaina -> sblocca Produzione
+    const afterAllPrep = updatePhasesMaterialReadiness(
+      afterTrecciaTubi.map((p) => (p.id === 'tpl-guaina' ? { ...p, status: 'completed' } : p)),
+      { dependsOnPreparation: true, phaseTypes: CUSTOM_PHASE_TYPES }
+    );
+    expect(afterAllPrep.find((p) => p.id === 'tpl-prod')?.materialReady).toBe(true);
+    expect(
+      getProductionHandoffBadge(
+        { id: 'j-3', status: 'IN_PREPARAZIONE', department: 'CG', phases: afterAllPrep } as JobOrder,
+        DEPARTMENTS,
+        CUSTOM_PHASE_TYPES
+      )?.label
+    ).toBe('Pronta Prod.');
   });
 });

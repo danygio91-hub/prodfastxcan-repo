@@ -3,6 +3,7 @@
 "use client";
 
 import React, { useState, useEffect } from 'react';
+import Link from 'next/link';
 import * as z from 'zod';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
@@ -10,6 +11,9 @@ import { useToast } from '@/hooks/use-toast';
 
 import { type WorkCycle, type WorkPhaseTemplate } from '@/types';
 import { getWorkCycles, saveWorkCycle, deleteWorkCycle, getWorkPhaseTemplates, deleteSelectedWorkCycles } from './actions';
+import { getGlobalSettings } from '@/lib/settings-actions';
+import { DEFAULT_GLOBAL_SETTINGS, type GlobalSettings } from '@/lib/settings-types';
+import { isPreparationPhase } from '@/lib/phase-utils';
 
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -21,7 +25,8 @@ import { Form, FormControl, FormField, FormItem, FormLabel, FormMessage, FormDes
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { Badge } from '@/components/ui/badge';
-import { GitMerge, PlusCircle, Edit, Trash2, Loader2, ArrowLeft, ArrowRight, ChevronsUpDown, ArrowUp, ArrowDown, Timer, X, Save } from 'lucide-react';
+import { Switch } from '@/components/ui/switch';
+import { GitMerge, PlusCircle, Edit, Trash2, Loader2, ArrowLeft, ArrowRight, ChevronsUpDown, ArrowUp, ArrowDown, Timer, X, Save, RefreshCw } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import AdminAuthGuard from '@/components/AdminAuthGuard';
 import AppShell from '@/components/layout/AppShell';
@@ -32,13 +37,20 @@ const workCycleSchema = z.object({
   description: z.string().min(10, 'La descrizione è obbligatoria.'),
   phaseTemplateIds: z.array(z.string()).min(1, 'Selezionare almeno una fase di lavorazione.'),
   phaseWeights: z.array(z.number()).min(1),
+  nonBlockingPrepPhaseIds: z.array(z.string()).default([]).optional(),
 });
 
 type WorkCycleFormValues = z.infer<typeof workCycleSchema>;
+type SelectedCyclePhaseItem = WorkPhaseTemplate & {
+  theoreticalWeight: number;
+  nonBlockingInCycle: boolean;
+};
 
 function WorkCycleManagementContent() {
   const [cycles, setCycles] = useState<WorkCycle[]>([]);
   const [phaseTemplates, setPhaseTemplates] = useState<WorkPhaseTemplate[]>([]);
+  const [settings, setSettings] = useState<GlobalSettings | null>(null);
+  const [showSyncReminder, setShowSyncReminder] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [isDialogOpen, setIsDialogOpen] = useState(false);
   const [editingCycle, setEditingCycle] = useState<WorkCycle | null>(null);
@@ -48,15 +60,22 @@ function WorkCycleManagementContent() {
   
   // New state for the two-column picker
   const [availablePhases, setAvailablePhases] = useState<WorkPhaseTemplate[]>([]);
-  const [selectedPhases, setSelectedPhases] = useState<(WorkPhaseTemplate & { theoreticalWeight: number })[]>([]);
+  const [selectedPhases, setSelectedPhases] = useState<SelectedCyclePhaseItem[]>([]);
 
   const totalPercentage = selectedPhases.reduce((sum, p) => sum + (p.theoreticalWeight || 0), 0);
   const isTotalValid = Math.abs(totalPercentage - 100) < 0.01;
-
+  const activePhaseTypes = settings?.phaseTypes || DEFAULT_GLOBAL_SETTINGS.phaseTypes;
 
   const form = useForm<WorkCycleFormValues>({
     resolver: zodResolver(workCycleSchema),
-    defaultValues: { id: undefined, name: "", description: "", phaseTemplateIds: [], phaseWeights: [] },
+    defaultValues: {
+      id: undefined,
+      name: "",
+      description: "",
+      phaseTemplateIds: [],
+      phaseWeights: [],
+      nonBlockingPrepPhaseIds: [],
+    },
   });
 
   const fetchCycles = async () => {
@@ -69,22 +88,35 @@ function WorkCycleManagementContent() {
   useEffect(() => {
     fetchCycles();
     getWorkPhaseTemplates().then(setPhaseTemplates);
+    getGlobalSettings().then(setSettings);
   }, []);
   
   useEffect(() => {
     form.setValue('phaseTemplateIds', selectedPhases.map(p => p.id));
     form.setValue('phaseWeights', selectedPhases.map(p => p.theoreticalWeight || 1));
-  }, [selectedPhases, form]);
+    form.setValue(
+      'nonBlockingPrepPhaseIds',
+      selectedPhases
+        .filter(p => p.nonBlockingInCycle && isPreparationPhase(p.type, activePhaseTypes))
+        .map(p => p.id)
+    );
+  }, [selectedPhases, form, activePhaseTypes]);
 
 
   const handleOpenDialog = (cycle: WorkCycle | null = null) => {
     setEditingCycle(cycle);
     if (cycle && cycle.phaseTemplateIds) {
+      const nonBlockingSet = new Set(cycle.nonBlockingPrepPhaseIds || []);
       const cyclePhases = cycle.phaseTemplateIds.map((id, idx) => {
           const template = phaseTemplates.find(p => p.id === id);
           if (!template) return null;
-          return { ...template, theoreticalWeight: cycle.phaseWeights?.[idx] || 1 };
-      }).filter(Boolean) as (WorkPhaseTemplate & { theoreticalWeight: number })[];
+          return {
+            ...template,
+            theoreticalWeight: cycle.phaseWeights?.[idx] || 1,
+            nonBlockingInCycle:
+              isPreparationPhase(template.type, activePhaseTypes) && nonBlockingSet.has(id),
+          };
+      }).filter(Boolean) as SelectedCyclePhaseItem[];
       
       setSelectedPhases(cyclePhases);
       setAvailablePhases(phaseTemplates.filter(p => !cycle.phaseTemplateIds.includes(p.id)));
@@ -94,11 +126,19 @@ function WorkCycleManagementContent() {
         description: cycle.description,
         phaseTemplateIds: cycle.phaseTemplateIds,
         phaseWeights: cycle.phaseWeights || cycle.phaseTemplateIds.map(() => 1),
+        nonBlockingPrepPhaseIds: cycle.nonBlockingPrepPhaseIds || [],
       });
     } else {
       setAvailablePhases([...phaseTemplates]);
       setSelectedPhases([]);
-      form.reset({ id: undefined, name: "", description: "", phaseTemplateIds: [], phaseWeights: [] });
+      form.reset({
+        id: undefined,
+        name: "",
+        description: "",
+        phaseTemplateIds: [],
+        phaseWeights: [],
+        nonBlockingPrepPhaseIds: [],
+      });
     }
     setIsDialogOpen(true);
   };
@@ -116,16 +156,20 @@ function WorkCycleManagementContent() {
     formData.append('description', values.description);
     values.phaseTemplateIds.forEach(id => formData.append('phaseTemplateIds', id));
     values.phaseWeights?.forEach(w => formData.append('phaseWeights', String(w)));
+    values.nonBlockingPrepPhaseIds?.forEach(id => formData.append('nonBlockingPrepPhaseIds', id));
 
     setIsPending(true);
     const result = await saveWorkCycle(formData);
     toast({
         title: result.success ? "Successo" : "Errore",
-        description: result.message,
+        description: result.success
+          ? `${result.message} Se vuoi applicare subito la modifica alle commesse già aperte, apri Gestione Fasi → Riallinea Commesse Aperte.`
+          : result.message,
         variant: result.success ? "default" : "destructive",
     });
 
     if (result.success) {
+        setShowSyncReminder(true);
         await fetchCycles();
         handleCloseDialog();
     }
@@ -170,7 +214,7 @@ function WorkCycleManagementContent() {
   // --- New handlers for two-column picker ---
   const addPhaseToCycle = (phase: WorkPhaseTemplate) => {
     setAvailablePhases(prev => prev.filter(p => p.id !== phase.id));
-    setSelectedPhases(prev => [...prev, { ...phase, theoreticalWeight: 1 }]);
+    setSelectedPhases(prev => [...prev, { ...phase, theoreticalWeight: 1, nonBlockingInCycle: false }]);
   };
 
   const removePhaseFromCycle = (phase: WorkPhaseTemplate) => {
@@ -183,6 +227,15 @@ function WorkCycleManagementContent() {
         const next = [...prev];
         next[index] = { ...next[index], theoreticalWeight: weight };
         return next;
+    });
+  };
+
+  const togglePhaseNonBlockingInCycle = (index: number, nonBlocking: boolean) => {
+    setSelectedPhases(prev => {
+      const next = [...prev];
+      if (!next[index]) return prev;
+      next[index] = { ...next[index], nonBlockingInCycle: nonBlocking };
+      return next;
     });
   };
   
@@ -253,8 +306,23 @@ function WorkCycleManagementContent() {
 
           <Card>
             <CardHeader>
-              <CardTitle>Elenco Cicli di Lavorazione</CardTitle>
-              <CardDescription>Questi cicli possono essere assegnati alle commesse durante la loro creazione.</CardDescription>
+              <div className="flex items-start justify-between gap-4 flex-wrap">
+                <div>
+                  <CardTitle>Elenco Cicli di Lavorazione</CardTitle>
+                  <CardDescription>Questi cicli possono essere assegnati alle commesse durante la loro creazione.</CardDescription>
+                </div>
+                {showSyncReminder && (
+                  <div className="flex items-center gap-2 rounded-md border border-blue-500/30 bg-blue-500/10 px-3 py-1.5 text-xs text-blue-600 dark:text-blue-300">
+                    <RefreshCw className="h-3.5 w-3.5 shrink-0" />
+                    <span>
+                      Ciclo aggiornato: per propagare eventuali modifiche alle commesse già aperte usa{' '}
+                      <Link href="/admin/work-phase-management" className="font-semibold underline underline-offset-2 hover:text-blue-500">
+                        Gestione Fasi → Riallinea Commesse Aperte
+                      </Link>.
+                    </span>
+                  </div>
+                )}
+              </div>
             </CardHeader>
             <CardContent>
               <div className="overflow-x-auto">
@@ -289,7 +357,14 @@ function WorkCycleManagementContent() {
                           <TableCell className="font-medium">{cycle.name}</TableCell>
                           <TableCell>{cycle.description}</TableCell>
                           <TableCell>
-                            <Badge variant="secondary">{cycle.phaseTemplateIds.length}</Badge>
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <Badge variant="secondary">{cycle.phaseTemplateIds.length}</Badge>
+                              {(cycle.nonBlockingPrepPhaseIds?.length ?? 0) > 0 && (
+                                <Badge variant="outline" className="text-[10px] border-amber-500/40 text-amber-600 dark:text-amber-300">
+                                  {cycle.nonBlockingPrepPhaseIds!.length} prep. posticipabile
+                                </Badge>
+                              )}
+                            </div>
                           </TableCell>
                           <TableCell className="text-right space-x-2">
                             <Button variant="outline" size="icon" onClick={() => handleOpenDialog(cycle)}>
@@ -400,46 +475,82 @@ function WorkCycleManagementContent() {
                                </div>
 
                                <div className="border border-slate-800 bg-slate-900/50 rounded-xl p-3 space-y-2 min-h-[350px] max-h-[500px] overflow-y-auto custom-scrollbar">
-                                   {selectedPhases.map((phase, index) => (
-                                       <div key={`${phase.id}-${index}`} className="flex items-center justify-between p-3 bg-slate-900 border border-slate-800 rounded-lg gap-3 hover:shadow-lg hover:shadow-black/20 transition-all">
-                                            {/* Rimuovi */}
-                                            <Button type="button" size="icon" variant="ghost" className="h-8 w-8 text-slate-500 hover:text-red-500 hover:bg-red-500/10 flex-shrink-0" onClick={() => removePhaseFromCycle(phase)}>
-                                                <X className="h-4 w-4" />
-                                            </Button>
+                                   {selectedPhases.map((phase, index) => {
+                                       const isPrepPhase = isPreparationPhase(phase.type, activePhaseTypes);
+                                       const templateAlreadyNonBlocking = Boolean(phase.isIndependent);
+                                       return (
+                                       <div key={`${phase.id}-${index}`} className="flex flex-col gap-2 p-3 bg-slate-900 border border-slate-800 rounded-lg hover:shadow-lg hover:shadow-black/20 transition-all">
+                                           <div className="flex items-center justify-between gap-3">
+                                             {/* Rimuovi */}
+                                             <Button type="button" size="icon" variant="ghost" className="h-8 w-8 text-slate-500 hover:text-red-500 hover:bg-red-500/10 flex-shrink-0" onClick={() => removePhaseFromCycle(phase)}>
+                                                 <X className="h-4 w-4" />
+                                             </Button>
 
-                                            {/* Info Fase */}
-                                            <div className="flex-1 min-w-0">
-                                                <div className="text-xs font-bold text-slate-200 truncate flex items-center gap-2">
-                                                    <span className="text-primary font-mono opacity-50">{index + 1}.</span>
-                                                    {phase.name}
-                                                </div>
-                                            </div>
+                                             {/* Info Fase */}
+                                             <div className="flex-1 min-w-0">
+                                                 <div className="text-xs font-bold text-slate-200 truncate flex items-center gap-2">
+                                                     <span className="text-primary font-mono opacity-50">{index + 1}.</span>
+                                                     {phase.name}
+                                                 </div>
+                                             </div>
 
-                                            {/* Peso / Percentuale */}
-                                            <div className="flex items-center gap-2 flex-shrink-0 bg-slate-950/50 px-2 py-1 rounded-md border border-slate-800/50">
-                                                <Input 
-                                                    type="number" 
-                                                    step="1" 
-                                                    min="0"
-                                                    max="100"
-                                                    value={phase.theoreticalWeight} 
-                                                    onChange={(e) => updatePhaseWeight(index, parseFloat(e.target.value) || 0)}
-                                                    className="h-7 w-14 text-xs py-0 px-1 bg-transparent border-none focus-visible:ring-0 text-center font-bold text-emerald-500"
-                                                />
-                                                <span className="text-[10px] font-bold text-slate-600">%</span>
-                                            </div>
+                                             {/* Peso / Percentuale */}
+                                             <div className="flex items-center gap-2 flex-shrink-0 bg-slate-950/50 px-2 py-1 rounded-md border border-slate-800/50">
+                                                 <Input 
+                                                     type="number" 
+                                                     step="1" 
+                                                     min="0"
+                                                     max="100"
+                                                     value={phase.theoreticalWeight} 
+                                                     onChange={(e) => updatePhaseWeight(index, parseFloat(e.target.value) || 0)}
+                                                     className="h-7 w-14 text-xs py-0 px-1 bg-transparent border-none focus-visible:ring-0 text-center font-bold text-emerald-500"
+                                                 />
+                                                 <span className="text-[10px] font-bold text-slate-600">%</span>
+                                             </div>
 
-                                            {/* Ordinamento */}
-                                            <div className="flex items-center gap-1 flex-shrink-0 bg-slate-950/50 p-1 rounded-md">
-                                                <Button type="button" size="icon" variant="ghost" className="h-6 w-6 hover:bg-white/5" disabled={index === 0} onClick={() => movePhase(index, 'up')}>
-                                                    <ArrowUp className="h-3 w-3" />
-                                                </Button>
-                                                <Button type="button" size="icon" variant="ghost" className="h-6 w-6 hover:bg-white/5" disabled={index === selectedPhases.length - 1} onClick={() => movePhase(index, 'down')}>
-                                                    <ArrowDown className="h-3 w-3" />
-                                                </Button>
-                                            </div>
+                                             {/* Ordinamento */}
+                                             <div className="flex items-center gap-1 flex-shrink-0 bg-slate-950/50 p-1 rounded-md">
+                                                 <Button type="button" size="icon" variant="ghost" className="h-6 w-6 hover:bg-white/5" disabled={index === 0} onClick={() => movePhase(index, 'up')}>
+                                                     <ArrowUp className="h-3 w-3" />
+                                                 </Button>
+                                                 <Button type="button" size="icon" variant="ghost" className="h-6 w-6 hover:bg-white/5" disabled={index === selectedPhases.length - 1} onClick={() => movePhase(index, 'down')}>
+                                                     <ArrowDown className="h-3 w-3" />
+                                                 </Button>
+                                             </div>
+                                           </div>
+
+                                           {isPrepPhase && (
+                                             <div className="flex items-center justify-between gap-2 pl-11 pt-1 border-t border-slate-800/60">
+                                               {templateAlreadyNonBlocking ? (
+                                                 <Badge variant="outline" className="text-[10px] border-amber-500/40 text-amber-400">
+                                                   Già non bloccante (impostato su Fase)
+                                                 </Badge>
+                                               ) : (
+                                                 <>
+                                                   <button
+                                                     type="button"
+                                                     onClick={() => togglePhaseNonBlockingInCycle(index, !phase.nonBlockingInCycle)}
+                                                     className={cn(
+                                                       "text-[11px] font-medium px-2 py-0.5 rounded border transition-colors text-left",
+                                                       phase.nonBlockingInCycle
+                                                         ? "bg-amber-500/15 border-amber-500/40 text-amber-300"
+                                                         : "bg-slate-950/60 border-slate-800 text-slate-400 hover:text-slate-200"
+                                                     )}
+                                                   >
+                                                     Tagliabile dopo (No blocco Prod.)
+                                                   </button>
+                                                   <Switch
+                                                     checked={Boolean(phase.nonBlockingInCycle)}
+                                                     onCheckedChange={(c) => togglePhaseNonBlockingInCycle(index, Boolean(c))}
+                                                     aria-label={`Tagliabile dopo (No blocco Prod.) per ${phase.name}`}
+                                                   />
+                                                 </>
+                                               )}
+                                             </div>
+                                           )}
                                        </div>
-                                   ))}
+                                       );
+                                   })}
                                     {selectedPhases.length === 0 && (
                                         <div className="flex flex-col items-center justify-center py-12 text-slate-600">
                                             <div className="p-3 bg-slate-800/30 rounded-full mb-2"><ArrowLeft className="h-6 w-6 opacity-20" /></div>

@@ -1,5 +1,6 @@
 import type { Article, ArticlePhaseTime, Department, JobOrder, JobPhase, WorkCycle, WorkPhaseTemplate } from '@/types';
 import {
+  isPhaseEffectivelyNonBlocking,
   isPreparationPhase,
   resolveDepartmentDependsOnPreparation,
   updatePhasesMaterialReadiness,
@@ -63,6 +64,8 @@ export function createJobPhaseFromTemplate(
     isEstimated?: boolean;
     existingPhase?: JobPhase;
     phaseTypes?: ReadonlyArray<PhaseTypeConfig> | null;
+    cycle?: Partial<WorkCycle> | null;
+    isIndependentOverride?: boolean;
   }
 ): JobPhase {
   const existing = options?.existingPhase;
@@ -71,8 +74,12 @@ export function createJobPhaseFromTemplate(
       ? (template as any).tracksTime
       : (template as any).enableTimeTracking;
   const phaseType = template.type || 'production';
+  const effectiveIndependent =
+    typeof options?.isIndependentOverride === 'boolean'
+      ? options.isIndependentOverride
+      : isPhaseEffectivelyNonBlocking(template, options?.cycle, options?.phaseTypes);
   const defaultReady = Boolean(
-    template.isIndependent || isPreparationPhase(phaseType, options?.phaseTypes)
+    effectiveIndependent || isPreparationPhase(phaseType, options?.phaseTypes)
   );
 
   const built: JobPhase = {
@@ -94,7 +101,7 @@ export function createJobPhaseFromTemplate(
     materialConsumptions: Array.isArray(existing?.materialConsumptions) ? existing!.materialConsumptions : [],
     qualityResult: existing?.qualityResult ?? null,
     departmentCodes: Array.isArray(template.departmentCodes) ? [...template.departmentCodes] : [],
-    isIndependent: Boolean(template.isIndependent),
+    isIndependent: effectiveIndependent,
     theoreticalWeight:
       typeof options?.theoreticalWeight === 'number' && !isNaN(options.theoreticalWeight)
         ? options.theoreticalWeight
@@ -190,6 +197,7 @@ export function buildInitialJobPhasesFromMaster({
           expectedMinutesPerPiece: minutes,
           ...(explicit ? { isEstimated: false } : {}),
           phaseTypes,
+          cycle,
         });
       })
       .filter((p): p is JobPhase => p !== null);
@@ -370,6 +378,7 @@ export function computeArticleCycleSyncForJob({
           expectedMinutesPerPiece: resolvePhaseExpectedMinutes(tpl, existing),
           existingPhase: existing,
           phaseTypes,
+          cycle: selectedCycle,
         });
       })
       .filter((p): p is JobPhase => p !== null);
@@ -407,7 +416,7 @@ export function computeArticleCycleSyncForJob({
         return {
           ...p,
           type: tpl.type || p.type || 'production',
-          isIndependent: Boolean(tpl.isIndependent),
+          isIndependent: isPhaseEffectivelyNonBlocking(tpl, selectedCycle, phaseTypes),
           departmentCodes: Array.isArray(tpl.departmentCodes) ? [...tpl.departmentCodes] : [],
           allowedMaterialTypes: Array.isArray(tpl.allowedMaterialTypes) ? [...tpl.allowedMaterialTypes] : [],
           tracksTime: tpl.tracksTime !== false,
@@ -430,7 +439,7 @@ export function computeArticleCycleSyncForJob({
       return {
         ...p,
         type: tpl.type || p.type || 'production',
-        isIndependent: Boolean(tpl.isIndependent),
+        isIndependent: isPhaseEffectivelyNonBlocking(tpl, selectedCycle, phaseTypes),
         departmentCodes: Array.isArray(tpl.departmentCodes) ? [...tpl.departmentCodes] : [],
         allowedMaterialTypes: Array.isArray(tpl.allowedMaterialTypes) ? [...tpl.allowedMaterialTypes] : [],
         tracksTime: tpl.tracksTime !== false,

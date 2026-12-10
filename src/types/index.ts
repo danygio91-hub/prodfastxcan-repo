@@ -462,6 +462,8 @@ export interface WorkCycle {
   description: string;
   phaseTemplateIds: string[];
   phaseWeights?: number[]; // Parallel array for weights (safe extension)
+  /** FASE 136: Override per ciclo sulle fasi di preparazione non bloccanti (es. Taglio Guaina tagliabile dopo) */
+  nonBlockingPrepPhaseIds?: string[];
 }
 
 export type MaterialSessionCategory = string;
