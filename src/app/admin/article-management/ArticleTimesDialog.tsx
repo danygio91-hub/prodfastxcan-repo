@@ -37,7 +37,7 @@ import {
     isValidRadixSelectChange,
     mapArticleToQuickEditForm,
 } from '@/lib/article-quick-edit-utils';
-import { isPhaseEffectivelyNonBlocking, isPreparationPhase } from '@/lib/phase-utils';
+import { isPhaseEffectivelyNonBlocking, isPreparationPhase, resolveCyclePrepOverrideMode } from '@/lib/phase-utils';
 
 interface ArticleTimesDialogProps {
     isOpen: boolean;
@@ -626,6 +626,10 @@ export default function ArticleTimesDialog({ isOpen, onClose, article, phaseTemp
                                 const data = currentPhaseTimes[phase.id];
                                 const isEnabled = data ? data.enabled !== false : false;
                                 const isPrep = isPreparationPhase(phase.type);
+                                const cycleOverrideMode =
+                                    isEnabled && isPrep
+                                        ? resolveCyclePrepOverrideMode(phase, activeCycle)
+                                        : 'default';
                                 const isNonBlockingPrep =
                                     isEnabled &&
                                     isPrep &&
@@ -638,11 +642,15 @@ export default function ArticleTimesDialog({ isOpen, onClose, article, phaseTemp
                                                 <span className="font-bold text-sm uppercase">{phase.name}</span>
                                                 <div className="flex items-center gap-1.5 flex-wrap">
                                                     <span className="text-[10px] text-muted-foreground uppercase">{phase.type}</span>
-                                                    {isNonBlockingPrep && (
+                                                    {cycleOverrideMode === 'blocking' ? (
+                                                        <Badge variant="outline" className="text-[9px] px-1.5 py-0 border-purple-500/40 text-purple-600 dark:text-purple-300">
+                                                            Forza: Blocca Prod.
+                                                        </Badge>
+                                                    ) : isNonBlockingPrep ? (
                                                         <Badge variant="outline" className="text-[9px] px-1.5 py-0 border-amber-500/40 text-amber-600 dark:text-amber-300">
                                                             Tagliabile dopo (No blocco Prod.)
                                                         </Badge>
-                                                    )}
+                                                    ) : null}
                                                 </div>
                                             </div>
                                         </TableCell>

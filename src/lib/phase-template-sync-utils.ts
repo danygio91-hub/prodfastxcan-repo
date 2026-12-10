@@ -187,8 +187,9 @@ function resolveCycleMap(input?: CyclesLookupInput | null): Map<string, Partial<
 
 /**
  * Helper puro per riallineare in sicurezza le fasi NON concluse (`status !== 'completed' && status !== 'skipped'`)
- * ai metadati strutturali correnti dei `workPhaseTemplates` (combinati con l'eventuale override per ciclo
- * `nonBlockingPrepPhaseIds`), ricalcolando poi `materialReady` tramite `updatePhasesMaterialReadiness`.
+ * ai metadati strutturali correnti dei `workPhaseTemplates` (combinati con gli override bidirezionali
+ * per ciclo `blockingPrepPhaseIds` / `nonBlockingPrepPhaseIds`), ricalcolando poi `materialReady` tramite
+ * `updatePhasesMaterialReadiness`.
  *
  * Non altera mai fasi già `completed` o `skipped`, né tocca avanzamenti/timbrature/tempi/note.
  */

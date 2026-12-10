@@ -17,6 +17,7 @@ const workCycleSchema = z.object({
   description: z.string().min(10, 'La descrizione è obbligatoria.'),
   phaseTemplateIds: z.array(z.string()).min(1, 'Selezionare almeno una fase di lavorazione.'),
   phaseWeights: z.array(z.number()).optional(),
+  blockingPrepPhaseIds: z.array(z.string()).default([]).optional(),
   nonBlockingPrepPhaseIds: z.array(z.string()).default([]).optional(),
 });
 
@@ -46,6 +47,7 @@ export async function saveWorkCycle(formData: FormData) {
     description: formData.get('description'),
     phaseTemplateIds: formData.getAll('phaseTemplateIds'),
     phaseWeights: formData.getAll('phaseWeights').map(v => Number(v)),
+    blockingPrepPhaseIds: formData.getAll('blockingPrepPhaseIds').map(v => String(v)),
     nonBlockingPrepPhaseIds: formData.getAll('nonBlockingPrepPhaseIds').map(v => String(v)),
   };
 
@@ -59,9 +61,9 @@ export async function saveWorkCycle(formData: FormData) {
     };
   }
 
-  const { id, name, description, phaseTemplateIds, phaseWeights, nonBlockingPrepPhaseIds } = validatedFields.data;
+  const { id, name, description, phaseTemplateIds, phaseWeights, blockingPrepPhaseIds, nonBlockingPrepPhaseIds } = validatedFields.data;
 
-  // Normalizza nonBlockingPrepPhaseIds alle sole fasi di PREPARAZIONE effettivamente presenti nel ciclo
+  // Normalizza blockingPrepPhaseIds / nonBlockingPrepPhaseIds alle sole fasi di PREPARAZIONE presenti nel ciclo
   const [templatesSnap, globalSettings] = await Promise.all([
     adminDb.collection('workPhaseTemplates').get(),
     getGlobalSettings(),
@@ -71,16 +73,23 @@ export async function saveWorkCycle(formData: FormData) {
   );
   const phaseTypes = (globalSettings?.phaseTypes || []) as PhaseTypeConfig[];
   const selectedIdsSet = new Set(phaseTemplateIds);
-  const cleanNonBlockingPrepPhaseIds = Array.from(
-    new Set(
-      (nonBlockingPrepPhaseIds || [])
-        .map((pid) => String(pid || '').trim())
-        .filter((pid) => {
-          if (!pid || !selectedIdsSet.has(pid)) return false;
-          const tpl = templatesById.get(pid);
-          return tpl ? isPreparationPhase(tpl.type, phaseTypes) : false;
-        })
-    )
+  const normalizePrepOverrideList = (rawIds?: ReadonlyArray<string>): string[] =>
+    Array.from(
+      new Set(
+        (rawIds || [])
+          .map((pid) => String(pid || '').trim())
+          .filter((pid) => {
+            if (!pid || !selectedIdsSet.has(pid)) return false;
+            const tpl = templatesById.get(pid);
+            return tpl ? isPreparationPhase(tpl.type, phaseTypes) : false;
+          })
+      )
+    );
+
+  const cleanBlockingPrepPhaseIds = normalizePrepOverrideList(blockingPrepPhaseIds);
+  const blockingSet = new Set(cleanBlockingPrepPhaseIds);
+  const cleanNonBlockingPrepPhaseIds = normalizePrepOverrideList(nonBlockingPrepPhaseIds).filter(
+    (pid) => !blockingSet.has(pid)
   );
 
   const dataToSave: Omit<WorkCycle, 'id'> = {
@@ -88,6 +97,7 @@ export async function saveWorkCycle(formData: FormData) {
     description,
     phaseTemplateIds,
     phaseWeights: phaseWeights || phaseTemplateIds.map(() => 1),
+    blockingPrepPhaseIds: cleanBlockingPrepPhaseIds,
     nonBlockingPrepPhaseIds: cleanNonBlockingPrepPhaseIds,
   };
 

@@ -381,28 +381,66 @@ export interface PhaseCompletionEligibilityResult {
   blockingPhase: JobPhase | null;
 }
 
+export type CyclePrepOverrideMode = 'default' | 'blocking' | 'non_blocking';
+
+function templateMatchesCyclePhaseRef(
+  template: Pick<WorkPhaseTemplate, 'id'> & { name?: string | null },
+  list?: ReadonlyArray<string> | null
+): boolean {
+  if (!Array.isArray(list) || list.length === 0) return false;
+  const phaseId = String(template.id ?? '').trim();
+  const phaseNameLower = String(template.name ?? '').trim().toLowerCase();
+
+  for (const rawEntry of list) {
+    const clean = String(rawEntry ?? '').trim();
+    if (!clean) continue;
+    if (phaseId && clean === phaseId) return true;
+    if (phaseNameLower && clean.toLowerCase() === phaseNameLower) return true;
+  }
+  return false;
+}
+
 /**
- * FASE 136: Risolve se una fase di preparazione è non bloccante per la Produzione
- * combinando il flag globale del template (`template.isIndependent`) e l'eventuale override
- * configurato sul singolo ciclo (`cycle.nonBlockingPrepPhaseIds`).
+ * FASE 136-BIS: Restituisce lo stato effettivo dell'override sul singolo ciclo per una fase
+ * di PREPARAZIONE rispetto al default del template ('default' | 'blocking' | 'non_blocking').
+ */
+export function resolveCyclePrepOverrideMode(
+  template?: (Pick<WorkPhaseTemplate, 'id' | 'type' | 'isIndependent'> & { name?: string | null }) | null,
+  cycle?: Pick<WorkCycle, 'blockingPrepPhaseIds' | 'nonBlockingPrepPhaseIds'> | null,
+  phaseTypes?: ReadonlyArray<PhaseTypeConfig> | null
+): CyclePrepOverrideMode {
+  if (!template || !cycle || !isPreparationPhase(template.type, phaseTypes)) {
+    return 'default';
+  }
+  if (templateMatchesCyclePhaseRef(template, cycle.blockingPrepPhaseIds)) {
+    return 'blocking';
+  }
+  if (templateMatchesCyclePhaseRef(template, cycle.nonBlockingPrepPhaseIds)) {
+    return 'non_blocking';
+  }
+  return 'default';
+}
+
+/**
+ * FASE 136 & 136-BIS: Risolve in modo bidirezionale se una fase è non bloccante per la Produzione:
+ * 1. Se la fase (ID o nome) è in `cycle.blockingPrepPhaseIds` → `false` (Blocca Prod.)
+ * 2. Altrimenti se in `cycle.nonBlockingPrepPhaseIds` → `true` (Non blocca Prod.)
+ * 3. Altrimenti eredita il default del template (`Boolean(template.isIndependent)`).
  */
 export function isPhaseEffectivelyNonBlocking(
-  template?: Pick<WorkPhaseTemplate, 'id' | 'type' | 'isIndependent'> | null,
-  cycle?: Pick<WorkCycle, 'nonBlockingPrepPhaseIds'> | null,
+  template?: (Pick<WorkPhaseTemplate, 'id' | 'type' | 'isIndependent'> & { name?: string | null }) | null,
+  cycle?: Pick<WorkCycle, 'blockingPrepPhaseIds' | 'nonBlockingPrepPhaseIds'> | null,
   phaseTypes?: ReadonlyArray<PhaseTypeConfig> | null
 ): boolean {
   if (!template) return false;
-  if (Boolean(template.isIndependent)) return true;
-
-  const phaseId = String(template.id ?? '').trim();
-  if (!phaseId || !isPreparationPhase(template.type, phaseTypes)) {
-    return false;
+  if (!isPreparationPhase(template.type, phaseTypes)) {
+    return Boolean(template.isIndependent);
   }
 
-  const nonBlockingIds = Array.isArray(cycle?.nonBlockingPrepPhaseIds)
-    ? cycle.nonBlockingPrepPhaseIds
-    : [];
-  return nonBlockingIds.includes(phaseId);
+  const mode = resolveCyclePrepOverrideMode(template, cycle, phaseTypes);
+  if (mode === 'blocking') return false;
+  if (mode === 'non_blocking') return true;
+  return Boolean(template.isIndependent);
 }
 
 /**

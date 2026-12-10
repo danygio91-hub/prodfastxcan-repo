@@ -3,6 +3,7 @@ import type { Article, Department, JobOrder, JobPhase, WorkCycle, WorkPhaseTempl
 import { DEFAULT_GLOBAL_SETTINGS } from './settings-types';
 import { computeJobPhasesTemplateSync } from './phase-template-sync-utils';
 import { buildInitialJobPhasesFromMaster, computeArticleCycleSyncForJob } from './article-cycle-sync';
+import { isPhaseEffectivelyNonBlocking, updatePhasesMaterialReadiness } from './phase-utils';
 
 const phaseTypes = DEFAULT_GLOBAL_SETTINGS.phaseTypes;
 
@@ -542,6 +543,215 @@ describe('phase-template-sync-utils (FASE 134)', () => {
     expect(articleSync.phases[0].workPeriods).toEqual(completedWorkPeriods);
     expect(articleSync.phases[2].isIndependent).toBe(true);
     expect(articleSync.phases[3].materialReady).toBe(true);
+  });
+
+  it('FASE 136-BIS: override bidirezionale per ciclo — Taglio Guaina (default Non blocca Prod.) forzata a Blocca Prod. nei cicli speciali via blockingPrepPhaseIds', () => {
+    const completedWorkPeriods = [
+      {
+        start: '2026-12-10T09:00:00.000Z',
+        end: '2026-12-10T09:20:00.000Z',
+        operatorId: 'op-mag-2',
+      },
+    ];
+    const cpDepartments: Department[] = [
+      { id: 'CP', code: 'CP', name: 'Connessioni Piccole', macroAreas: ['PRODUZIONE'], dependsOnPreparation: true },
+    ];
+
+    const templates: WorkPhaseTemplate[] = [
+      {
+        id: 'tpl-treccia',
+        name: 'Taglio Treccia',
+        description: 'Treccia',
+        type: 'preparation',
+        departmentCodes: ['MAG'],
+        isIndependent: false, // Default Blocca Prod.
+        tracksTime: true,
+      },
+      {
+        id: 'tpl-tubi',
+        name: 'Preparazione Tubi',
+        description: 'Tubi',
+        type: 'preparation',
+        departmentCodes: ['MAG'],
+        isIndependent: false, // Default Blocca Prod.
+        tracksTime: true,
+      },
+      {
+        id: 'tpl-guaina',
+        name: 'Taglio Guaina',
+        description: 'Guaina',
+        type: 'preparation',
+        departmentCodes: ['MAG'],
+        isIndependent: true, // Default template: Non blocca Prod.
+        tracksTime: true,
+      },
+      {
+        id: 'tpl-prod',
+        name: 'Crimpatura',
+        description: 'Produzione CP',
+        type: 'production',
+        departmentCodes: ['CP'],
+        isIndependent: false,
+        tracksTime: true,
+      },
+    ];
+
+    const normalCycle: WorkCycle = {
+      id: 'cyc-normale',
+      name: 'Ciclo Normale',
+      description: 'Default template per Guaina',
+      phaseTemplateIds: ['tpl-treccia', 'tpl-tubi', 'tpl-guaina', 'tpl-prod'],
+      phaseWeights: [1, 1, 1, 7],
+    };
+
+    const specialCycleByName: WorkCycle = {
+      id: 'cyc-speciale-tubo-guaina-tubo',
+      name: 'Ciclo Speciale Tubo+Guaina+Tubo',
+      description: 'Forza Taglio Guaina bloccante',
+      phaseTemplateIds: ['tpl-treccia', 'tpl-tubi', 'tpl-guaina', 'tpl-prod'],
+      phaseWeights: [1, 1, 1, 7],
+      blockingPrepPhaseIds: ['Taglio Guaina'],
+    };
+
+    const priorityCycle: WorkCycle = {
+      ...specialCycleByName,
+      id: 'cyc-precedenza',
+      blockingPrepPhaseIds: ['tpl-guaina'],
+      nonBlockingPrepPhaseIds: ['tpl-guaina'],
+    };
+
+    // 1. Verifica risoluzione bidirezionale pura + priorità blocking > nonBlocking > default
+    expect(isPhaseEffectivelyNonBlocking(templates[2], normalCycle, phaseTypes)).toBe(true);
+    expect(isPhaseEffectivelyNonBlocking(templates[2], specialCycleByName, phaseTypes)).toBe(false);
+    expect(isPhaseEffectivelyNonBlocking(templates[2], priorityCycle, phaseTypes)).toBe(false);
+
+    // 2. Ciclo normale: completate Treccia + Tubi -> Produzione pronta anche con Guaina aperta
+    const normalPhases = buildInitialJobPhasesFromMaster({
+      cycle: normalCycle,
+      phaseTemplates: templates,
+      departmentCode: 'CP',
+      departments: cpDepartments,
+      phaseTypes,
+    });
+    expect(normalPhases.find((p) => p.id === 'tpl-guaina')?.isIndependent).toBe(true);
+    const normalAfter2 = updatePhasesMaterialReadiness(
+      normalPhases.map((p) =>
+        p.id === 'tpl-treccia' || p.id === 'tpl-tubi' ? { ...p, status: 'completed' } : p
+      ),
+      { dependsOnPreparation: true, phaseTypes }
+    );
+    expect(normalAfter2.find((p) => p.id === 'tpl-prod')?.materialReady).toBe(true);
+
+    // 3. Ciclo speciale con blockingPrepPhaseIds: ['Taglio Guaina'] -> Guaina diventa isIndependent=false
+    const specialPhases = buildInitialJobPhasesFromMaster({
+      cycle: specialCycleByName,
+      phaseTemplates: templates,
+      departmentCode: 'CP',
+      departments: cpDepartments,
+      phaseTypes,
+    });
+    expect(specialPhases.find((p) => p.id === 'tpl-guaina')?.isIndependent).toBe(false);
+
+    const specialAfter2 = updatePhasesMaterialReadiness(
+      specialPhases.map((p) =>
+        p.id === 'tpl-treccia' || p.id === 'tpl-tubi' ? { ...p, status: 'completed' } : p
+      ),
+      { dependsOnPreparation: true, phaseTypes }
+    );
+    expect(specialAfter2.find((p) => p.id === 'tpl-prod')?.materialReady).toBe(false); // resta Attesa MAG
+
+    const specialAfter3 = updatePhasesMaterialReadiness(
+      specialAfter2.map((p) => (p.id === 'tpl-guaina' ? { ...p, status: 'completed' } : p)),
+      { dependsOnPreparation: true, phaseTypes }
+    );
+    expect(specialAfter3.find((p) => p.id === 'tpl-prod')?.materialReady).toBe(true); // ora sblocca Produzione
+
+    // 4. Riallineamento commessa aperta (computeJobPhasesTemplateSync) su ciclo speciale senza toccare fasi completate
+    const openJobToRealign = makeJob({
+      id: 'job-special-realign',
+      ordinePF: '1150/PF',
+      department: 'CP',
+      workCycleId: 'cyc-speciale-tubo-guaina-tubo',
+      status: 'IN_PREPARAZIONE',
+      phases: [
+        makePhase({
+          id: 'tpl-treccia',
+          name: 'Taglio Treccia',
+          type: 'preparation',
+          sequence: 1,
+          status: 'completed',
+          isIndependent: false,
+          materialReady: true,
+          departmentCodes: ['MAG'],
+          workPeriods: completedWorkPeriods,
+        }),
+        makePhase({
+          id: 'tpl-tubi',
+          name: 'Preparazione Tubi',
+          type: 'preparation',
+          sequence: 2,
+          status: 'completed',
+          isIndependent: false,
+          materialReady: true,
+          departmentCodes: ['MAG'],
+        }),
+        makePhase({
+          id: 'tpl-guaina',
+          name: 'Taglio Guaina',
+          type: 'preparation',
+          sequence: 3,
+          status: 'pending',
+          isIndependent: true, // prima seguiva il default non bloccante
+          materialReady: true,
+          departmentCodes: ['MAG'],
+        }),
+        makePhase({
+          id: 'tpl-prod',
+          name: 'Crimpatura',
+          type: 'production',
+          sequence: 4,
+          status: 'pending',
+          isIndependent: false,
+          materialReady: true, // risultava Pronta Prod.
+          departmentCodes: ['CP'],
+        }),
+      ],
+    });
+
+    const syncRes = computeJobPhasesTemplateSync(
+      openJobToRealign,
+      templates,
+      phaseTypes,
+      true,
+      [normalCycle, specialCycleByName]
+    );
+    expect(syncRes.changed).toBe(true);
+    expect(syncRes.changedFields).toContain('isIndependent');
+    expect(syncRes.changedFields).toContain('materialReady');
+    expect(syncRes.prevBadgeHint).toBe('Pronta Prod.');
+    expect(syncRes.nextBadgeHint).toBe('Attesa MAG');
+    expect(syncRes.updatedPhases[0].status).toBe('completed');
+    expect(syncRes.updatedPhases[0].workPeriods).toEqual(completedWorkPeriods);
+    expect(syncRes.updatedPhases[2].isIndependent).toBe(false);
+    expect(syncRes.updatedPhases[3].materialReady).toBe(false);
+
+    // 5. Anche computeArticleCycleSyncForJob rispetta blockingPrepPhaseIds
+    const articleSync = computeArticleCycleSyncForJob({
+      job: openJobToRealign,
+      article: {
+        id: 'ART-SPEC',
+        code: 'ART-SPEC',
+        workCycleId: 'cyc-speciale-tubo-guaina-tubo',
+        defaultDepartmentCode: 'CP',
+      },
+      workCycles: [normalCycle, specialCycleByName],
+      phaseTemplates: templates,
+      departments: cpDepartments,
+      phaseTypes,
+    });
+    expect(articleSync.phases[0].workPeriods).toEqual(completedWorkPeriods);
+    expect(articleSync.phases[2].isIndependent).toBe(false);
+    expect(articleSync.phases[3].materialReady).toBe(false);
   });
 });
 

@@ -13,7 +13,7 @@ import { type WorkCycle, type WorkPhaseTemplate } from '@/types';
 import { getWorkCycles, saveWorkCycle, deleteWorkCycle, getWorkPhaseTemplates, deleteSelectedWorkCycles } from './actions';
 import { getGlobalSettings } from '@/lib/settings-actions';
 import { DEFAULT_GLOBAL_SETTINGS, type GlobalSettings } from '@/lib/settings-types';
-import { isPreparationPhase } from '@/lib/phase-utils';
+import { isPreparationPhase, resolveCyclePrepOverrideMode, type CyclePrepOverrideMode } from '@/lib/phase-utils';
 
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -37,13 +37,14 @@ const workCycleSchema = z.object({
   description: z.string().min(10, 'La descrizione è obbligatoria.'),
   phaseTemplateIds: z.array(z.string()).min(1, 'Selezionare almeno una fase di lavorazione.'),
   phaseWeights: z.array(z.number()).min(1),
+  blockingPrepPhaseIds: z.array(z.string()).default([]).optional(),
   nonBlockingPrepPhaseIds: z.array(z.string()).default([]).optional(),
 });
 
 type WorkCycleFormValues = z.infer<typeof workCycleSchema>;
 type SelectedCyclePhaseItem = WorkPhaseTemplate & {
   theoreticalWeight: number;
-  nonBlockingInCycle: boolean;
+  overrideMode: CyclePrepOverrideMode;
 };
 
 function WorkCycleManagementContent() {
@@ -74,6 +75,7 @@ function WorkCycleManagementContent() {
       description: "",
       phaseTemplateIds: [],
       phaseWeights: [],
+      blockingPrepPhaseIds: [],
       nonBlockingPrepPhaseIds: [],
     },
   });
@@ -95,9 +97,15 @@ function WorkCycleManagementContent() {
     form.setValue('phaseTemplateIds', selectedPhases.map(p => p.id));
     form.setValue('phaseWeights', selectedPhases.map(p => p.theoreticalWeight || 1));
     form.setValue(
+      'blockingPrepPhaseIds',
+      selectedPhases
+        .filter(p => p.overrideMode === 'blocking' && isPreparationPhase(p.type, activePhaseTypes))
+        .map(p => p.id)
+    );
+    form.setValue(
       'nonBlockingPrepPhaseIds',
       selectedPhases
-        .filter(p => p.nonBlockingInCycle && isPreparationPhase(p.type, activePhaseTypes))
+        .filter(p => p.overrideMode === 'non_blocking' && isPreparationPhase(p.type, activePhaseTypes))
         .map(p => p.id)
     );
   }, [selectedPhases, form, activePhaseTypes]);
@@ -106,15 +114,13 @@ function WorkCycleManagementContent() {
   const handleOpenDialog = (cycle: WorkCycle | null = null) => {
     setEditingCycle(cycle);
     if (cycle && cycle.phaseTemplateIds) {
-      const nonBlockingSet = new Set(cycle.nonBlockingPrepPhaseIds || []);
       const cyclePhases = cycle.phaseTemplateIds.map((id, idx) => {
           const template = phaseTemplates.find(p => p.id === id);
           if (!template) return null;
           return {
             ...template,
             theoreticalWeight: cycle.phaseWeights?.[idx] || 1,
-            nonBlockingInCycle:
-              isPreparationPhase(template.type, activePhaseTypes) && nonBlockingSet.has(id),
+            overrideMode: resolveCyclePrepOverrideMode(template, cycle, activePhaseTypes),
           };
       }).filter(Boolean) as SelectedCyclePhaseItem[];
       
@@ -126,6 +132,7 @@ function WorkCycleManagementContent() {
         description: cycle.description,
         phaseTemplateIds: cycle.phaseTemplateIds,
         phaseWeights: cycle.phaseWeights || cycle.phaseTemplateIds.map(() => 1),
+        blockingPrepPhaseIds: cycle.blockingPrepPhaseIds || [],
         nonBlockingPrepPhaseIds: cycle.nonBlockingPrepPhaseIds || [],
       });
     } else {
@@ -137,6 +144,7 @@ function WorkCycleManagementContent() {
         description: "",
         phaseTemplateIds: [],
         phaseWeights: [],
+        blockingPrepPhaseIds: [],
         nonBlockingPrepPhaseIds: [],
       });
     }
@@ -156,6 +164,7 @@ function WorkCycleManagementContent() {
     formData.append('description', values.description);
     values.phaseTemplateIds.forEach(id => formData.append('phaseTemplateIds', id));
     values.phaseWeights?.forEach(w => formData.append('phaseWeights', String(w)));
+    values.blockingPrepPhaseIds?.forEach(id => formData.append('blockingPrepPhaseIds', id));
     values.nonBlockingPrepPhaseIds?.forEach(id => formData.append('nonBlockingPrepPhaseIds', id));
 
     setIsPending(true);
@@ -214,7 +223,7 @@ function WorkCycleManagementContent() {
   // --- New handlers for two-column picker ---
   const addPhaseToCycle = (phase: WorkPhaseTemplate) => {
     setAvailablePhases(prev => prev.filter(p => p.id !== phase.id));
-    setSelectedPhases(prev => [...prev, { ...phase, theoreticalWeight: 1, nonBlockingInCycle: false }]);
+    setSelectedPhases(prev => [...prev, { ...phase, theoreticalWeight: 1, overrideMode: 'default' }]);
   };
 
   const removePhaseFromCycle = (phase: WorkPhaseTemplate) => {
@@ -230,11 +239,19 @@ function WorkCycleManagementContent() {
     });
   };
 
-  const togglePhaseNonBlockingInCycle = (index: number, nonBlocking: boolean) => {
+  const cyclePrepOverrideMode = (index: number) => {
     setSelectedPhases(prev => {
       const next = [...prev];
-      if (!next[index]) return prev;
-      next[index] = { ...next[index], nonBlockingInCycle: nonBlocking };
+      const item = next[index];
+      if (!item) return prev;
+      const defaultIsNonBlocking = Boolean(item.isIndependent);
+      const nextMode: CyclePrepOverrideMode =
+        item.overrideMode !== 'default'
+          ? 'default'
+          : defaultIsNonBlocking
+            ? 'blocking'
+            : 'non_blocking';
+      next[index] = { ...item, overrideMode: nextMode };
       return next;
     });
   };
@@ -359,9 +376,14 @@ function WorkCycleManagementContent() {
                           <TableCell>
                             <div className="flex items-center gap-1.5 flex-wrap">
                               <Badge variant="secondary">{cycle.phaseTemplateIds.length}</Badge>
+                              {(cycle.blockingPrepPhaseIds?.length ?? 0) > 0 && (
+                                <Badge variant="outline" className="text-[10px] border-purple-500/40 text-purple-600 dark:text-purple-300">
+                                  {cycle.blockingPrepPhaseIds!.length} blocca prod.
+                                </Badge>
+                              )}
                               {(cycle.nonBlockingPrepPhaseIds?.length ?? 0) > 0 && (
                                 <Badge variant="outline" className="text-[10px] border-amber-500/40 text-amber-600 dark:text-amber-300">
-                                  {cycle.nonBlockingPrepPhaseIds!.length} prep. posticipabile
+                                  {cycle.nonBlockingPrepPhaseIds!.length} posticipabile
                                 </Badge>
                               )}
                             </div>
@@ -477,7 +499,8 @@ function WorkCycleManagementContent() {
                                <div className="border border-slate-800 bg-slate-900/50 rounded-xl p-3 space-y-2 min-h-[350px] max-h-[500px] overflow-y-auto custom-scrollbar">
                                    {selectedPhases.map((phase, index) => {
                                        const isPrepPhase = isPreparationPhase(phase.type, activePhaseTypes);
-                                       const templateAlreadyNonBlocking = Boolean(phase.isIndependent);
+                                       const defaultLabel = phase.isIndependent ? 'Non blocca Prod.' : 'Blocca Prod.';
+                                       const isOverrideActive = phase.overrideMode !== 'default';
                                        return (
                                        <div key={`${phase.id}-${index}`} className="flex flex-col gap-2 p-3 bg-slate-900 border border-slate-800 rounded-lg hover:shadow-lg hover:shadow-black/20 transition-all">
                                            <div className="flex items-center justify-between gap-3">
@@ -521,31 +544,34 @@ function WorkCycleManagementContent() {
 
                                            {isPrepPhase && (
                                              <div className="flex items-center justify-between gap-2 pl-11 pt-1 border-t border-slate-800/60">
-                                               {templateAlreadyNonBlocking ? (
-                                                 <Badge variant="outline" className="text-[10px] border-amber-500/40 text-amber-400">
-                                                   Già non bloccante (impostato su Fase)
-                                                 </Badge>
-                                               ) : (
-                                                 <>
-                                                   <button
-                                                     type="button"
-                                                     onClick={() => togglePhaseNonBlockingInCycle(index, !phase.nonBlockingInCycle)}
-                                                     className={cn(
-                                                       "text-[11px] font-medium px-2 py-0.5 rounded border transition-colors text-left",
-                                                       phase.nonBlockingInCycle
-                                                         ? "bg-amber-500/15 border-amber-500/40 text-amber-300"
-                                                         : "bg-slate-950/60 border-slate-800 text-slate-400 hover:text-slate-200"
-                                                     )}
-                                                   >
-                                                     Tagliabile dopo (No blocco Prod.)
-                                                   </button>
-                                                   <Switch
-                                                     checked={Boolean(phase.nonBlockingInCycle)}
-                                                     onCheckedChange={(c) => togglePhaseNonBlockingInCycle(index, Boolean(c))}
-                                                     aria-label={`Tagliabile dopo (No blocco Prod.) per ${phase.name}`}
-                                                   />
-                                                 </>
-                                               )}
+                                               <button
+                                                 type="button"
+                                                 onClick={() => cyclePrepOverrideMode(index)}
+                                                 title={
+                                                   phase.isIndependent
+                                                     ? 'Clicca per alternare tra Default (Non blocca Prod.) e Forza: Blocca Prod.'
+                                                     : 'Clicca per alternare tra Default (Blocca Prod.) ed Eccezione: Tagliabile dopo'
+                                                 }
+                                                 className={cn(
+                                                   "text-[11px] font-medium px-2.5 py-0.5 rounded border transition-colors text-left cursor-pointer",
+                                                   phase.overrideMode === 'blocking'
+                                                     ? "bg-purple-500/20 border-purple-500/50 text-purple-200 font-semibold"
+                                                     : phase.overrideMode === 'non_blocking'
+                                                       ? "bg-amber-500/15 border-amber-500/50 text-amber-300 font-semibold"
+                                                       : "bg-slate-950/60 border-slate-700 text-slate-300 hover:border-slate-500"
+                                                 )}
+                                               >
+                                                 {phase.overrideMode === 'blocking'
+                                                   ? 'Forza: Blocca Prod.'
+                                                   : phase.overrideMode === 'non_blocking'
+                                                     ? 'Eccezione: Tagliabile dopo'
+                                                     : `Default (${defaultLabel})`}
+                                               </button>
+                                               <Switch
+                                                 checked={isOverrideActive}
+                                                 onCheckedChange={() => cyclePrepOverrideMode(index)}
+                                                 aria-label={`Override ciclo per ${phase.name}`}
+                                               />
                                              </div>
                                            )}
                                        </div>
