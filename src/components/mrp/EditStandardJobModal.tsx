@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, useTransition } from 'react';
+import React, { useState, useEffect } from 'react';
 import { 
   Dialog, DialogContent, DialogDescription, DialogHeader, 
   DialogTitle, DialogFooter 
@@ -32,13 +32,15 @@ interface EditStandardJobModalProps {
   workCycles: WorkCycle[];
   departments: Department[];
   articles?: any[];
-  onJobUpdated?: (updatedJob: JobOrder) => void;
+  onJobUpdated?: (
+    updatedJob: JobOrder,
+    meta?: { phase?: 'optimistic' | 'confirmed' | 'rollback'; replacedJobId?: string }
+  ) => void;
 }
 
 export function EditStandardJobModal({ isOpen, onClose, job, workCycles, departments, onJobUpdated }: EditStandardJobModalProps) {
   const { toast } = useToast();
   const router = useRouter();
-  const [isPending, startTransition] = useTransition();
   const [loading, setLoading] = useState(false);
   
   // Form State
@@ -127,7 +129,7 @@ export function EditStandardJobModal({ isOpen, onClose, job, workCycles, departm
 
     // Applicazione Optimistic UI Update immediata
     if (onJobUpdated) {
-      onJobUpdated(optimisticJob);
+      onJobUpdated(optimisticJob, { phase: 'optimistic' });
     }
 
     setLoading(true);
@@ -145,32 +147,33 @@ export function EditStandardJobModal({ isOpen, onClose, job, workCycles, departm
       });
 
       if (res.success) {
-        toast({ title: "Successo", description: res.message });
         if (onJobUpdated) {
           const serverFields = ((res as any).updatedFields || {}) as Partial<JobOrder>;
+          const manualWeekCleared = deliveryChanged || serverFields.isManualWeekOverride === false;
           const updatedJob: JobOrder = {
             ...optimisticJob,
             ...serverFields,
-            ...(deliveryChanged ? { assignedDate: undefined, isManualWeekOverride: false } : {}),
+            ...(manualWeekCleared ? { assignedDate: undefined, isManualWeekOverride: false } : {}),
             id: (res as any).newJobId || job.id
           };
-          onJobUpdated(updatedJob);
+          onJobUpdated(updatedJob, { phase: 'confirmed', replacedJobId: job.id });
         }
-        startTransition(() => {
-          onClose();
+        onClose();
+        toast({ title: "Successo", description: res.message });
+        if (!onJobUpdated) {
           router.refresh();
-        });
+        }
       } else {
         // FASE 43: Rollback UI Ottimistica in caso di reale fallimento server-side
         if (onJobUpdated) {
-          onJobUpdated(previousJob);
+          onJobUpdated(previousJob, { phase: 'rollback', replacedJobId: job.id });
         }
         toast({ variant: "destructive", title: "Errore", description: res.message || "Impossibile aggiornare la commessa." });
       }
     } catch (err) {
       // FASE 43: Rollback UI Ottimistica in caso di eccezione
       if (onJobUpdated) {
-        onJobUpdated(previousJob);
+        onJobUpdated(previousJob, { phase: 'rollback', replacedJobId: job.id });
       }
       toast({ variant: "destructive", title: "Errore", description: err instanceof Error ? err.message : "Impossibile aggiornare la commessa." });
     } finally {

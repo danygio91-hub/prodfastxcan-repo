@@ -253,6 +253,14 @@ import { db } from '@/lib/firebase';
 import { getJobDisplayStatus, getDerivedJobStatus, rollbackLastCompletedPhase, type JobDisplayStatus } from '@/lib/job-status';
 import { resolveJobWeekAndYear } from '@/lib/job-week-utils';
 import {
+  DEFAULT_JOB_MUTATION_SHIELD_TTL_MS,
+  createPendingJobMutationEntry,
+  isAlreadyInProductionErrorMessage,
+  mergeIncomingJobsWithPendingMutations,
+  shouldAcceptAsyncFetch,
+  type PendingJobMutationEntry,
+} from '@/lib/jobs-state-sync-utils';
+import {
   DEFAULT_MRP_SYNC_META,
   normalizeMrpSyncMeta,
   evaluateMrpSyncDiff,
@@ -1379,6 +1387,7 @@ interface JobTableRowProps {
   isDownloadingPdf: boolean;
   isPreviewingOdl: boolean;
   isResyncingBom: boolean;
+  isStartingProduction?: boolean;
   weekOptions: WeekOption[];
   getJobMRPStatus: (job: JobOrder) => JobMRPSummary;
   onToggleSelect: (jobId: string, checked: boolean) => void;
@@ -1415,6 +1424,7 @@ const JobTableRow = React.memo(function JobTableRow({
   isDownloadingPdf,
   isPreviewingOdl,
   isResyncingBom,
+  isStartingProduction = false,
   weekOptions,
   getJobMRPStatus,
   onToggleSelect,
@@ -2106,24 +2116,30 @@ const JobTableRow = React.memo(function JobTableRow({
                     variant="ghost"
                     size="icon"
                     onClick={() => onStartProduction(job)}
-                    disabled={isStartBlocked}
+                    disabled={isStartBlocked || isStartingProduction}
                     className={cn(
                       "h-7 w-7 text-emerald-600 hover:text-emerald-700 hover:bg-emerald-500/10 cursor-pointer",
-                      isStartBlocked && "opacity-30 cursor-not-allowed"
+                      (isStartBlocked || isStartingProduction) && "opacity-30 cursor-not-allowed"
                     )}
                   >
-                    <Play className="h-3.5 w-3.5" />
+                    {isStartingProduction ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Play className="h-3.5 w-3.5" />
+                    )}
                   </Button>
                 </span>
               </TooltipTrigger>
               <TooltipContent>
-                {isDeliveryDateMissing && !hasWorkCycle
-                  ? "Inserire Data di Consegna e ciclo di lavorazione per avviare"
-                  : isDeliveryDateMissing
-                    ? "Inserire Data di Consegna per avviare"
-                    : !hasWorkCycle
-                      ? "Nessun ciclo di lavorazione presente"
-                      : "Avvia ODL in Produzione"}
+                {isStartingProduction
+                  ? "Avvio commessa in corso..."
+                  : isDeliveryDateMissing && !hasWorkCycle
+                    ? "Inserire Data di Consegna e ciclo di lavorazione per avviare"
+                    : isDeliveryDateMissing
+                      ? "Inserire Data di Consegna per avviare"
+                      : !hasWorkCycle
+                        ? "Nessun ciclo di lavorazione presente"
+                        : "Avvia ODL in Produzione"}
               </TooltipContent>
             </Tooltip>
           )}
@@ -2432,17 +2448,94 @@ export default function ProgrammazioneClientPage({
     setIsEditStandardModalOpen(true);
   }, []);
 
-  const handleJobUpdated = useCallback((updatedJob: JobOrder) => {
-    const oldId = jobToEdit?.id;
-    optimisticPatchesRef.current.set(updatedJob.id, {
-      patch: updatedJob,
-      expiresAt: Date.now() + 20000,
-    });
-    setJobs((prev) =>
-      prev.map((j) => (j.id === oldId || j.id === updatedJob.id ? { ...j, ...updatedJob } : j))
+  // FASE 85 & FASE 135: Scudo anti-effetto elastico / anti-race basato su updatedAt e fetchSeqRef
+  const pendingMutationsRef = useRef<Map<string, PendingJobMutationEntry>>(new Map());
+  const jobsRef = useRef<JobOrder[]>(jobs);
+  jobsRef.current = jobs;
+  const fetchSeqRef = useRef<number>(0);
+  const prevInitialJobsRef = useRef<JobOrder[] | null>(initialJobs);
+  const startingJobIdsRef = useRef<Set<string>>(new Set());
+  const [startingJobIds, setStartingJobIds] = useState<string[]>([]);
+
+  const recordPendingJobMutation = useCallback(
+    (params: {
+      jobId: string;
+      patch: Partial<JobOrder>;
+      prevJob?: Partial<JobOrder> | null;
+      replacedJobId?: string;
+      serverUpdatedAt?: unknown;
+      deleted?: boolean;
+      created?: boolean;
+    }) => {
+      const existing = pendingMutationsRef.current.get(params.jobId);
+      const entry = createPendingJobMutationEntry({
+        ...params,
+        existingEntry: existing,
+        ttlMs: DEFAULT_JOB_MUTATION_SHIELD_TTL_MS,
+      });
+      pendingMutationsRef.current.set(params.jobId, entry);
+      if (params.replacedJobId && params.replacedJobId !== params.jobId) {
+        pendingMutationsRef.current.delete(params.replacedJobId);
+      }
+    },
+    []
+  );
+
+  const reconcileIncomingJobs = useCallback((incomingJobs: JobOrder[]): JobOrder[] => {
+    const { mergedJobs, remainingMutations } = mergeIncomingJobsWithPendingMutations(
+      incomingJobs,
+      jobsRef.current,
+      pendingMutationsRef.current
     );
-    acknowledgeLocalMutation('jobsBom', 'local:handleJobUpdated');
-  }, [jobToEdit, acknowledgeLocalMutation]);
+    pendingMutationsRef.current = remainingMutations;
+    return mergedJobs;
+  }, []);
+
+  const handleJobUpdated = useCallback(
+    (
+      updatedJob: JobOrder,
+      meta?: { phase?: 'optimistic' | 'confirmed' | 'rollback'; replacedJobId?: string }
+    ) => {
+      const oldId = meta?.replacedJobId || jobToEdit?.id;
+      const matchId = oldId || updatedJob.id;
+      const prevJob = jobsRef.current.find((j) => j.id === matchId || j.id === updatedJob.id);
+
+      if (meta?.phase === 'rollback') {
+        pendingMutationsRef.current.delete(updatedJob.id);
+        if (oldId && oldId !== updatedJob.id) {
+          pendingMutationsRef.current.delete(oldId);
+        }
+        setJobs((prev) =>
+          prev.map((j) => (j.id === oldId || j.id === updatedJob.id ? { ...j, ...updatedJob } : j))
+        );
+        return;
+      }
+
+      const isRename = Boolean(oldId && oldId !== updatedJob.id);
+      recordPendingJobMutation({
+        jobId: updatedJob.id,
+        patch: updatedJob,
+        prevJob: prevJob || jobToEdit || null,
+        ...(isRename ? { replacedJobId: oldId } : {}),
+        ...(meta?.phase === 'confirmed' ? { serverUpdatedAt: updatedJob.updatedAt } : {}),
+      });
+
+      setJobs((prev) =>
+        prev.map((j) => (j.id === oldId || j.id === updatedJob.id ? { ...j, ...updatedJob } : j))
+      );
+
+      if (isRename && oldId) {
+        setSelectedJobIds((prev) =>
+          prev.includes(oldId) ? prev.map((id) => (id === oldId ? updatedJob.id : id)) : prev
+        );
+      }
+
+      if (meta?.phase !== 'optimistic') {
+        acknowledgeLocalMutation('jobsBom', 'local:handleJobUpdated');
+      }
+    },
+    [jobToEdit, acknowledgeLocalMutation, recordPendingJobMutation]
+  );
 
   // FASE 83: Modale di Split Commessa (Produzione Parziale)
   const [isSplitModalOpen, setIsSplitModalOpen] = useState(false);
@@ -2471,24 +2564,6 @@ export default function ProgrammazioneClientPage({
     setIsQuickEditDrawerOpen(true);
   }, []);
 
-  // FASE 85: Scudo anti-effetto elastico (Optimistic Patch Shield) e mutateJobs stile SWR
-  const optimisticPatchesRef = useRef<Map<string, { patch: Partial<JobOrder>; expiresAt: number }>>(new Map());
-
-  const applyOptimisticShield = useCallback((incomingJobs: JobOrder[]): JobOrder[] => {
-    const nowMs = Date.now();
-    for (const [id, entry] of optimisticPatchesRef.current.entries()) {
-      if (entry.expiresAt <= nowMs) {
-        optimisticPatchesRef.current.delete(id);
-      }
-    }
-    if (optimisticPatchesRef.current.size === 0) return incomingJobs;
-    return incomingJobs.map((j) => {
-      const shielded = optimisticPatchesRef.current.get(j.id);
-      if (!shielded) return j;
-      return { ...j, ...shielded.patch };
-    });
-  }, []);
-
   // FASE 87 & FASE 91: Configurazione SWR resiliente per Programmazione (keepPreviousData: true, revalidateOnFocus: false)
   const swrRetryConfig = PROGRAMMAZIONE_SWR_CONFIG;
   const isRefreshingJobsRef = useRef(false);
@@ -2500,6 +2575,7 @@ export default function ProgrammazioneClientPage({
     if (isRefreshingJobsRef.current) return;
     if (!force && nowMs - lastJobsRefreshAtRef.current < dedupeMs) return;
 
+    const reqSeq = ++fetchSeqRef.current;
     isRefreshingJobsRef.current = true;
     try {
       const { ok, data } = await withSilentNetworkRetry(
@@ -2512,10 +2588,11 @@ export default function ProgrammazioneClientPage({
         null as [JobOrder[], string] | null,
         swrRetryConfig
       );
+      if (!shouldAcceptAsyncFetch(reqSeq, fetchSeqRef.current)) return;
       if (ok && data) {
         const [freshJobs, freshNextOdl] = data;
         if (Array.isArray(freshJobs)) {
-          setJobs(applyOptimisticShield(freshJobs));
+          setJobs(reconcileIncomingJobs(freshJobs));
           lastJobsRefreshAtRef.current = Date.now();
         }
         if (freshNextOdl) {
@@ -2528,23 +2605,41 @@ export default function ProgrammazioneClientPage({
     } finally {
       isRefreshingJobsRef.current = false;
     }
-  }, [applyOptimisticShield, swrRetryConfig]);
+  }, [reconcileIncomingJobs, swrRetryConfig]);
 
   const mutateJobs = useCallback(
     (
       updater: (currentJobs: JobOrder[]) => JobOrder[],
-      options: { revalidate?: boolean; patchedJobId?: string; patch?: Partial<JobOrder>; clearPatchId?: string } = {
+      options: {
+        revalidate?: boolean;
+        patchedJobId?: string;
+        patch?: Partial<JobOrder>;
+        clearPatchId?: string;
+        prevJob?: Partial<JobOrder> | null;
+        replacedJobId?: string;
+        serverUpdatedAt?: unknown;
+        deleted?: boolean;
+        created?: boolean;
+      } = {
         revalidate: false,
       }
     ) => {
       if (options.clearPatchId) {
-        optimisticPatchesRef.current.delete(options.clearPatchId);
+        pendingMutationsRef.current.delete(options.clearPatchId);
       }
-      if (options.patchedJobId && options.patch) {
-        const existing = optimisticPatchesRef.current.get(options.patchedJobId)?.patch || {};
-        optimisticPatchesRef.current.set(options.patchedJobId, {
-          patch: { ...existing, ...options.patch },
-          expiresAt: Date.now() + 20000,
+      if (options.patchedJobId && (options.patch || options.deleted)) {
+        const prevSnapshot =
+          options.prevJob !== undefined
+            ? options.prevJob
+            : jobsRef.current.find((j) => j.id === options.patchedJobId) || null;
+        recordPendingJobMutation({
+          jobId: options.patchedJobId,
+          patch: options.patch || {},
+          prevJob: prevSnapshot,
+          replacedJobId: options.replacedJobId,
+          serverUpdatedAt: options.serverUpdatedAt,
+          deleted: options.deleted,
+          created: options.created,
         });
       }
       setJobs((currentJobs) => updater(currentJobs));
@@ -2552,7 +2647,7 @@ export default function ProgrammazioneClientPage({
         void refreshJobsFromServer();
       }
     },
-    [refreshJobsFromServer]
+    [refreshJobsFromServer, recordPendingJobMutation]
   );
 
   // FASE 93: Gestione Note Rapide Commesse con Optimistic UI (mutateJobs)
@@ -2641,13 +2736,19 @@ export default function ProgrammazioneClientPage({
   const [jobToConfirmOdl, setJobToConfirmOdl] = useState<JobOrder | null>(null);
 
   const handleJobSplitSuccess = useCallback((updatedOriginalJob: JobOrder, childJob: JobOrder) => {
-    optimisticPatchesRef.current.set(updatedOriginalJob.id, {
+    const prevOrig = jobsRef.current.find((j) => j.id === updatedOriginalJob.id) || null;
+    recordPendingJobMutation({
+      jobId: updatedOriginalJob.id,
       patch: updatedOriginalJob,
-      expiresAt: Date.now() + 20000,
+      prevJob: prevOrig,
+      serverUpdatedAt: updatedOriginalJob.updatedAt,
     });
-    optimisticPatchesRef.current.set(childJob.id, {
+    recordPendingJobMutation({
+      jobId: childJob.id,
       patch: childJob,
-      expiresAt: Date.now() + 20000,
+      prevJob: null,
+      serverUpdatedAt: childJob.updatedAt,
+      created: true,
     });
     mutateJobs((prev) => {
       const next: JobOrder[] = [];
@@ -2668,7 +2769,7 @@ export default function ProgrammazioneClientPage({
     }, { revalidate: false });
     acknowledgeLocalMutation('jobsBom', 'local:splitJobOrder');
     setMrpCacheVersion((v) => v + 1);
-  }, [mutateJobs, acknowledgeLocalMutation]);
+  }, [mutateJobs, acknowledgeLocalMutation, recordPendingJobMutation]);
 
   const handleArticleUpdated = useCallback((updatedArticle: Article) => {
     // 1. Aggiorna cache locale degli articoli e SWR cache rapida
@@ -2755,10 +2856,10 @@ export default function ProgrammazioneClientPage({
             ...( { expectedHours: syncResult.expectedHours } as any ),
           };
 
-          const existingShield = optimisticPatchesRef.current.get(j.id)?.patch || {};
-          optimisticPatchesRef.current.set(j.id, {
-            patch: { ...existingShield, ...patch },
-            expiresAt: Date.now() + 20000,
+          recordPendingJobMutation({
+            jobId: j.id,
+            patch,
+            prevJob: j,
           });
 
           return {
@@ -2771,7 +2872,7 @@ export default function ProgrammazioneClientPage({
 
     acknowledgeLocalMutation('jobsBom', 'local:handleArticleUpdated');
     setMrpCacheVersion((v) => v + 1);
-  }, [workCycles, phaseTemplates, globalSettings, mutateJobs, acknowledgeLocalMutation]);
+  }, [workCycles, phaseTemplates, globalSettings, mutateJobs, acknowledgeLocalMutation, recordPendingJobMutation]);
 
   // FASE 45: Modale di Gestione Conto Lavoro (C.to Lavoro)
   const [isContoLavoroModalOpen, setIsContoLavoroModalOpen] = useState(false);
@@ -2851,6 +2952,14 @@ export default function ProgrammazioneClientPage({
     try {
       const res = await muteMaterialOnJob(jobId, cleanCode);
       if (res.success) {
+        const target = jobsRef.current.find((j) => j.id === jobId);
+        if (target) {
+          recordPendingJobMutation({
+            jobId,
+            patch: { mutedMaterials: target.mutedMaterials },
+            prevJob: target,
+          });
+        }
         acknowledgeLocalMutation('jobsBom', 'local:muteMaterialOnJob');
         toast({
           title: "Allarme silenziato",
@@ -2910,6 +3019,14 @@ export default function ProgrammazioneClientPage({
     try {
       const res = await unmuteMaterialOnJob(jobId, cleanCode);
       if (res.success) {
+        const target = jobsRef.current.find((j) => j.id === jobId);
+        if (target) {
+          recordPendingJobMutation({
+            jobId,
+            patch: { mutedMaterials: target.mutedMaterials },
+            prevJob: target,
+          });
+        }
         acknowledgeLocalMutation('jobsBom', 'local:unmuteMaterialOnJob');
         toast({
           title: "Allarme riattivato",
@@ -3445,6 +3562,7 @@ export default function ProgrammazioneClientPage({
 
   // Refresh Commesse, Articoli e controllo Version Token MRP (Lazy-Aware)
   const handleRefresh = async () => {
+    const reqSeq = ++fetchSeqRef.current;
     setIsRefreshing(true);
     try {
       const [updatedJobs, freshArticlesSnap, remoteSyncMeta] = await Promise.all([
@@ -3452,7 +3570,9 @@ export default function ProgrammazioneClientPage({
         getDocs(collection(db, "articles")),
         getMrpSyncMeta().catch(() => null),
       ]);
-      setJobs(applyOptimisticShield(updatedJobs));
+      if (!shouldAcceptAsyncFetch(reqSeq, fetchSeqRef.current)) return;
+      setJobs(reconcileIncomingJobs(updatedJobs));
+      lastJobsRefreshAtRef.current = Date.now();
       const freshArticles = freshArticlesSnap.docs.map((docSnap) => {
         const data = docSnap.data();
         return {
@@ -3497,6 +3617,7 @@ export default function ProgrammazioneClientPage({
   const handleRecalculateMRP = useCallback(async (options?: { silentBackground?: boolean }) => {
     const isSilent = options?.silentBackground === true;
     if (isRecalculatingMrpRef.current) return;
+    const reqSeq = ++fetchSeqRef.current;
     isRecalculatingMrpRef.current = true;
     if (!isSilent) setIsRecalculatingMrp(true);
     try {
@@ -3512,8 +3633,9 @@ export default function ProgrammazioneClientPage({
         throw new Error(result.message);
       }
 
-      if (result.jobs && result.jobs.length > 0) {
-        setJobs(applyOptimisticShield(result.jobs));
+      if (result.jobs && result.jobs.length > 0 && shouldAcceptAsyncFetch(reqSeq, fetchSeqRef.current)) {
+        setJobs(reconcileIncomingJobs(result.jobs));
+        lastJobsRefreshAtRef.current = Date.now();
       }
 
       // Svuota e ripopola la cache delle materie prime con lo stock aggiornato da Firestore
@@ -3583,14 +3705,14 @@ export default function ProgrammazioneClientPage({
       isRecalculatingMrpRef.current = false;
       if (!isSilent) setIsRecalculatingMrp(false);
     }
-  }, [toast, swrRetryConfig, applyOptimisticShield]);
+  }, [toast, swrRetryConfig, reconcileIncomingJobs]);
 
-  // Sincronizzazione props in caso di soft reload (protetta da applyOptimisticShield contro l'effetto elastico FASE 85)
+  // Sincronizzazione props in caso di soft reload (protetta contro rollback e snapshot stantii FASE 135)
   useEffect(() => {
-    if (initialJobs) {
-      setJobs(applyOptimisticShield(initialJobs));
-    }
-  }, [initialJobs, applyOptimisticShield]);
+    if (!initialJobs || prevInitialJobsRef.current === initialJobs) return;
+    prevInitialJobsRef.current = initialJobs;
+    setJobs(reconcileIncomingJobs(initialJobs));
+  }, [initialJobs, reconcileIncomingJobs]);
 
   useEffect(() => {
     if (initialArticles && initialArticles.length > 0) {
@@ -4935,12 +5057,19 @@ export default function ProgrammazioneClientPage({
       try {
         const res = await updateJobDeliveryDate(job.id, '');
         if (res.success) {
+          const confirmedEmptyPatch = { ...emptyPatch, ...(res.updatedFields || {}) };
           mutateJobs(
             (currentJobs) =>
               currentJobs.map((j) =>
-                j.id === job.id ? { ...j, ...emptyPatch, ...(res.updatedFields || {}) } : j
+                j.id === job.id ? { ...j, ...confirmedEmptyPatch } : j
               ),
-            { revalidate: false, patchedJobId: job.id, patch: { ...emptyPatch, ...(res.updatedFields || {}) } }
+            {
+              revalidate: false,
+              patchedJobId: job.id,
+              patch: confirmedEmptyPatch,
+              prevJob,
+              serverUpdatedAt: res.updatedFields?.updatedAt,
+            }
           );
           acknowledgeLocalMutation('jobsBom', 'local:updateJobDeliveryDate');
           toast({
@@ -4992,7 +5121,7 @@ export default function ProgrammazioneClientPage({
     mutateJobs(
       (currentJobs) =>
         currentJobs.map((j) => (j.id === job.id ? { ...j, ...optimisticPatch } : j)),
-      { revalidate: false, patchedJobId: job.id, patch: optimisticPatch }
+      { revalidate: false, patchedJobId: job.id, patch: optimisticPatch, prevJob }
     );
 
     try {
@@ -5006,7 +5135,13 @@ export default function ProgrammazioneClientPage({
         mutateJobs(
           (currentJobs) =>
             currentJobs.map((j) => (j.id === job.id ? { ...j, ...confirmedPatch } : j)),
-          { revalidate: false, patchedJobId: job.id, patch: confirmedPatch }
+          {
+            revalidate: false,
+            patchedJobId: job.id,
+            patch: confirmedPatch,
+            prevJob,
+            serverUpdatedAt: res.updatedFields?.updatedAt,
+          }
         );
         acknowledgeLocalMutation('jobsBom', 'local:updateJobDeliveryDate');
         toast({
@@ -5047,7 +5182,7 @@ export default function ProgrammazioneClientPage({
     mutateJobs(
       (currentJobs) =>
         currentJobs.map((j) => (j.id === job.id ? { ...j, ...prepPatch } : j)),
-      { revalidate: false, patchedJobId: job.id, patch: prepPatch }
+      { revalidate: false, patchedJobId: job.id, patch: prepPatch, prevJob }
     );
 
     try {
@@ -5113,12 +5248,28 @@ export default function ProgrammazioneClientPage({
     try {
       const res = await forceFinishProduction(job.id, user?.uid);
       if (res.success) {
+        const confirmedFinishPatch: Partial<JobOrder> = {
+          status: (res.updatedStatus as any) || optimisticPatch.status || 'FINE_PRODUZIONE',
+          phases: res.updatedPhases || optimisticPatch.phases,
+          ...(res.schedulePatch ? toClientJobSchedulePatch(res.schedulePatch as any) : {}),
+          ...(res.updatedAt ? { updatedAt: res.updatedAt as any } : {}),
+        };
+        mutateJobs(
+          (currentJobs) =>
+            currentJobs.map((j) => (j.id === job.id ? { ...j, ...confirmedFinishPatch } : j)),
+          {
+            revalidate: false,
+            patchedJobId: job.id,
+            patch: confirmedFinishPatch,
+            prevJob,
+            serverUpdatedAt: res.updatedAt,
+          }
+        );
         acknowledgeLocalMutation('jobsBom', 'local:forceFinishFromMag');
         toast({
           title: "Commessa Portata a Finitura",
           description: res.message || `${job.ordinePF} ora pronta per Finitura & Imballo MAG.`,
         });
-        router.refresh();
       } else {
         mutateJobs(
           (currentJobs) => currentJobs.map((j) => (j.id === job.id ? prevJob : j)),
@@ -5141,7 +5292,7 @@ export default function ProgrammazioneClientPage({
         description: e?.message || "Impossibile completare l'operazione.",
       });
     }
-  }, [toast, mutateJobs, acknowledgeLocalMutation, user?.uid, globalSettings?.phaseTypes, router]);
+  }, [toast, mutateJobs, acknowledgeLocalMutation, user?.uid, globalSettings?.phaseTypes]);
 
   // Aggiornamento N° ODL (on blur / Enter differito con validazione unicità anti-doppione e Optimistic Mutate FASE 85)
   const handleSaveOdl = useCallback(async (job: JobOrder, draftVal: string): Promise<boolean> => {
@@ -5194,7 +5345,7 @@ export default function ProgrammazioneClientPage({
     mutateJobs(
       (currentJobs) =>
         currentJobs.map((j) => (j.id === job.id ? { ...j, ...odlPatch } : j)),
-      { revalidate: false, patchedJobId: job.id, patch: odlPatch }
+      { revalidate: false, patchedJobId: job.id, patch: odlPatch, prevJob: job }
     );
 
     try {
@@ -5203,10 +5354,21 @@ export default function ProgrammazioneClientPage({
         if (res.nextOdl) {
           setNextOdlPreview(res.nextOdl);
         }
+        const serverUpdatedAt = (res as any).updatedAt;
+        const confirmedOdlPatch: Partial<JobOrder> = {
+          ...odlPatch,
+          ...(serverUpdatedAt ? { updatedAt: serverUpdatedAt } : {}),
+        };
         mutateJobs(
           (currentJobs) =>
-            currentJobs.map((j) => (j.id === job.id ? { ...j, ...odlPatch } : j)),
-          { revalidate: false, patchedJobId: job.id, patch: odlPatch }
+            currentJobs.map((j) => (j.id === job.id ? { ...j, ...confirmedOdlPatch } : j)),
+          {
+            revalidate: false,
+            patchedJobId: job.id,
+            patch: confirmedOdlPatch,
+            prevJob: job,
+            serverUpdatedAt,
+          }
         );
         acknowledgeLocalMutation('jobsBom', 'local:updateJobOdlNumber');
         toast({
@@ -5378,13 +5540,20 @@ export default function ProgrammazioneClientPage({
         ...(res.updatedPhases ? { phases: res.updatedPhases } : {}),
         ...(res.odlNumber ? { numeroODL: res.odlNumber, numeroODLInterno: res.odlNumber } : {}),
         ...(res.schedulePatch ? toClientJobSchedulePatch(res.schedulePatch) : {}),
+        ...(res.updatedAt ? { updatedAt: res.updatedAt as any } : {}),
       };
 
       // 2. Iniezione diretta in cache del risultato confermato senza revalidate/router.refresh conflittuale
       mutateJobs(
         (currentJobs) =>
           currentJobs.map((j) => (j.id === job.id ? { ...j, ...confirmedStatusPatch } : j)),
-        { revalidate: false, patchedJobId: job.id, patch: confirmedStatusPatch }
+        {
+          revalidate: false,
+          patchedJobId: job.id,
+          patch: confirmedStatusPatch,
+          prevJob,
+          serverUpdatedAt: res.updatedAt,
+        }
       );
       acknowledgeLocalMutation('jobsBom', 'local:updateJobExecutionStatus');
 
@@ -5438,14 +5607,18 @@ export default function ProgrammazioneClientPage({
     );
     if (!confirmDelete) return;
 
-    // Optimistic UI: rimuovi subito la commessa
-    const previousJobs = [...jobs];
-    setJobs((prev) => prev.filter((j) => j.id !== job.id));
+    // Optimistic UI: rimuovi subito la commessa e registra tombstone anti-rientro
+    const previousJobs = [...jobsRef.current];
+    mutateJobs(
+      (prev) => prev.filter((j) => j.id !== job.id),
+      { revalidate: false, patchedJobId: job.id, patch: {}, prevJob: job, deleted: true }
+    );
     setSelectedJobIds((prev) => prev.filter((id) => id !== job.id));
 
     try {
       const res = await deleteJobOrder(job.id);
       if (!res.success) {
+        pendingMutationsRef.current.delete(job.id);
         setJobs(previousJobs);
         toast({
           variant: "destructive",
@@ -5460,6 +5633,7 @@ export default function ProgrammazioneClientPage({
         });
       }
     } catch (error: any) {
+      pendingMutationsRef.current.delete(job.id);
       setJobs(previousJobs);
       console.error("Errore handleDeleteJob:", error);
       toast({
@@ -5470,12 +5644,62 @@ export default function ProgrammazioneClientPage({
     }
   }, [jobs, toast]);
 
-  // 4. Workflow Avvio Produzione: richiama createODL transazionale (con intercetto FASE 84 & anti-duplicato FASE 84-BIS)
+  // 4. Workflow Avvio Produzione: richiama createODL transazionale (con guard doppio-click & auto-guarigione FASE 135)
   const executeStartProduction = useCallback(async (job: JobOrder, chosenOdl?: string): Promise<{ ok: boolean; error?: string }> => {
+    if (startingJobIdsRef.current.has(job.id)) {
+      return { ok: false, error: "Avvio già in corso per questa commessa." };
+    }
+
+    startingJobIdsRef.current.add(job.id);
+    setStartingJobIds(Array.from(startingJobIdsRef.current));
+    const prevJob = jobsRef.current.find((j) => j.id === job.id) || job;
+
     try {
       const res = await startJobProduction(job.id, chosenOdl);
       if (!res.success) {
         const errText = res.error || res.message || "Impossibile avviare la commessa.";
+        const canAutoHeal = Boolean(res.alreadyStarted || isAlreadyInProductionErrorMessage(errText));
+
+        if (canAutoHeal) {
+          if (res.nextOdl) {
+            setNextOdlPreview(res.nextOdl);
+          }
+          const finalOdl =
+            res.job?.numeroODL ||
+            res.job?.numeroODLInterno ||
+            chosenOdl ||
+            prevJob.numeroODL ||
+            prevJob.numeroODLInterno;
+          const serverUpdatedAt = res.job?.updatedAt || new Date().toISOString();
+          const healPatch: Partial<JobOrder> = {
+            status: (res.job?.status as any) || 'DA_INIZIARE',
+            numeroODL: finalOdl,
+            numeroODLInterno: finalOdl,
+            odlCreationDate: res.job?.odlCreationDate || prevJob.odlCreationDate || new Date().toISOString(),
+            ...(res.job?.odlCounter !== undefined ? { odlCounter: res.job.odlCounter } : {}),
+            ...(Array.isArray(res.job?.phases) && res.job.phases.length > 0 ? { phases: res.job.phases } : {}),
+            updatedAt: serverUpdatedAt as any,
+          };
+
+          mutateJobs(
+            (currentJobs) =>
+              currentJobs.map((j) => (j.id === job.id ? { ...j, ...healPatch } : j)),
+            {
+              revalidate: false,
+              patchedJobId: job.id,
+              patch: healPatch,
+              prevJob,
+              serverUpdatedAt: res.job?.updatedAt || serverUpdatedAt,
+            }
+          );
+          acknowledgeLocalMutation('jobsBom', 'local:startJobProduction:autoHeal');
+          toast({
+            title: "Commessa Già Avviata in Produzione",
+            description: `${job.ordinePF || job.id} era già in produzione: stato riallineato con il database.`,
+          });
+          return { ok: true };
+        }
+
         toast({
           variant: "destructive",
           title: "Impossibile Avviare Commessa",
@@ -5500,17 +5724,27 @@ export default function ProgrammazioneClientPage({
       });
 
       const finalOdl = res.job?.numeroODL || res.job?.numeroODLInterno || chosenOdl || job.numeroODL || job.numeroODLInterno;
+      const serverUpdatedAt = res.job?.updatedAt || new Date().toISOString();
       const startPatch: Partial<JobOrder> = {
         status: (res.job?.status as any) || 'DA_INIZIARE',
         numeroODL: finalOdl,
         numeroODLInterno: finalOdl,
         odlCreationDate: res.job?.odlCreationDate || new Date().toISOString(),
+        ...(res.job?.odlCounter !== undefined ? { odlCounter: res.job.odlCounter } : {}),
+        ...(Array.isArray(res.job?.phases) && res.job.phases.length > 0 ? { phases: res.job.phases } : {}),
+        updatedAt: serverUpdatedAt as any,
       };
 
       mutateJobs(
         (currentJobs) =>
           currentJobs.map((j) => (j.id === job.id ? { ...j, ...startPatch } : j)),
-        { revalidate: false, patchedJobId: job.id, patch: startPatch }
+        {
+          revalidate: false,
+          patchedJobId: job.id,
+          patch: startPatch,
+          prevJob,
+          serverUpdatedAt: res.job?.updatedAt || serverUpdatedAt,
+        }
       );
       acknowledgeLocalMutation('jobsBom', 'local:startJobProduction');
       return { ok: true };
@@ -5522,6 +5756,9 @@ export default function ProgrammazioneClientPage({
         description: errText,
       });
       return { ok: false, error: errText };
+    } finally {
+      startingJobIdsRef.current.delete(job.id);
+      setStartingJobIds(Array.from(startingJobIdsRef.current));
     }
   }, [toast, mutateJobs, acknowledgeLocalMutation]);
 
@@ -5705,8 +5942,8 @@ export default function ProgrammazioneClientPage({
       const normalizedExt = Array.from(
         new Set(extSource.map((m) => (m || '').trim().toUpperCase()).filter(Boolean))
       );
-      // Se l'utente ha appena aggiornato ottimisticamente il Conto Lavoro in UI, preserva l'optimistic shield
-      const shielded = optimisticPatchesRef.current.get(localJob.id)?.patch?.externalizedMaterials;
+      // Se l'utente ha appena aggiornato ottimisticamente il Conto Lavoro in UI, preserva lo shield locale
+      const shielded = pendingMutationsRef.current.get(localJob.id)?.patch?.externalizedMaterials;
       const finalExt = shielded
         ? Array.from(new Set(shielded.map((m) => (m || '').trim().toUpperCase()).filter(Boolean)))
         : normalizedExt;
@@ -5919,10 +6156,11 @@ export default function ProgrammazioneClientPage({
       const printedSet = new Set(printedIds);
 
       printedIds.forEach((id) => {
-        const existing = optimisticPatchesRef.current.get(id)?.patch || {};
-        optimisticPatchesRef.current.set(id, {
-          patch: { ...existing, isPrinted: true, odlPrinted: true },
-          expiresAt: Date.now() + 20000,
+        const prev = jobsRef.current.find((j) => j.id === id) || null;
+        recordPendingJobMutation({
+          jobId: id,
+          patch: { isPrinted: true, odlPrinted: true },
+          prevJob: prev,
         });
       });
 
@@ -6007,11 +6245,21 @@ export default function ProgrammazioneClientPage({
           if (startedIdsSet.has(j.id)) {
             const startedInfo = startedMap.get(j.id);
             const assignedOdl = startedInfo?.numeroODLInterno || getJobCleanOdl(j) || j.numeroODLInterno || j.numeroODL;
-            return {
-              ...j,
+            const patch: Partial<JobOrder> = {
               status: 'DA_INIZIARE',
               numeroODL: assignedOdl,
               numeroODLInterno: assignedOdl,
+              ...(startedInfo?.updatedAt ? { updatedAt: startedInfo.updatedAt as any } : {}),
+            };
+            recordPendingJobMutation({
+              jobId: j.id,
+              patch,
+              prevJob: j,
+              serverUpdatedAt: startedInfo?.updatedAt,
+            });
+            return {
+              ...j,
+              ...patch,
             };
           }
           return j;
@@ -6116,17 +6364,28 @@ export default function ProgrammazioneClientPage({
       }
 
       const selectedSet = new Set(selectedJobIds);
+      const serverUpdatedAt = res.updatedAt || new Date().toISOString();
       setJobs((prev) =>
         prev.map((j) => {
           if (selectedSet.has(j.id)) {
-            return {
-              ...j,
+            const datePatch: Partial<JobOrder> = {
               dataConsegnaFinale: isoFormatted,
               assignedDate: undefined,
               isManualWeekOverride: false,
               isoWeek: newWeek,
               weekYear: newYear,
               targetWeek: newTargetWeek,
+              updatedAt: serverUpdatedAt as any,
+            };
+            recordPendingJobMutation({
+              jobId: j.id,
+              patch: datePatch,
+              prevJob: j,
+              serverUpdatedAt,
+            });
+            return {
+              ...j,
+              ...datePatch,
             };
           }
           return j;
@@ -6160,14 +6419,14 @@ export default function ProgrammazioneClientPage({
       const updatedIds = Object.keys(updatedBomsByJobId || {});
       if (updatedIds.length === 0) return;
 
-      const expiresAt = Date.now() + 20000;
       let hasUncachedMaterial = false;
       for (const jobId of updatedIds) {
         const nextBom = updatedBomsByJobId[jobId];
-        const existingShield = optimisticPatchesRef.current.get(jobId)?.patch || {};
-        optimisticPatchesRef.current.set(jobId, {
-          patch: { ...existingShield, billOfMaterials: nextBom },
-          expiresAt,
+        const prevJob = jobsRef.current.find((j) => j.id === jobId) || null;
+        recordPendingJobMutation({
+          jobId,
+          patch: { billOfMaterials: nextBom },
+          prevJob,
         });
         for (const item of nextBom || []) {
           const compCode = String(item?.component || '').trim().toUpperCase();
@@ -6194,7 +6453,7 @@ export default function ProgrammazioneClientPage({
         void handleRecalculateMRP({ silentBackground: true });
       }
     },
-    [mutateJobs, acknowledgeLocalMutation, handleRecalculateMRP]
+    [mutateJobs, acknowledgeLocalMutation, handleRecalculateMRP, recordPendingJobMutation]
   );
 
   // FASE 116: Riallinea BOM Singola Riga (aperta: Pianificata o In Produzione)
@@ -6317,19 +6576,29 @@ export default function ProgrammazioneClientPage({
 
       const shippableSet = new Set(shippableIds);
       const updatedSchedules = res.updatedSchedules || {};
-      const nowIso = new Date().toISOString();
+      const nowIso = res.updatedAt || new Date().toISOString();
       setJobs((prev) =>
         prev.map((j) => {
           if (shippableSet.has(j.id)) {
             const earlyPatch = updatedSchedules[j.id]
               ? toClientJobSchedulePatch(updatedSchedules[j.id])
               : {};
-            return {
-              ...j,
+            const shipPatch: Partial<JobOrder> = {
               status: 'SPEDITA',
               forcedCompletion: true,
               overallEndTime: nowIso as any,
+              updatedAt: nowIso as any,
               ...earlyPatch,
+            };
+            recordPendingJobMutation({
+              jobId: j.id,
+              patch: shipPatch,
+              prevJob: j,
+              serverUpdatedAt: res.updatedAt,
+            });
+            return {
+              ...j,
+              ...shipPatch,
             };
           }
           return j;
@@ -6379,6 +6648,7 @@ export default function ProgrammazioneClientPage({
       const restoredIds = new Set<string>();
       const restoredPhasesMap = new Map<string, JobPhase[]>();
       const restoredScheduleMap = new Map<string, EarlyCompletionSchedulePatch | RollbackSchedulePatch>();
+      const restoredUpdatedAtMap = new Map<string, string>();
       const failedLabels: string[] = [];
 
       for (const job of restorableJobs) {
@@ -6390,6 +6660,9 @@ export default function ProgrammazioneClientPage({
           }
           if (res.schedulePatch) {
             restoredScheduleMap.set(job.id, res.schedulePatch);
+          }
+          if (res.updatedAt) {
+            restoredUpdatedAtMap.set(job.id, res.updatedAt);
           }
         } else {
           failedLabels.push(`${job.ordinePF || job.id}: ${res.message}`);
@@ -6412,8 +6685,8 @@ export default function ProgrammazioneClientPage({
                 materialReady: p.isIndependent || p.type === 'preparation',
               }));
             const schedulePatch = restoredScheduleMap.get(j.id);
-            return {
-              ...j,
+            const serverUpdatedAt = restoredUpdatedAtMap.get(j.id);
+            const restorePatch: Partial<JobOrder> = {
               status: 'IN_PIANIFICAZIONE',
               forcedCompletion: false,
               packingListId: undefined,
@@ -6423,6 +6696,17 @@ export default function ProgrammazioneClientPage({
               isProblemReported: false,
               ...(schedulePatch ? toClientJobSchedulePatch(schedulePatch) : {}),
               phases: updatedPhases,
+              ...(serverUpdatedAt ? { updatedAt: serverUpdatedAt as any } : {}),
+            };
+            recordPendingJobMutation({
+              jobId: j.id,
+              patch: restorePatch,
+              prevJob: j,
+              serverUpdatedAt,
+            });
+            return {
+              ...j,
+              ...restorePatch,
             };
           })
         );
@@ -6490,15 +6774,24 @@ export default function ProgrammazioneClientPage({
     setIsBulkProcessing(true);
 
     const plannedIds = plannedJobs.map((j) => j.id);
-    const previousJobs = [...jobs];
+    const previousJobs = [...jobsRef.current];
 
-    // Optimistic UI: rimuovi subito le commesse pianificate eliminate
+    // Optimistic UI: rimuovi subito le commesse pianificate eliminate e registra tombstone anti-rientro
+    plannedJobs.forEach((pj) => {
+      recordPendingJobMutation({
+        jobId: pj.id,
+        patch: {},
+        prevJob: pj,
+        deleted: true,
+      });
+    });
     setJobs((prev) => prev.filter((j) => !plannedIds.includes(j.id)));
     setSelectedJobIds((prev) => prev.filter((id) => !plannedIds.includes(id)));
 
     try {
       const res = await bulkDeleteJobOrders(plannedIds);
       if (!res.success) {
+        plannedIds.forEach((id) => pendingMutationsRef.current.delete(id));
         setJobs(previousJobs);
         toast({
           variant: "destructive",
@@ -6513,6 +6806,7 @@ export default function ProgrammazioneClientPage({
         });
       }
     } catch (error: any) {
+      plannedIds.forEach((id) => pendingMutationsRef.current.delete(id));
       setJobs(previousJobs);
       console.error("Errore handleBulkDelete:", error);
       toast({
@@ -6595,16 +6889,17 @@ export default function ProgrammazioneClientPage({
         });
       }
 
-      const existing = optimisticPatchesRef.current.get(job.id)?.patch || {};
-      optimisticPatchesRef.current.set(job.id, {
-        patch: {
-          ...existing,
-          numeroODL: currentOdl,
-          numeroODLInterno: currentOdl,
-          isPrinted: true,
-          odlPrinted: true,
-        },
-        expiresAt: Date.now() + 20000,
+      const printPatch: Partial<JobOrder> = {
+        numeroODL: currentOdl,
+        numeroODLInterno: currentOdl,
+        isPrinted: true,
+        odlPrinted: true,
+      };
+      const prevForPrint = jobsRef.current.find((j) => j.id === job.id) || job;
+      recordPendingJobMutation({
+        jobId: job.id,
+        patch: printPatch,
+        prevJob: prevForPrint,
       });
 
       setJobs((prevJobs) =>
@@ -6612,10 +6907,7 @@ export default function ProgrammazioneClientPage({
           j.id === job.id
             ? {
                 ...j,
-                numeroODL: currentOdl,
-                numeroODLInterno: currentOdl,
-                isPrinted: true,
-                odlPrinted: true,
+                ...printPatch,
               }
             : j
         )
@@ -6699,11 +6991,26 @@ export default function ProgrammazioneClientPage({
       };
       mutateJobs(
         (currentJobs) => currentJobs.map((j) => (j.id === job.id ? { ...j, ...unassignPatch } : j)),
-        { revalidate: false, patchedJobId: job.id, patch: unassignPatch }
+        { revalidate: false, patchedJobId: job.id, patch: unassignPatch, prevJob }
       );
       try {
         const res = await updateJobAssignedWeek(job.id, null, null, null, 'unassigned');
         if (res.success) {
+          const confirmedUnassignPatch = {
+            ...unassignPatch,
+            ...(res.updatedFields || {}),
+          };
+          mutateJobs(
+            (currentJobs) =>
+              currentJobs.map((j) => (j.id === job.id ? { ...j, ...confirmedUnassignPatch } : j)),
+            {
+              revalidate: false,
+              patchedJobId: job.id,
+              patch: confirmedUnassignPatch,
+              prevJob,
+              serverUpdatedAt: res.updatedFields?.updatedAt,
+            }
+          );
           acknowledgeLocalMutation('jobsBom', 'local:updateJobAssignedWeek');
           toast({
             title: "Settimana Rimossa",
@@ -6745,7 +7052,7 @@ export default function ProgrammazioneClientPage({
 
     mutateJobs(
       (currentJobs) => currentJobs.map((j) => (j.id === job.id ? { ...j, ...assignPatch } : j)),
-      { revalidate: false, patchedJobId: job.id, patch: assignPatch }
+      { revalidate: false, patchedJobId: job.id, patch: assignPatch, prevJob }
     );
 
     toast({
@@ -6762,6 +7069,21 @@ export default function ProgrammazioneClientPage({
         targetWeekStr
       );
       if (res.success) {
+        const confirmedAssignPatch = {
+          ...assignPatch,
+          ...(res.updatedFields || {}),
+        };
+        mutateJobs(
+          (currentJobs) =>
+            currentJobs.map((j) => (j.id === job.id ? { ...j, ...confirmedAssignPatch } : j)),
+          {
+            revalidate: false,
+            patchedJobId: job.id,
+            patch: confirmedAssignPatch,
+            prevJob,
+            serverUpdatedAt: res.updatedFields?.updatedAt,
+          }
+        );
         acknowledgeLocalMutation('jobsBom', 'local:updateJobAssignedWeek');
       } else {
         mutateJobs(
@@ -8409,6 +8731,7 @@ export default function ProgrammazioneClientPage({
                         isDownloadingPdf={isDownloadingPdf === job.id}
                         isPreviewingOdl={previewingJobId === job.id}
                         isResyncingBom={resyncingBomJobId === job.id}
+                        isStartingProduction={startingJobIds.includes(job.id)}
                         weekOptions={weekOptions}
                         selectedDept={selectedDept}
                         isMagTab={selectedDept === 'MAG'}
@@ -8720,11 +9043,19 @@ export default function ProgrammazioneClientPage({
             onClose={() => setIsSmartJobOpen(false)}
             settings={globalSettings}
             onJobSaved={(newJob) => {
+              recordPendingJobMutation({
+                jobId: newJob.id,
+                patch: newJob,
+                prevJob: jobsRef.current.find((j) => j.id === newJob.id) || null,
+                serverUpdatedAt: newJob.updatedAt,
+                created: true,
+              });
               setJobs((prev) => {
                 const exists = prev.some((j) => j.id === newJob.id);
                 if (exists) return prev.map((j) => (j.id === newJob.id ? { ...j, ...newJob } : j));
                 return [newJob, ...prev];
               });
+              acknowledgeLocalMutation('jobsBom', 'local:smartJobSaved');
               const weekInfo = getJobWeekAndYear(newJob);
               if (weekInfo && (weekInfo.week !== selectedWeekNumber || weekInfo.year !== selectedYear)) {
                 toast({
@@ -8743,7 +9074,17 @@ export default function ProgrammazioneClientPage({
           articles={articles}
           departments={departments}
           onJobsCreated={(newJobs) => {
+            newJobs.forEach((nj) => {
+              recordPendingJobMutation({
+                jobId: nj.id,
+                patch: nj,
+                prevJob: jobsRef.current.find((j) => j.id === nj.id) || null,
+                serverUpdatedAt: nj.updatedAt,
+                created: true,
+              });
+            });
             setJobs((prev) => [...newJobs, ...prev]);
+            acknowledgeLocalMutation('jobsBom', 'local:smartPasteCreated', newJobs.length);
             toast({
               title: "Commesse Importate",
               description: `${newJobs.length} commesse inserite con successo.`,
@@ -8757,7 +9098,17 @@ export default function ProgrammazioneClientPage({
           onClose={() => setIsExcelImportOpen(false)}
           departments={departments}
           onJobsCreated={(newJobs) => {
+            newJobs.forEach((nj) => {
+              recordPendingJobMutation({
+                jobId: nj.id,
+                patch: nj,
+                prevJob: jobsRef.current.find((j) => j.id === nj.id) || null,
+                serverUpdatedAt: nj.updatedAt,
+                created: true,
+              });
+            });
             setJobs((prev) => [...newJobs, ...prev]);
+            acknowledgeLocalMutation('jobsBom', 'local:excelImportCreated', newJobs.length);
             toast({
               title: "Commesse Caricate da Excel",
               description: `${newJobs.length} commesse inserite con successo con stato Pianificata.`,
@@ -8773,11 +9124,21 @@ export default function ProgrammazioneClientPage({
           departments={departments}
           defaultDepartment={selectedDept !== 'ALL' ? selectedDept : 'CP'}
           onJobsCreated={(newJobs) => {
+            newJobs.forEach((nj) => {
+              recordPendingJobMutation({
+                jobId: nj.id,
+                patch: nj,
+                prevJob: jobsRef.current.find((j) => j.id === nj.id) || null,
+                serverUpdatedAt: nj.updatedAt,
+                created: true,
+              });
+            });
             setJobs((prev) => {
               const existingIds = new Set(prev.map((j) => j.id));
               const uniqueNew = newJobs.filter((j) => !existingIds.has(j.id));
               return [...uniqueNew, ...prev];
             });
+            acknowledgeLocalMutation('jobsBom', 'local:manualMultiCreated', newJobs.length);
 
             // Se l'utente è nella vista settimanale, naviga alla data di consegna della nuova commessa
             if (viewMode === 'settimana' && newJobs.length > 0 && newJobs[0].dataConsegnaFinale) {

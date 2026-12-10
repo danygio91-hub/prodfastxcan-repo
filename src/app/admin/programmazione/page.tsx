@@ -1,4 +1,5 @@
 import { Suspense } from 'react';
+import { unstable_noStore as noStore } from 'next/cache';
 import { Loader2 } from 'lucide-react';
 import AdminAuthGuard from '@/components/AdminAuthGuard';
 import AppShell from '@/components/layout/AppShell';
@@ -15,8 +16,10 @@ import { readMrpSyncMeta } from '@/lib/mrp-sync';
 import { validateAndNormalizeCompanyClosures, type CompanyClosure } from '@/lib/company-calendar-utils';
 
 export const dynamic = 'force-dynamic';
+export const revalidate = 0;
 
 export default async function ProgrammazionePage() {
+  noStore();
   const now = new Date();
   const currentWeek = getISOWeek(now);
   const currentYear = getISOWeekYear(now);

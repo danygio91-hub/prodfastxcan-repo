@@ -74,6 +74,7 @@ import {
     extractJobArticleCandidateCodes,
     isJobEligibleForBomResync,
 } from '@/lib/job-bom-resync';
+import { isAlreadyInProductionErrorMessage } from '@/lib/jobs-state-sync-utils';
 import type { JobOrder, JobPhase, Department, RawMaterial, PurchaseOrder, Article, WorkCycle, WorkPhaseTemplate, JobBillOfMaterialsItem, MaterialWithdrawal } from '@/types';
 import type { GlobalSettings } from '@/lib/settings-types';
 
@@ -476,6 +477,7 @@ export async function toggleJobPrinted(
             payload.status = 'In Produzione';
         }
         await adminDb.collection("jobOrders").doc(jobId).update(payload);
+        revalidatePath('/admin/programmazione');
         return nextStatus;
     } catch (e) {
         console.error("Errore durante toggleJobPrinted:", e);
@@ -496,6 +498,7 @@ export async function markJobAsPrinted(jobId: string): Promise<{ success: boolea
             updatedAt: admin.firestore.Timestamp.now(),
         });
         revalidatePath('/admin/data-management');
+        revalidatePath('/admin/programmazione');
         return { success: true, message: 'Commessa segnata come stampata.' };
     } catch (e: any) {
         console.error("Errore durante markJobAsPrinted:", e);
@@ -594,6 +597,8 @@ export async function updateJobOdlNumber(jobId: string, newOdl: string): Promise
             }
         }
 
+        const saveNow = new Date();
+        const saveNowIso = saveNow.toISOString();
         const parsedStandard = parseStandardOdl(finalVal);
         if (parsedStandard) {
             await ensureOdlNumeratorInitialized();
@@ -610,7 +615,7 @@ export async function updateJobOdlNumber(jobId: string, newOdl: string): Promise
                     numeroODLInterno: finalVal,
                     numeroODL: finalVal,
                     odlCounter: parsedStandard.progressive,
-                    updatedAt: admin.firestore.Timestamp.now(),
+                    updatedAt: admin.firestore.Timestamp.fromDate(saveNow),
                 });
 
                 t.set(
@@ -618,7 +623,7 @@ export async function updateJobOdlNumber(jobId: string, newOdl: string): Promise
                     {
                         lastOdlNumber: nextMax,
                         lastOdlYear: parsedStandard.yearTwoDigits,
-                        updatedAt: admin.firestore.Timestamp.now(),
+                        updatedAt: admin.firestore.Timestamp.fromDate(saveNow),
                     },
                     { merge: true }
                 );
@@ -627,13 +632,14 @@ export async function updateJobOdlNumber(jobId: string, newOdl: string): Promise
             await adminDb.collection("jobOrders").doc(jobId).update({
                 numeroODLInterno: finalVal,
                 numeroODL: finalVal,
-                updatedAt: admin.firestore.Timestamp.now(),
+                updatedAt: admin.firestore.Timestamp.fromDate(saveNow),
             });
         }
 
         await bumpMrpSyncVersion('jobsBom', 'programmazione:updateJobOdlNumber');
+        revalidatePath('/admin/programmazione');
         const nextOdl = await getNextOdlNumber();
-        return { success: true, message: 'N° ODL aggiornato con successo.', nextOdl };
+        return { success: true, message: 'N° ODL aggiornato con successo.', nextOdl, updatedAt: saveNowIso } as any;
     } catch (error: any) {
         console.error("Errore salvataggio N° ODL:", error);
         return { success: false, message: error?.message || "Errore durante il salvataggio del N° ODL." };
@@ -651,7 +657,14 @@ export async function updateJobOdlNumber(jobId: string, newOdl: string): Promise
 export async function startJobProduction(
     jobId: string, 
     manualOdlNumberStr?: string
-): Promise<{ success: boolean; message: string; error?: string; job?: Partial<JobOrder>; nextOdl?: string }> {
+): Promise<{
+    success: boolean;
+    alreadyStarted?: boolean;
+    message: string;
+    error?: string;
+    job?: Partial<JobOrder>;
+    nextOdl?: string;
+}> {
     try {
         await ensureAdmin();
         const cleanInputOdl = getCleanOdlValue(manualOdlNumberStr);
@@ -670,9 +683,36 @@ export async function startJobProduction(
 
         const res = await createODL(jobId, cleanInputOdl || undefined);
         if (!res.success) {
+            const errText = res.error || res.message;
+            // FASE 135: Auto-guarigione se il server indica già 'In Produzione' (es. doppio avvio / tab parallelo)
+            const { jobSnap: currentSnap } = await getJobOrderRefAndSnap(adminDb, jobId);
+            if (currentSnap.exists) {
+                const currentJob = { ...convertTimestampsToDates(currentSnap.data() as any), id: currentSnap.id } as JobOrder;
+                const displaySt = getJobDisplayStatus(currentJob);
+                if (displaySt === 'In Produzione' || isAlreadyInProductionErrorMessage(errText)) {
+                    const nextOdl = await getNextOdlNumber().catch(() => undefined);
+                    return {
+                        success: false,
+                        alreadyStarted: true,
+                        error: errText,
+                        message: res.message,
+                        nextOdl,
+                        job: serializeForClient({
+                            id: currentSnap.id,
+                            status: currentJob.status,
+                            numeroODL: currentJob.numeroODLInterno || currentJob.numeroODL,
+                            numeroODLInterno: currentJob.numeroODLInterno || currentJob.numeroODL,
+                            odlCreationDate: currentJob.odlCreationDate,
+                            odlCounter: currentJob.odlCounter,
+                            phases: currentJob.phases,
+                            updatedAt: currentJob.updatedAt,
+                        }),
+                    };
+                }
+            }
             return {
                 success: false,
-                error: res.error || res.message,
+                error: errText,
                 message: res.message,
             };
         }
@@ -681,22 +721,26 @@ export async function startJobProduction(
             getJobOrderRefAndSnap(adminDb, jobId),
             getNextOdlNumber(),
         ]);
-        const updatedData = jobSnap.exists ? (jobSnap.data() as JobOrder) : undefined;
+        const updatedData = jobSnap.exists ? ({ ...convertTimestampsToDates(jobSnap.data() as any), id: jobSnap.id } as JobOrder) : undefined;
 
         revalidatePath('/admin/data-management');
+        revalidatePath('/admin/programmazione');
         revalidatePath('/admin/production-console');
 
         return {
             success: true,
             message: res.message,
             nextOdl,
-            job: updatedData ? {
+            job: updatedData ? serializeForClient({
+                id: jobSnap.id,
                 status: updatedData.status,
                 numeroODL: updatedData.numeroODLInterno || updatedData.numeroODL,
                 numeroODLInterno: updatedData.numeroODLInterno || updatedData.numeroODL,
-                odlCreationDate: updatedData.odlCreationDate ? new Date().toISOString() : undefined,
+                odlCreationDate: updatedData.odlCreationDate,
                 odlCounter: updatedData.odlCounter,
-            } : undefined
+                phases: updatedData.phases,
+                updatedAt: updatedData.updatedAt || res.updatedAt || new Date().toISOString(),
+            }) : undefined
         };
     } catch (e: any) {
         console.error("Errore in startJobProduction:", e);
@@ -720,6 +764,7 @@ export async function updateJobExecutionStatus(
     nextOdl?: string;
     updatedPhases?: JobPhase[];
     updatedStatus?: string;
+    updatedAt?: string;
     schedulePatch?: EarlyCompletionSchedulePatch | RollbackSchedulePatch;
     movedEarly?: boolean;
     earlyTargetDateDisplay?: string;
@@ -765,6 +810,7 @@ export async function updateJobExecutionStatus(
 
             const rollbackSchedule = computeRollbackSchedulePatch(job);
 
+            const saveNow = new Date();
             batch.update(jobRef, {
                 status: 'IN_PIANIFICAZIONE',
                 odlCreationDate: admin.firestore.FieldValue.delete(),
@@ -775,18 +821,20 @@ export async function updateJobExecutionStatus(
                 isProblemReported: false,
                 phases: resetPhases,
                 ...(rollbackSchedule.restoredOriginal ? rollbackSchedule.patch : {}),
-                updatedAt: admin.firestore.Timestamp.now()
+                updatedAt: admin.firestore.Timestamp.fromDate(saveNow)
             });
 
             await batch.commit();
             await bumpMrpSyncVersion('jobsBom', 'programmazione:updateJobExecutionStatus:Pianificata');
             revalidatePath('/admin/data-management');
+            revalidatePath('/admin/programmazione');
             revalidatePath('/admin/production-console');
             return {
                 success: true,
                 message: `Commessa ${job.ordinePF || jobId} riportata in pianificazione.`,
                 updatedPhases: serializeForClient(resetPhases),
                 updatedStatus: 'IN_PIANIFICAZIONE',
+                updatedAt: saveNow.toISOString(),
                 ...(rollbackSchedule.restoredOriginal
                     ? { schedulePatch: rollbackSchedule.patch, restoredOriginalSchedule: true }
                     : {}),
@@ -814,14 +862,16 @@ export async function updateJobExecutionStatus(
                     jobRef.get(),
                     getNextOdlNumber().catch(() => undefined),
                 ]);
-                const refreshedData = refreshed.data() as JobOrder;
+                const refreshedData = convertTimestampsToDates(refreshed.data() as any) as JobOrder;
+                revalidatePath('/admin/programmazione');
                 return { 
                     success: true, 
                     message: res.message, 
                     odlNumber: refreshedData?.numeroODLInterno || refreshedData?.numeroODL || undefined,
                     nextOdl,
                     updatedPhases: refreshedData?.phases ? serializeForClient(refreshedData.phases) : undefined,
-                    updatedStatus: refreshedData?.status || 'DA_INIZIARE'
+                    updatedStatus: refreshedData?.status || 'DA_INIZIARE',
+                    updatedAt: serializeForClient(refreshedData?.updatedAt) || res.updatedAt || new Date().toISOString(),
                 };
             } else {
                 // FASE 78: Riapertura da stato chiuso/completato (FINE_PRODUZIONE, QLTY_PACK, SPEDITO, CHIUSO, completed, ecc.)
@@ -831,6 +881,7 @@ export async function updateJobExecutionStatus(
 
                 const rollbackSchedule = computeRollbackSchedulePatch(job);
 
+                const saveNow = new Date();
                 const batch = adminDb.batch();
                 batch.update(jobRef, {
                     status: nextRawStatus,
@@ -839,17 +890,19 @@ export async function updateJobExecutionStatus(
                     overallEndTime: admin.firestore.FieldValue.delete(),
                     packingListId: admin.firestore.FieldValue.delete(),
                     ...(rollbackSchedule.restoredOriginal ? rollbackSchedule.patch : {}),
-                    updatedAt: admin.firestore.Timestamp.now()
+                    updatedAt: admin.firestore.Timestamp.fromDate(saveNow)
                 });
                 await batch.commit();
                 await bumpMrpSyncVersion('jobsBom', 'programmazione:updateJobExecutionStatus:InProduzione');
                 revalidatePath('/admin/data-management');
+                revalidatePath('/admin/programmazione');
                 revalidatePath('/admin/production-console');
                 return {
                     success: true,
                     message: `Commessa ${job.ordinePF || jobId} riaperta in produzione.`,
                     updatedPhases: serializeForClient(updatedPhases),
                     updatedStatus: nextRawStatus,
+                    updatedAt: saveNow.toISOString(),
                     ...(rollbackSchedule.restoredOriginal
                         ? { schedulePatch: rollbackSchedule.patch, restoredOriginalSchedule: true }
                         : {}),
@@ -888,25 +941,28 @@ export async function updateJobExecutionStatus(
                 });
             });
 
-            const earlyCompletion = computeEarlyCompletionSchedulePatch(job, 'Completato Prod.');
+            const saveNow = new Date();
+            const earlyCompletion = computeEarlyCompletionSchedulePatch(job, 'Completato Prod.', saveNow);
 
             batch.update(jobRef, {
                 status: 'completed',
-                overallEndTime: admin.firestore.Timestamp.now(),
+                overallEndTime: admin.firestore.Timestamp.fromDate(saveNow),
                 forcedCompletion: true,
                 phases: updatedPhases,
                 ...(earlyCompletion.movedEarly ? earlyCompletion.patch : {}),
-                updatedAt: admin.firestore.Timestamp.now()
+                updatedAt: admin.firestore.Timestamp.fromDate(saveNow)
             });
 
             await batch.commit();
             await bumpMrpSyncVersion('jobsBom', 'programmazione:updateJobExecutionStatus:Completato');
+            revalidatePath('/admin/programmazione');
             revalidatePath('/admin/production-console');
             return {
                 success: true,
                 message: `Commessa ${job.ordinePF || jobId} completata con successo.`,
                 updatedPhases: serializeForClient(updatedPhases),
                 updatedStatus: 'completed',
+                updatedAt: saveNow.toISOString(),
                 ...(earlyCompletion.movedEarly
                     ? {
                         movedEarly: true,
@@ -949,20 +1005,22 @@ export async function updateJobExecutionStatus(
                 });
             });
 
-            const earlyCompletion = computeEarlyCompletionSchedulePatch(job, 'Spedito');
+            const saveNow = new Date();
+            const earlyCompletion = computeEarlyCompletionSchedulePatch(job, 'Spedito', saveNow);
 
             batch.update(jobRef, {
                 status: 'SPEDITA',
-                overallEndTime: admin.firestore.Timestamp.now(),
+                overallEndTime: admin.firestore.Timestamp.fromDate(saveNow),
                 forcedCompletion: true,
                 phases: updatedPhases,
                 ...(earlyCompletion.movedEarly ? earlyCompletion.patch : {}),
                 lastStatusChange: admin.firestore.FieldValue.serverTimestamp(),
-                updatedAt: admin.firestore.Timestamp.now()
+                updatedAt: admin.firestore.Timestamp.fromDate(saveNow)
             });
 
             await batch.commit();
             await bumpMrpSyncVersion('jobsBom', 'programmazione:updateJobExecutionStatus:Spedito');
+            revalidatePath('/admin/programmazione');
             revalidatePath('/admin/production-console');
             revalidatePath('/operator/packing');
             return {
@@ -970,6 +1028,7 @@ export async function updateJobExecutionStatus(
                 message: `Commessa ${job.ordinePF || jobId} contrassegnata come spedita.`,
                 updatedPhases: serializeForClient(updatedPhases),
                 updatedStatus: 'SPEDITA',
+                updatedAt: saveNow.toISOString(),
                 ...(earlyCompletion.movedEarly
                     ? {
                         movedEarly: true,
@@ -1007,6 +1066,7 @@ export async function updateJobStatus(jobId: string, newStatus: string): Promise
             updatedAt: admin.firestore.Timestamp.now(),
         });
         await bumpMrpSyncVersion('jobsBom', 'programmazione:updateJobStatus');
+        revalidatePath('/admin/programmazione');
         return { success: true, message: `Stato aggiornato a ${newStatus}.` };
     } catch (error: any) {
         return { success: false, message: error?.message || "Errore durante l'aggiornamento dello stato." };
@@ -1019,7 +1079,7 @@ export async function updateJobStatus(jobId: string, newStatus: string): Promise
 export async function updateJobNote(
     jobId: string,
     note: string
-): Promise<{ success: boolean; message: string; note?: string }> {
+): Promise<{ success: boolean; message: string; note?: string; updatedAt?: string }> {
     try {
         await ensureAdmin();
         const cleanId = (jobId || '').trim();
@@ -1033,16 +1093,19 @@ export async function updateJobNote(
             return { success: false, message: "Commessa non trovata su Firestore." };
         }
 
+        const saveNow = new Date();
         await jobRef.update({
             note: cleanNote,
-            updatedAt: admin.firestore.Timestamp.now(),
+            updatedAt: admin.firestore.Timestamp.fromDate(saveNow),
         });
         await bumpMrpSyncVersion('jobsBom', 'programmazione:updateJobNote');
+        revalidatePath('/admin/programmazione');
 
         return {
             success: true,
             message: cleanNote ? "Nota commessa salvata con successo." : "Nota commessa rimossa.",
             note: cleanNote,
+            updatedAt: saveNow.toISOString(),
         };
     } catch (error: any) {
         console.error("Errore in updateJobNote:", error);
@@ -1078,6 +1141,7 @@ export async function updateJobDeliveryDate(
 
         await adminDb.collection("jobOrders").doc(jobId).update(updatePayload);
         await bumpMrpSyncVersion('jobsBom', 'programmazione:updateJobDeliveryDate');
+        revalidatePath('/admin/programmazione');
         return {
             success: true,
             message: 'Data di consegna aggiornata con successo.',
@@ -1137,6 +1201,7 @@ export async function updateJobAssignedWeek(
 
         await adminDb.collection("jobOrders").doc(jobId).update(payload);
         await bumpMrpSyncVersion('jobsBom', 'programmazione:updateJobAssignedWeek');
+        revalidatePath('/admin/programmazione');
         return {
             success: true,
             message: 'Settimana aggiornata con successo.',
@@ -1302,6 +1367,7 @@ export async function saveQuickJobOrder(data: {
 
         await docRef.set(newJob);
         await bumpMrpSyncVersion('jobsBom', 'programmazione:saveQuickJobOrder');
+        revalidatePath('/admin/programmazione');
         return { success: true, message: `Commessa ${ordinePF} creata con successo.`, job: newJob as JobOrder };
     } catch (e: any) {
         console.error("Errore saveQuickJobOrder:", e);
@@ -1579,8 +1645,8 @@ export async function saveManualMultiJobOrders(items: {
         await batch.commit();
         await bumpMrpSyncVersion('jobsBom', 'programmazione:saveManualMultiJobOrders');
 
-        // FASE 91: Evita RSC revalidation massiva di /admin/programmazione dentro la Server Action
         revalidatePath('/admin/data-management');
+        revalidatePath('/admin/programmazione');
         revalidatePath('/admin/production-console');
 
         return {
@@ -1600,11 +1666,12 @@ export async function saveManualMultiJobOrders(items: {
 export async function bulkUpdateJobDeliveryDate(
     jobIds: string[],
     newDate: string
-): Promise<{ success: boolean; message: string; updatedCount: number }> {
+): Promise<{ success: boolean; message: string; updatedCount: number; updatedAt?: string }> {
     try {
         await ensureAdmin();
         const val = (newDate || '').trim();
         const { isoWeek, weekYear, targetWeek } = computeWeekFieldsFromDeliveryDate(val);
+        const nowIso = new Date().toISOString();
 
         const batchSize = 450;
         for (let i = 0; i < jobIds.length; i += batchSize) {
@@ -1619,17 +1686,17 @@ export async function bulkUpdateJobDeliveryDate(
                     isoWeek,
                     weekYear,
                     targetWeek,
-                    updatedAt: new Date().toISOString(),
+                    updatedAt: nowIso,
                 };
                 batch.update(ref, updatePayload);
             });
             await batch.commit();
         }
 
-        // FASE 91: Evita RSC revalidation massiva di /admin/programmazione dentro la Server Action
         await bumpMrpSyncVersion('jobsBom', 'programmazione:bulkUpdateJobDeliveryDate');
         revalidatePath('/admin/data-management');
-        return { success: true, message: `Data consegna aggiornata su ${jobIds.length} commesse.`, updatedCount: jobIds.length };
+        revalidatePath('/admin/programmazione');
+        return { success: true, message: `Data consegna aggiornata su ${jobIds.length} commesse.`, updatedCount: jobIds.length, updatedAt: nowIso };
     } catch (error: any) {
         console.error("Errore bulkUpdateJobDeliveryDate:", error);
         return { success: false, message: error?.message || "Errore durante l'aggiornamento massivo della data.", updatedCount: 0 };
@@ -1645,6 +1712,7 @@ export async function bulkShipJobs(
     success: boolean;
     message: string;
     count: number;
+    updatedAt?: string;
     movedEarlyCount?: number;
     earlyTargetDateDisplay?: string;
     earlyTargetWeekLabel?: string;
@@ -1658,6 +1726,7 @@ export async function bulkShipJobs(
         }
 
         const now = new Date();
+        const nowIso = now.toISOString();
         const batchSize = 250; // <= 400 ops Firestore WriteBatch limit
         const updatedSchedules: Record<string, EarlyCompletionSchedulePatch> = {};
         let movedEarlyCount = 0;
@@ -1687,24 +1756,25 @@ export async function bulkShipJobs(
 
                 batch.update(ref, {
                     status: 'SPEDITA',
-                    overallEndTime: admin.firestore.Timestamp.now(),
+                    overallEndTime: admin.firestore.Timestamp.fromDate(now),
                     forcedCompletion: true,
                     ...(earlyCompletion.movedEarly ? earlyCompletion.patch : {}),
                     lastStatusChange: admin.firestore.FieldValue.serverTimestamp(),
-                    updatedAt: admin.firestore.Timestamp.now()
+                    updatedAt: admin.firestore.Timestamp.fromDate(now)
                 });
             });
             await batch.commit();
         }
 
-        // FASE 91: Evita RSC revalidation massiva di /admin/programmazione dentro la Server Action
         await bumpMrpSyncVersion('jobsBom', 'programmazione:bulkShipJobs');
+        revalidatePath('/admin/programmazione');
         revalidatePath('/admin/production-console');
         revalidatePath('/operator/packing');
         return {
             success: true,
             message: `${cleanIds.length} commesse contrassegnate come SPEDITE.`,
             count: cleanIds.length,
+            updatedAt: nowIso,
             movedEarlyCount,
             earlyTargetDateDisplay,
             earlyTargetWeekLabel,
@@ -1833,8 +1903,8 @@ export async function bulkStartProductionAndPrint(
             await Promise.all(commitPromises);
         }
 
-        // FASE 91: Evita RSC revalidation massiva di /admin/programmazione dentro la Server Action
         revalidatePath('/admin/data-management');
+        revalidatePath('/admin/programmazione');
         revalidatePath('/admin/production-console');
 
         const nextOdl = await getNextOdlNumber().catch(() => undefined);
@@ -1884,14 +1954,14 @@ export async function bulkStartProduction(
     message: string; 
     error?: string;
     nextOdl?: string;
-    startedJobs: { id: string; ordinePF: string; numeroODLInterno?: string }[];
+    startedJobs: { id: string; ordinePF: string; numeroODLInterno?: string; updatedAt?: string }[];
     skippedNoDate: string[];
     skippedNoCycle: string[];
     skippedOther?: { ordinePF: string; reason: string }[];
 }> {
     try {
         await ensureAdmin();
-        const startedJobs: { id: string; ordinePF: string; numeroODLInterno?: string }[] = [];
+        const startedJobs: { id: string; ordinePF: string; numeroODLInterno?: string; updatedAt?: string }[] = [];
         const skippedNoDate: string[] = [];
         const skippedNoCycle: string[] = [];
         const skippedOther: { ordinePF: string; reason: string }[] = [];
@@ -1950,6 +2020,7 @@ export async function bulkStartProduction(
                     id,
                     ordinePF: jobLabel,
                     numeroODLInterno: odlNum,
+                    updatedAt: res.updatedAt,
                 });
             } else {
                 console.warn(`Impossibile avviare commessa ${id}:`, res.message);
@@ -1964,8 +2035,8 @@ export async function bulkStartProduction(
             }
         }
 
-        // FASE 91: Evita RSC revalidation massiva di /admin/programmazione dentro la Server Action
         revalidatePath('/admin/data-management');
+        revalidatePath('/admin/programmazione');
         revalidatePath('/admin/production-console');
 
         const nextOdl = await getNextOdlNumber().catch(() => undefined);
@@ -2035,8 +2106,8 @@ export async function bulkMarkJobsAsPrinted(
             await Promise.all(commitPromises);
         }
 
-        // FASE 91: Evita RSC revalidation massiva di /admin/programmazione dentro la Server Action
         revalidatePath('/admin/data-management');
+        revalidatePath('/admin/programmazione');
         return { success: true, message: `${cleanIds.length} commesse contrassegnate come stampate.` };
     } catch (e: any) {
         console.error("Errore durante bulkMarkJobsAsPrinted:", e);
@@ -2904,8 +2975,8 @@ export async function deleteJobOrder(
         await docRef.delete();
         await bumpMrpSyncVersion('jobsBom', 'programmazione:deleteJobOrder');
 
-        // FASE 91: Evita RSC revalidation massiva di /admin/programmazione dentro la Server Action
         revalidatePath('/admin/data-management');
+        revalidatePath('/admin/programmazione');
         revalidatePath('/admin/production-console');
 
         return {
@@ -2974,9 +3045,9 @@ export async function bulkDeleteJobOrders(
             await batch.commit();
         }
 
-        // FASE 91: Evita RSC revalidation massiva di /admin/programmazione dentro la Server Action
         await bumpMrpSyncVersion('jobsBom', 'programmazione:bulkDeleteJobOrders');
         revalidatePath('/admin/data-management');
+        revalidatePath('/admin/programmazione');
         revalidatePath('/admin/production-console');
 
         let msg = `${eligibleIds.length} commesse eliminate definitivamente.`;
@@ -3127,9 +3198,9 @@ export async function muteMaterialOnJob(jobId: string, materialCode: string): Pr
             updatedAt: admin.firestore.Timestamp.now()
         });
 
-        // FASE 91: Evita RSC revalidation massiva di /admin/programmazione dentro la Server Action
         await bumpMrpSyncVersion('jobsBom', 'programmazione:muteMaterialOnJob');
         revalidatePath('/admin/data-management');
+        revalidatePath('/admin/programmazione');
         return { success: true, message: `Materiale ${cleanCode} silenziato con successo per la commessa.` };
     } catch (error: any) {
         console.error("Errore in muteMaterialOnJob:", error);
@@ -3158,9 +3229,9 @@ export async function unmuteMaterialOnJob(jobId: string, materialCode: string): 
             updatedAt: admin.firestore.Timestamp.now()
         });
 
-        // FASE 91: Evita RSC revalidation massiva di /admin/programmazione dentro la Server Action
         await bumpMrpSyncVersion('jobsBom', 'programmazione:unmuteMaterialOnJob');
         revalidatePath('/admin/data-management');
+        revalidatePath('/admin/programmazione');
         return { success: true, message: `Materiale ${cleanCode} riattivato con successo per la commessa.` };
     } catch (error: any) {
         console.error("Errore in unmuteMaterialOnJob:", error);
@@ -3198,9 +3269,9 @@ export async function toggleExternalizedMaterial(
             updatedAt: admin.firestore.Timestamp.now()
         });
 
-        // FASE 91: Evita RSC revalidation massiva di /admin/programmazione dentro la Server Action
         await bumpMrpSyncVersion('jobsBom', 'programmazione:toggleExternalizedMaterial');
         revalidatePath('/admin/data-management');
+        revalidatePath('/admin/programmazione');
         return { 
             success: true, 
             message: isExternalized 
@@ -3240,9 +3311,9 @@ export async function updateExternalizedMaterials(
             updatedAt: admin.firestore.Timestamp.now()
         });
 
-        // FASE 91: Evita RSC revalidation massiva di /admin/programmazione dentro la Server Action
         await bumpMrpSyncVersion('jobsBom', 'programmazione:updateExternalizedMaterials');
         revalidatePath('/admin/data-management');
+        revalidatePath('/admin/programmazione');
         return { 
             success: true, 
             message: cleanMaterials.length > 0 
@@ -3423,9 +3494,9 @@ export async function splitJobOrder(
         });
 
         if (txResult.success) {
-            // FASE 91: Evita RSC revalidation massiva di /admin/programmazione dentro la Server Action
             await bumpMrpSyncVersion('jobsBom', 'programmazione:splitJobOrder');
             revalidatePath('/admin/data-management');
+            revalidatePath('/admin/programmazione');
             revalidatePath('/admin/production-console');
         }
 

@@ -358,8 +358,10 @@ export function ContoLavoroModal({
       }
 
       if (isSuccess) {
-        router.refresh();
         onClose();
+        if (!onSave) {
+          router.refresh();
+        }
       }
     } catch (err: any) {
       toast({

@@ -10,7 +10,8 @@ import { ensureAdmin } from '@/lib/server-auth';
 import type { JobOrder, JobPhase, Department, Operator, WorkGroup, MaterialWithdrawal, RawMaterial, WorkPhaseTemplate, Article } from '@/types';
 import { getProductionTimeAnalysisReport as fetchProductionTimeAnalysisReport } from '@/app/admin/reports/actions';
 import { pulseOperatorsForJob } from '@/lib/job-sync-server';
-import { areJobIdsEquivalent, convertTimestampsToDates, normalizeDateStr, parseRobustDate } from '@/lib/utils';
+import { areJobIdsEquivalent, convertTimestampsToDates, normalizeDateStr, parseRobustDate, serializeForClient } from '@/lib/utils';
+import { bumpMrpSyncVersion } from '@/lib/mrp-sync';
 import { getOverallStatus } from '@/lib/types';
 import { getGlobalSettings } from '@/lib/settings-actions';
 import { DEFAULT_GLOBAL_SETTINGS } from '@/lib/settings-types';
@@ -144,11 +145,29 @@ async function loadConsolePhaseRuntimeContext(): Promise<{
     };
 }
 
-export async function forceFinishProduction(jobId: string, uid: string | undefined | null): Promise<{ success: boolean; message: string }> {
+export async function forceFinishProduction(
+  jobId: string,
+  uid: string | undefined | null
+): Promise<{
+  success: boolean;
+  message: string;
+  updatedStatus?: string;
+  updatedPhases?: JobPhase[];
+  updatedAt?: string;
+  schedulePatch?: Record<string, any>;
+}> {
   try {
     await ensureAdmin(uid);
     const { phaseTypes, departments } = await loadConsolePhaseRuntimeContext();
     const isGroup = jobId.startsWith('group-');
+    const saveNow = new Date();
+    const saveNowIso = saveNow.toISOString();
+    let txOutcome: {
+      status: string;
+      phases: JobPhase[];
+      schedulePatch?: Record<string, any>;
+    } | null = null;
+
     await adminDb.runTransaction(async (transaction: admin.firestore.Transaction) => {
         const { itemRef, itemSnap: snap } = await getItemRefAndSnap(adminDb, jobId, transaction);
         if (!snap.exists) throw new Error('Elemento non trovato.');
@@ -218,12 +237,21 @@ export async function forceFinishProduction(jobId: string, uid: string | undefin
         }
 
         updates.status = finalStatus;
+        updates.updatedAt = admin.firestore.Timestamp.fromDate(saveNow);
+        let earlySchedulePatch: Record<string, any> | undefined;
         if (!isGroup) {
             const earlyMove = computeEarlyCompletionSchedulePatch(item, finalStatus);
             if (earlyMove.movedEarly) {
+                earlySchedulePatch = earlyMove.patch;
                 Object.assign(updates, earlyMove.patch);
             }
         }
+
+        txOutcome = {
+            status: finalStatus,
+            phases: finalPhases,
+            ...(earlySchedulePatch ? { schedulePatch: earlySchedulePatch } : {}),
+        };
 
         transaction.update(itemRef, updates);
 
@@ -245,9 +273,24 @@ export async function forceFinishProduction(jobId: string, uid: string | undefin
         }
     });
 
+    await bumpMrpSyncVersion('jobsBom', 'production-console:forceFinishProduction');
     revalidatePath('/admin/production-console');
+    revalidatePath('/admin/programmazione');
     await pulseOperatorsForJob(jobId);
-    return { success: true, message: `Produzione forzata con successo.` };
+    return {
+      success: true,
+      message: `Produzione forzata con successo.`,
+      ...(txOutcome
+        ? {
+            updatedStatus: (txOutcome as any).status,
+            updatedPhases: serializeForClient((txOutcome as any).phases),
+            schedulePatch: (txOutcome as any).schedulePatch
+              ? serializeForClient((txOutcome as any).schedulePatch)
+              : undefined,
+          }
+        : {}),
+      updatedAt: saveNowIso,
+    };
 
   } catch (error) { 
     return { success: false, message: error instanceof Error ? error.message : "Errore durante la forzatura." }; 

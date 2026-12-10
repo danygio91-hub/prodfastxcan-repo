@@ -543,9 +543,10 @@ export function ManualMultiAddModal({
 
         if (onJobsCreated && res.jobs) {
           onJobsCreated(res.jobs);
+        } else {
+          router.refresh();
         }
 
-        router.refresh();
         handleClearAll();
         onClose();
       } else {

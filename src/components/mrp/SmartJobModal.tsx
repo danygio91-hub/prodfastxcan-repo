@@ -212,10 +212,8 @@ export function SmartJobModal({ isOpen, onClose, settings: globalSettings, initi
           }
           onClose();
         } else {
-          startTransition(() => {
-            onClose();
-            router.refresh();
-          });
+          onClose();
+          router.refresh();
         }
       } else {
         toast({ variant: "destructive", title: "Errore", description: res.message });

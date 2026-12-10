@@ -902,7 +902,7 @@ export async function getNextOdlNumber(): Promise<string> {
     return nextOdl;
 }
 
-export async function createODL(jobId: string, manualOdlNumberStr?: string): Promise<{ success: boolean; message: string; error?: string; odlNumber?: string }> {
+export async function createODL(jobId: string, manualOdlNumberStr?: string): Promise<{ success: boolean; message: string; error?: string; odlNumber?: string; updatedAt?: string }> {
     try {
         await ensureOdlNumeratorInitialized();
 
@@ -1101,10 +1101,16 @@ export async function createODL(jobId: string, manualOdlNumberStr?: string): Pro
 
         await bumpMrpSyncVersion('jobsBom', 'data-management:createODL');
         revalidatePath('/admin/data-management');
+        revalidatePath('/admin/programmazione');
         revalidatePath('/admin/production-console');
         revalidatePath('/admin/resource-planning');
 
-        return { success: true, message: `ODL #${result} avviato con successo.`, odlNumber: result };
+        return {
+            success: true,
+            message: `ODL #${result} avviato con successo.`,
+            odlNumber: result,
+            updatedAt: now.toISOString(),
+        };
     } catch (error) {
         console.error("Error in createODL:", error);
         const errMsg = error instanceof Error ? error.message : "Errore interno durante l'avvio.";
@@ -1359,11 +1365,12 @@ export async function updateJobOrder(jobId: string, data: {
         }
 
         if (displayStatus === 'In Produzione') {
-            const nowIso = new Date().toISOString();
+            const saveNow = new Date();
+            const nowIso = saveNow.toISOString();
             const inProdUpdate: Record<string, any> = {
                 dataFinePreparazione: normalizedPrep,
                 dataConsegnaFinale: normalizedDelivery,
-                updatedAt: admin.firestore.Timestamp.now(),
+                updatedAt: admin.firestore.Timestamp.fromDate(saveNow),
             };
             const clientUpdatedFields: Partial<JobOrder> = {
                 id: jobId,
@@ -1414,6 +1421,8 @@ export async function updateJobOrder(jobId: string, data: {
         const parsedExpectedMinutes = data.expectedMinutes !== undefined ? parseSafeDecimal(data.expectedMinutes, 0) : undefined;
 
         // Logic: Only update phases if the work cycle has changed
+        const saveNow = new Date();
+        const saveNowIso = saveNow.toISOString();
         const normalizedDept = normalizeDepartmentCode(data.department) || (data.department || '').trim();
         const updatePayload: any = {
             cliente: (data.cliente || '').trim(),
@@ -1422,7 +1431,7 @@ export async function updateJobOrder(jobId: string, data: {
             department: normalizedDept,
             dataFinePreparazione: normalizedPrep,
             dataConsegnaFinale: normalizedDelivery,
-            updatedAt: admin.firestore.Timestamp.now()
+            updatedAt: admin.firestore.Timestamp.fromDate(saveNow)
         };
 
         if (finalArticle) {
@@ -1666,7 +1675,7 @@ export async function updateJobOrder(jobId: string, data: {
             ordinePF: (data.ordinePF || '').trim(),
             details: finalArticle || job.details,
             ...(shouldResetManualWeek ? { isManualWeekOverride: false } : {}),
-            updatedAt: new Date().toISOString()
+            updatedAt: saveNowIso
         });
         if (shouldResetManualWeek) {
             (safeUpdatedFields as any).assignedDate = undefined;
