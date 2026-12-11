@@ -77,6 +77,7 @@ import { DualModeScannerPanel } from '@/components/scanner/DualModeScannerPanel'
 import { sanitizeHidScanFrame } from '@/lib/qr-scanner-utils';
 import {
   computeInventoryMetrics,
+  evaluateLotPackagingChange,
   getAggregatedLotsForMaterial,
   getAllowedInventoryInputUnits,
   normInventoryLot,
@@ -112,6 +113,22 @@ export default function InventoryPage() {
   const [isRefreshingSession, setIsRefreshingSession] = useState(false);
   const [isLottoScanOpen, setIsLottoScanOpen] = useState(false);
   const [showAllPackaging, setShowAllPackaging] = useState(false);
+  const lastSyncedLotNormRef = useRef<string>('');
+
+  const resolveLotPackagingId = useCallback(
+    (lot?: AggregatedMaterialLot | null): string => {
+      if (lot?.packagingId) return lot.packagingId;
+      if (lot && lot.tareWeight > 0 && lot.tareName) {
+        const cleanName = lot.tareName.trim().toLowerCase();
+        const byName = packagingItems.find(
+          (p) => p.name.trim().toLowerCase() === cleanName
+        );
+        if (byName) return byName.id;
+      }
+      return 'none';
+    },
+    [packagingItems]
+  );
 
   // Manual search / autocomplete state
   const [searchQuery, setSearchQuery] = useState('');
@@ -258,12 +275,15 @@ export default function InventoryPage() {
 
       const allowedUnits = getAllowedInventoryInputUnits(material.unitOfMeasure);
       const defaultUnit = allowedUnits[0] || material.unitOfMeasure;
+      lastSyncedLotNormRef.current = matchedLot
+        ? matchedLot.normLotto
+        : normInventoryLot(chosenLotto);
 
       if (operator) {
         form.reset({
           materialId: material.id,
           lotto: chosenLotto,
-          packagingId: defaultUnit === 'kg' ? (matchedLot?.packagingId || 'none') : 'none',
+          packagingId: resolveLotPackagingId(matchedLot),
           operatorId: operator.id,
           operatorName: operator.nome,
           inputUnit: defaultUnit,
@@ -272,7 +292,7 @@ export default function InventoryPage() {
       }
       setStep('form');
     },
-    [form, operator]
+    [form, operator, resolveLotPackagingId]
   );
 
   const handleMaterialScanned = useCallback(
@@ -297,36 +317,29 @@ export default function InventoryPage() {
 
   const handleSelectLotChip = useCallback(
     (lot: AggregatedMaterialLot) => {
+      lastSyncedLotNormRef.current = lot.normLotto;
       form.setValue('lotto', lot.lotto, { shouldValidate: true });
-      if (inputUnit === 'kg' && lot.packagingId) {
-        form.setValue('packagingId', lot.packagingId, { shouldValidate: true });
-      } else if (inputUnit !== 'kg') {
-        form.setValue('packagingId', 'none', { shouldValidate: true });
-      }
+      form.setValue('packagingId', resolveLotPackagingId(lot), { shouldValidate: true });
     },
-    [form, inputUnit]
+    [form, resolveLotPackagingId]
   );
 
   const handleLottoScanned = useCallback(
     (code: string) => {
       const trimmed = sanitizeHidScanFrame(code).trim();
       if (!trimmed) return;
+      const normCode = normInventoryLot(trimmed);
+      lastSyncedLotNormRef.current = normCode;
       form.setValue('lotto', trimmed, { shouldValidate: true });
-      const matched = aggregatedLots.find(
-        (l) => l.normLotto === normInventoryLot(trimmed)
-      );
-      if (inputUnit === 'kg' && matched?.packagingId) {
-        form.setValue('packagingId', matched.packagingId, { shouldValidate: true });
-      } else if (inputUnit !== 'kg') {
-        form.setValue('packagingId', 'none', { shouldValidate: true });
-      }
+      const matched = aggregatedLots.find((l) => l.normLotto === normCode);
+      form.setValue('packagingId', resolveLotPackagingId(matched), { shouldValidate: true });
       setIsLottoScanOpen(false);
       toast({
         title: 'Lotto Scansionato',
         description: `Lotto "${trimmed}" selezionato.`,
       });
     },
-    [form, toast, aggregatedLots, inputUnit]
+    [form, toast, aggregatedLots, resolveLotPackagingId]
   );
 
   const onSubmit = async (values: InventoryFormValues) => {
@@ -376,16 +389,45 @@ export default function InventoryPage() {
   const resetFlow = () => {
     setScannedMaterial(null);
     setShowAllPackaging(false);
+    lastSyncedLotNormRef.current = '';
     form.reset();
     setStep('scan_material');
   };
 
-  // Forza packagingId = 'none' quando l'unità non è KG (conteggio diretto)
+  // FASE 138: Sincronizza automaticamente l'imballo predefinito quando l'operatore digita un diverso lotto esistente,
+  // senza mai azzerare silenziosamente packagingId nei conteggi diretti (n / mt).
   useEffect(() => {
-    if (inputUnit !== 'kg' && selectedPackagingId !== 'none') {
-      form.setValue('packagingId', 'none', { shouldValidate: true });
-    }
-  }, [inputUnit, selectedPackagingId, form]);
+    if (step !== 'form' || !activeLotIdentikit) return;
+    if (lastSyncedLotNormRef.current === activeLotIdentikit.normLotto) return;
+    lastSyncedLotNormRef.current = activeLotIdentikit.normLotto;
+    form.setValue('packagingId', resolveLotPackagingId(activeLotIdentikit), {
+      shouldValidate: true,
+    });
+  }, [step, activeLotIdentikit, form, resolveLotPackagingId]);
+
+  const livePackagingChange = useMemo(() => {
+    if (!scannedMaterial || !activeLotIdentikit) return null;
+    const isExplicitZero =
+      rawEnteredQuantity !== undefined &&
+      rawEnteredQuantity !== null &&
+      String(rawEnteredQuantity).trim() !== '' &&
+      Number(rawEnteredQuantity) === 0;
+    const previewQty = isExplicitZero ? 0 : 1;
+    const selectedPkg = packagingItems.find((p) => p.id === selectedPackagingId);
+    return evaluateLotPackagingChange({
+      inputQuantity: previewQty,
+      matchingLot: activeLotIdentikit,
+      newPackagingId: selectedPackagingId,
+      newTareWeight: selectedPkg?.weightKg ?? 0,
+      newTareName: selectedPkg?.name,
+    });
+  }, [
+    scannedMaterial,
+    activeLotIdentikit,
+    rawEnteredQuantity,
+    packagingItems,
+    selectedPackagingId,
+  ]);
 
   // Available units for universal input selector (guidato dalla matrice SSoT)
   const availableInputUnits = useMemo<UnitOfMeasure[]>(() => {
@@ -859,13 +901,6 @@ export default function InventoryPage() {
                                   variant={isSelected ? 'default' : 'outline'}
                                   onClick={() => {
                                     field.onChange(u);
-                                    if (u !== 'kg') {
-                                      form.setValue('packagingId', 'none', { shouldValidate: true });
-                                    } else if (activeLotIdentikit?.packagingId) {
-                                      form.setValue('packagingId', activeLotIdentikit.packagingId, {
-                                        shouldValidate: true,
-                                      });
-                                    }
                                   }}
                                   className="h-10 font-bold uppercase"
                                 >
@@ -879,13 +914,8 @@ export default function InventoryPage() {
                       )}
                     />
 
-                    {/* Input Quantità Rilevata (con supporto 0) e Tara (visibile solo per pesatura KG) */}
-                    <div
-                      className={cn(
-                        'grid grid-cols-1 gap-4',
-                        inputUnit === 'kg' ? 'sm:grid-cols-2' : 'sm:grid-cols-1'
-                      )}
-                    >
+                    {/* Input Quantità Rilevata (con supporto 0) e Selettore Imballo / Tara Lotto (attivo sia in KG che in Conta Diretta N/MT) */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                       <FormField
                         control={form.control}
                         name="inputQuantity"
@@ -929,50 +959,74 @@ export default function InventoryPage() {
                         )}
                       />
 
-                      {inputUnit === 'kg' && (
-                        <FormField
-                          control={form.control}
-                          name="packagingId"
-                          render={({ field }) => (
-                            <FormItem>
-                              <div className="flex items-center justify-between gap-2">
-                                <FormLabel className="flex items-center font-semibold">
-                                  <Archive className="mr-1.5 h-4 w-4" />
-                                  Tara (Imballo)
-                                </FormLabel>
-                                {hasFilteredPackagingSubset && (
-                                  <Button
-                                    type="button"
-                                    variant="ghost"
-                                    size="sm"
-                                    className="h-6 px-2 text-[11px] text-muted-foreground hover:text-foreground"
-                                    onClick={() => setShowAllPackaging((prev) => !prev)}
-                                  >
-                                    {showAllPackaging ? 'Solo compatibili' : 'Mostra tutti gli imballi'}
-                                  </Button>
-                                )}
-                              </div>
-                              <Select onValueChange={field.onChange} value={field.value || 'none'}>
-                                <FormControl>
-                                  <SelectTrigger>
-                                    <SelectValue placeholder="Nessuna" />
-                                  </SelectTrigger>
-                                </FormControl>
-                                <SelectContent>
-                                  <SelectItem value="none">Nessuna Tara (0.000 kg)</SelectItem>
-                                  {displayedPackagingItems.map((item) => (
-                                    <SelectItem key={item.id} value={item.id}>
-                                      {item.name} ({item.weightKg.toFixed(3)} kg)
-                                    </SelectItem>
-                                  ))}
-                                </SelectContent>
-                              </Select>
-                              <FormMessage />
-                            </FormItem>
-                          )}
-                        />
-                      )}
+                      <FormField
+                        control={form.control}
+                        name="packagingId"
+                        render={({ field }) => (
+                          <FormItem>
+                            <div className="flex items-center justify-between gap-2">
+                              <FormLabel className="flex items-center font-semibold">
+                                <Archive className="mr-1.5 h-4 w-4" />
+                                {inputUnit === 'kg'
+                                  ? 'Tara (Imballo)'
+                                  : 'Imballo / Tara Lotto (opzionale)'}
+                              </FormLabel>
+                              {hasFilteredPackagingSubset && (
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="sm"
+                                  className="h-6 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+                                  onClick={() => setShowAllPackaging((prev) => !prev)}
+                                >
+                                  {showAllPackaging ? 'Solo compatibili' : 'Mostra tutti gli imballi'}
+                                </Button>
+                              )}
+                            </div>
+                            <Select onValueChange={field.onChange} value={field.value || 'none'}>
+                              <FormControl>
+                                <SelectTrigger>
+                                  <SelectValue placeholder="Nessuna" />
+                                </SelectTrigger>
+                              </FormControl>
+                              <SelectContent>
+                                <SelectItem value="none">Nessuna Tara (0.000 kg)</SelectItem>
+                                {displayedPackagingItems.map((item) => (
+                                  <SelectItem key={item.id} value={item.id}>
+                                    {item.name} ({item.weightKg.toFixed(3)} kg)
+                                  </SelectItem>
+                                ))}
+                              </SelectContent>
+                            </Select>
+                            <FormMessage />
+                          </FormItem>
+                        )}
+                      />
                     </div>
+
+                    {livePackagingChange?.packagingChanged && (
+                      <div className="rounded-lg border border-sky-500/50 bg-sky-500/10 px-3 py-2 flex items-center justify-between gap-2 flex-wrap text-xs text-sky-800 dark:text-sky-200">
+                        <div className="flex items-center gap-2 font-semibold">
+                          <Archive className="h-4 w-4 text-sky-600 dark:text-sky-400 shrink-0" />
+                          <span>
+                            Cambio Imballo Lotto:{' '}
+                            <span className="font-mono">{livePackagingChange.previousTareName}</span>{' '}
+                            →{' '}
+                            <span className="font-mono underline">
+                              {livePackagingChange.newTareName}
+                            </span>
+                          </span>
+                        </div>
+                        <Badge
+                          variant="outline"
+                          className="border-sky-500/60 text-sky-700 dark:text-sky-300 text-[10px]"
+                        >
+                          {inputUnit === 'kg'
+                            ? 'Sottrae nuova tara e aggiorna lotto'
+                            : 'Conta diretta invariata · aggiorna imballo lotto'}
+                        </Badge>
+                      </div>
+                    )}
 
                     {liveMetrics?.hasNegativeNetWarning && (
                       <Alert variant="destructive">

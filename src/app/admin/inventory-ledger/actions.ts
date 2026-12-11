@@ -4,17 +4,22 @@ import { adminDb } from '@/lib/firebase-admin';
 import * as admin from 'firebase-admin';
 import { revalidatePath } from 'next/cache';
 import { ensureAdmin } from '@/lib/server-auth';
-import { hydrateMaterialWithWithdrawals } from '@/lib/stock-logic';
+import { hydrateMaterialWithWithdrawals, stripDerivedBatchFields } from '@/lib/stock-logic';
 import { recalculateMaterialStock } from '@/lib/stock-sync';
 import { bumpMrpSyncVersion } from '@/lib/mrp-sync';
 import {
+  applyPackagingUpdateToLotBatches,
   computeInventoryMetrics,
   convertUnitsToWeightKg,
+  evaluateLotPackagingChange,
   evaluateLotsForInventorySession,
+  formatPackagingDisplayLabel,
   getAggregatedLotsForMaterial,
   getAllowedInventoryInputUnits,
   normInventoryLot,
+  normalizePackagingId,
   resolveRecordMetrics,
+  restoreBatchPackagingsFromSnapshot,
   toSafeFiniteNumber,
   toSafeUom,
   type AggregatedMaterialLot,
@@ -42,6 +47,7 @@ import type {
   InventorySessionScope,
   MaterialWithdrawal,
   Packaging,
+  PreviousBatchPackagingSnapshot,
   RawMaterial,
   RawMaterialBatch,
   UnitOfMeasure,
@@ -225,6 +231,28 @@ export async function getInventoryLedgerData(): Promise<InventoryLedgerPageData>
 
         const resolvedSessionId = resolveStrictRecordSessionId(rawRec);
 
+        const hasExplicitPkgFlag = typeof rawRec.packagingChanged === 'boolean';
+        const effectiveInputQtyForPkg =
+          rawRec.inputQuantity !== undefined && rawRec.inputQuantity !== null
+            ? toSafeFiniteNumber(rawRec.inputQuantity, 0)
+            : countedUnits;
+        const livePkgCheck =
+          !hasExplicitPkgFlag &&
+          rawRec.status === 'pending' &&
+          !resolvedMetrics.isDirectCount &&
+          matchedLot
+            ? evaluateLotPackagingChange({
+                inputQuantity: effectiveInputQtyForPkg,
+                matchingLot: matchedLot,
+                newPackagingId: rawRec.packagingId,
+                newTareWeight: toSafeFiniteNumber(rawRec.tareWeight, 0),
+                newTareName: rawRec.tareName,
+              })
+            : null;
+        const resolvedPackagingChanged = hasExplicitPkgFlag
+          ? Boolean(rawRec.packagingChanged)
+          : Boolean(livePkgCheck?.packagingChanged);
+
         const enriched: EnrichedLedgerInventoryRecord = {
           ...rawRec,
           id: doc.id,
@@ -237,12 +265,8 @@ export async function getInventoryLedgerData(): Promise<InventoryLedgerPageData>
           uom,
           inputUnit: resolvedMetrics.inputUnit,
           inputQuantity: toSafeFiniteNumber(rawRec.inputQuantity, 0),
-          grossWeight: resolvedMetrics.isDirectCount
-            ? resolvedMetrics.grossWeight
-            : toSafeFiniteNumber(rawRec.grossWeight, resolvedMetrics.grossWeight),
-          tareWeight: resolvedMetrics.isDirectCount
-            ? 0
-            : toSafeFiniteNumber(rawRec.tareWeight, resolvedMetrics.tareWeight),
+          grossWeight: toSafeFiniteNumber(rawRec.grossWeight, resolvedMetrics.grossWeight),
+          tareWeight: toSafeFiniteNumber(rawRec.tareWeight, resolvedMetrics.tareWeight),
           netWeight: Math.max(0, toSafeFiniteNumber(resolvedMetrics.netWeight, 0)),
           countedUnits: Number(countedUnits.toFixed(4)),
           liveTheoreticalUnits: Number(liveTheoreticalUnits.toFixed(4)),
@@ -258,6 +282,31 @@ export async function getInventoryLedgerData(): Promise<InventoryLedgerPageData>
           liveRapportoKgMt: mat?.rapportoKgMt ?? undefined,
           isAnomaly,
           hasNegativeNetWarning: resolvedMetrics.hasNegativeNetWarning,
+          packagingChanged: resolvedPackagingChanged,
+          ...(resolvedPackagingChanged
+            ? {
+                previousPackagingId:
+                  rawRec.previousPackagingId ??
+                  livePkgCheck?.previousPackagingId ??
+                  matchedLot?.packagingId,
+                previousTareName:
+                  rawRec.previousTareName ??
+                  livePkgCheck?.previousTareName ??
+                  (matchedLot
+                    ? formatPackagingDisplayLabel(matchedLot.tareName, matchedLot.tareWeight)
+                    : 'Nessuna Tara'),
+                previousTareWeight:
+                  rawRec.previousTareWeight ??
+                  livePkgCheck?.previousTareWeight ??
+                  toSafeFiniteNumber(matchedLot?.tareWeight, 0),
+                tareName:
+                  rawRec.tareName ??
+                  formatPackagingDisplayLabel(
+                    undefined,
+                    toSafeFiniteNumber(rawRec.tareWeight, 0)
+                  ),
+              }
+            : {}),
           ...(anomalyReason ? { anomalyReason } : {}),
         };
 
@@ -477,11 +526,68 @@ export async function approveLedgerInventoryRecord(
       const deltaWeightKg = convertUnitsToWeightKg(delta, hydrated);
       const uom = hydrated.unitOfMeasure;
 
+      // FASE 138: Packaging / Tare propagation evaluation (applies across NONE, ADD_BATCH, WITHDRAWAL)
+      const effectiveInputQty =
+        record.inputQuantity !== undefined && record.inputQuantity !== null
+          ? toSafeFiniteNumber(record.inputQuantity, 0)
+          : countedUnits;
+      const hasExplicitPackaging =
+        typeof record.packagingChanged === 'boolean' || !metrics.isDirectCount;
+      const recordCleanPkgId = normalizePackagingId(record.packagingId);
+      const recordTareWeight = recordCleanPkgId
+        ? Math.max(0, toSafeFiniteNumber(record.tareWeight, 0))
+        : typeof record.packagingChanged === 'boolean'
+          ? 0
+          : Math.max(0, toSafeFiniteNumber(record.tareWeight, 0));
+      const recordTareName =
+        recordTareWeight <= 0.0001
+          ? 'Nessuna Tara'
+          : formatPackagingDisplayLabel(record.tareName, recordTareWeight);
+
+      const livePkgEval = evaluateLotPackagingChange({
+        inputQuantity: effectiveInputQty,
+        matchingLot,
+        newPackagingId: recordCleanPkgId,
+        newTareWeight: recordTareWeight,
+        newTareName: recordTareName,
+      });
+
+      const shouldUpdateLotPackaging =
+        hasExplicitPackaging &&
+        effectiveInputQty > 0 &&
+        countedUnits > 0 &&
+        Boolean(record.packagingChanged || livePkgEval.packagingChanged);
+
+      const targetLotPackaging = {
+        packagingId: recordCleanPkgId ?? 'none',
+        tareWeight: recordTareWeight,
+        tareName: recordTareName,
+      };
+      const pkgMsgSuffix = shouldUpdateLotPackaging
+        ? ` Imballo lotto aggiornato a "${recordTareName}".`
+        : '';
+
       // 3. WRITES BASED ON DELTA
       if (Math.abs(delta) <= 0.0001) {
-        // Delta = 0: Lot is already aligned
+        // Delta = 0: Lot is already aligned (apply lot packaging change if requested)
+        let baseBatches = stripDerivedBatchFields(hydrated.batches || []);
+        let previousBatchPackagings: PreviousBatchPackagingSnapshot[] | undefined = undefined;
+
+        if (shouldUpdateLotPackaging) {
+          const pkgRes = applyPackagingUpdateToLotBatches(
+            hydrated.batches || [],
+            cleanLotto,
+            targetLotPackaging,
+            hydrated
+          );
+          baseBatches = pkgRes.updatedBatches;
+          if (pkgRes.previousBatchPackagings.length > 0) {
+            previousBatchPackagings = pkgRes.previousBatchPackagings;
+          }
+        }
+
         await recalculateMaterialStock(rawMaterial.id, transaction, {
-          material: hydrated,
+          material: { ...rawMaterial, batches: baseBatches },
           withdrawals,
         });
 
@@ -496,13 +602,44 @@ export async function approveLedgerInventoryRecord(
           missingConversionFactor: false,
           ledgerActionType: 'NONE',
           ledgerRefId: null,
+          ...(previousBatchPackagings ? { previousBatchPackagings } : {}),
         });
 
-        resultMsg = `Lotto ${cleanLotto} (${rawMaterial.code}) già allineato (${countedUnits} ${uom.toUpperCase()}). Nessuna rettifica necessaria.`;
+        resultMsg = `Lotto ${cleanLotto} (${rawMaterial.code}) già allineato (${countedUnits} ${uom.toUpperCase()}).${pkgMsgSuffix || ' Nessuna rettifica necessaria.'}`;
       } else if (delta > 0.0001) {
-        // Delta > 0: Append immutable RETTIFICA_INVENTARIO batch
+        // Delta > 0: Append immutable RETTIFICA_INVENTARIO batch (+ update existing active sub-batches if packaging changed)
         const newBatchId = `batch-inv-ssot-${record.id}`;
-        const tareWeightForBatch = metrics.isDirectCount ? 0 : (record.tareWeight || 0);
+        const priorBatches = (hydrated.batches || []).filter((b) => b.id !== newBatchId);
+        let existingBatches = stripDerivedBatchFields(priorBatches);
+        let previousBatchPackagings: PreviousBatchPackagingSnapshot[] | undefined = undefined;
+
+        if (shouldUpdateLotPackaging) {
+          const pkgRes = applyPackagingUpdateToLotBatches(
+            priorBatches,
+            cleanLotto,
+            targetLotPackaging,
+            hydrated
+          );
+          existingBatches = pkgRes.updatedBatches;
+          if (pkgRes.previousBatchPackagings.length > 0) {
+            previousBatchPackagings = pkgRes.previousBatchPackagings;
+          }
+        }
+
+        const batchPkgId = hasExplicitPackaging
+          ? recordCleanPkgId
+          : normalizePackagingId(matchingLot?.packagingId);
+        const tareWeightForBatch = hasExplicitPackaging
+          ? recordTareWeight
+          : Math.max(0, toSafeFiniteNumber(matchingLot?.tareWeight, 0));
+        const tareNameForBatch =
+          tareWeightForBatch <= 0.0001
+            ? 'Nessuna Tara'
+            : formatPackagingDisplayLabel(
+                hasExplicitPackaging ? recordTareName : matchingLot?.tareName,
+                tareWeightForBatch
+              );
+
         const newBatch: RawMaterialBatch = {
           id: newBatchId,
           inventoryRecordId: record.id,
@@ -514,23 +651,16 @@ export async function approveLedgerInventoryRecord(
           netQuantity: Number(delta.toFixed(4)),
           grossWeight: Number((deltaWeightKg + tareWeightForBatch).toFixed(4)),
           tareWeight: tareWeightForBatch,
-          ...(tareWeightForBatch > 0 && record.tareName ? { tareName: record.tareName } : {}),
-          ...(tareWeightForBatch > 0 && record.packagingId ? { packagingId: record.packagingId } : {}),
+          tareName: tareNameForBatch,
+          ...(batchPkgId ? { packagingId: batchPkgId } : {}),
           isExhausted: false,
         };
 
-        const updatedBatches = [
-          ...(rawMaterial.batches || []).filter((b) => b.id !== newBatchId),
-          newBatch,
-        ];
-        const rehydrated = hydrateMaterialWithWithdrawals(
-          { ...rawMaterial, batches: updatedBatches },
-          withdrawals
-        );
+        const updatedBatches = [...existingBatches, newBatch];
 
-        // FASE 119-BIS: unica scrittura atomica del documento materiale (batches puliti + stock) via recalculateMaterialStock
+        // FASE 119-BIS & 138: unica scrittura atomica del documento materiale (batches puliti + stock) via recalculateMaterialStock
         await recalculateMaterialStock(rawMaterial.id, transaction, {
-          material: rehydrated,
+          material: { ...rawMaterial, batches: updatedBatches },
           withdrawals,
         });
 
@@ -545,11 +675,12 @@ export async function approveLedgerInventoryRecord(
           missingConversionFactor: false,
           ledgerActionType: 'ADD_BATCH',
           ledgerRefId: newBatchId,
+          ...(previousBatchPackagings ? { previousBatchPackagings } : {}),
         });
 
-        resultMsg = `Rettifica Positiva (+${delta} ${uom.toUpperCase()}) applicata sul Lotto ${cleanLotto} (${rawMaterial.code}). Nuova giacenza lotto: ${countedUnits} ${uom.toUpperCase()}.`;
+        resultMsg = `Rettifica Positiva (+${delta} ${uom.toUpperCase()}) applicata sul Lotto ${cleanLotto} (${rawMaterial.code}). Nuova giacenza lotto: ${countedUnits} ${uom.toUpperCase()}.${pkgMsgSuffix}`;
       } else {
-        // Delta < 0: Create append-only withdrawal in materialWithdrawals
+        // Delta < 0: Create append-only withdrawal in materialWithdrawals (+ update active remaining sub-batches if packaging changed)
         const withdrawalId = `w-inv-ssot-${record.id}`;
         const withdrawalRef = adminDb.collection('materialWithdrawals').doc(withdrawalId);
         const absDelta = Number(Math.abs(delta).toFixed(4));
@@ -579,10 +710,25 @@ export async function approveLedgerInventoryRecord(
           { ...newWithdrawal, id: withdrawalId },
         ];
         const rehydrated = hydrateMaterialWithWithdrawals(rawMaterial, updatedWithdrawals);
+        let batchesAfterWithdrawal = stripDerivedBatchFields(rehydrated.batches || []);
+        let previousBatchPackagings: PreviousBatchPackagingSnapshot[] | undefined = undefined;
 
-        // FASE 119-BIS: unica scrittura atomica del documento materiale (batches puliti + stock) via recalculateMaterialStock
+        if (shouldUpdateLotPackaging) {
+          const pkgRes = applyPackagingUpdateToLotBatches(
+            rehydrated.batches || [],
+            cleanLotto,
+            targetLotPackaging,
+            rehydrated
+          );
+          batchesAfterWithdrawal = pkgRes.updatedBatches;
+          if (pkgRes.previousBatchPackagings.length > 0) {
+            previousBatchPackagings = pkgRes.previousBatchPackagings;
+          }
+        }
+
+        // FASE 119-BIS & 138: unica scrittura atomica del documento materiale (batches puliti + stock) via recalculateMaterialStock
         await recalculateMaterialStock(rawMaterial.id, transaction, {
-          material: rehydrated,
+          material: { ...rawMaterial, batches: batchesAfterWithdrawal },
           withdrawals: updatedWithdrawals,
         });
 
@@ -597,9 +743,10 @@ export async function approveLedgerInventoryRecord(
           missingConversionFactor: false,
           ledgerActionType: 'WITHDRAWAL',
           ledgerRefId: withdrawalId,
+          ...(previousBatchPackagings ? { previousBatchPackagings } : {}),
         });
 
-        resultMsg = `Rettifica Negativa (${delta} ${uom.toUpperCase()}) registrata nel Ledger per Lotto ${cleanLotto} (${rawMaterial.code}). Nuova giacenza lotto: ${countedUnits} ${uom.toUpperCase()}.`;
+        resultMsg = `Rettifica Negativa (${delta} ${uom.toUpperCase()}) registrata nel Ledger per Lotto ${cleanLotto} (${rawMaterial.code}). Nuova giacenza lotto: ${countedUnits} ${uom.toUpperCase()}.${pkgMsgSuffix}`;
       }
     });
 
@@ -946,6 +1093,17 @@ export async function revertLedgerInventoryRecord(
           !(b.inventoryRecordId === record.id && b.type === 'RETTIFICA_INVENTARIO')
       );
 
+      // FASE 138: Restore original lot packaging / tare / grossWeight if changed during approval
+      if (
+        Array.isArray(record.previousBatchPackagings) &&
+        record.previousBatchPackagings.length > 0
+      ) {
+        updatedBatches = restoreBatchPackagingsFromSnapshot(
+          updatedBatches,
+          record.previousBatchPackagings
+        );
+      }
+
       // Cancel any withdrawal linked to this record
       for (const wDoc of withdrawalsSnap.docs) {
         const wData = { ...(wDoc.data() as MaterialWithdrawal), id: wDoc.id };
@@ -987,6 +1145,7 @@ export async function revertLedgerInventoryRecord(
         deltaApplied: admin.firestore.FieldValue.delete(),
         ledgerRefId: admin.firestore.FieldValue.delete(),
         ledgerActionType: admin.firestore.FieldValue.delete(),
+        previousBatchPackagings: admin.firestore.FieldValue.delete(),
       });
     });
 
@@ -1213,10 +1372,7 @@ export async function updatePendingLedgerInventoryRecord(
         .collection('materialWithdrawals')
         .where('materialId', '==', existingRecord.materialId);
 
-      const cleanPackagingId =
-        params.inputUnit === 'kg' && params.packagingId && params.packagingId !== 'none'
-          ? String(params.packagingId).trim()
-          : '';
+      const cleanPackagingId = normalizePackagingId(params.packagingId) || '';
 
       const packagingRef = cleanPackagingId
         ? adminDb.collection('packaging').doc(cleanPackagingId)
@@ -1290,19 +1446,19 @@ export async function updatePendingLedgerInventoryRecord(
       const matchingLot = aggregatedLots.find((l) => l.normLotto === targetNormLot);
       const theoreticalUnitsAtScan = matchingLot ? matchingLot.theoreticalUnits : 0;
 
-      let tareWeight = 0;
-      let tareName: string | undefined = undefined;
-      if (params.inputUnit === 'kg' && packagingDoc?.exists) {
+      let pkgWeightKg = 0;
+      let pkgName: string | undefined = undefined;
+      if (cleanPackagingId && packagingDoc?.exists) {
         const pkgData = packagingDoc.data() as Packaging;
-        tareWeight = pkgData.weightKg || 0;
-        tareName = pkgData.name;
+        pkgWeightKg = pkgData.weightKg || 0;
+        pkgName = pkgData.name;
       }
 
       const metrics = computeInventoryMetrics({
         material: hydrated,
         inputQuantity: numericQty,
         inputUnit: params.inputUnit,
-        tareWeight,
+        tareWeight: params.inputUnit === 'kg' ? pkgWeightKg : 0,
         theoreticalUnitsAtScan,
       });
 
@@ -1311,6 +1467,21 @@ export async function updatePendingLedgerInventoryRecord(
           'Il peso lordo inserito è inferiore alla tara selezionata. Correggi peso o imballo.'
         );
       }
+
+      const pkgEval = evaluateLotPackagingChange({
+        inputQuantity: numericQty,
+        matchingLot,
+        newPackagingId: cleanPackagingId || undefined,
+        newTareWeight: pkgWeightKg,
+        newTareName: pkgName,
+      });
+
+      const storedTareWeight = numericQty > 0 ? pkgEval.newTareWeight : 0;
+      const storedGrossWeight = metrics.isDirectCount
+        ? metrics.hasWeightEstimate && numericQty > 0
+          ? Number((metrics.netWeight + storedTareWeight).toFixed(4))
+          : 0
+        : metrics.grossWeight;
 
       // 2. WRITES
       if (didUpdateMaterialFactor) {
@@ -1326,16 +1497,16 @@ export async function updatePendingLedgerInventoryRecord(
         inputUnit: params.inputUnit,
         inputQuantity: numericQty,
         packagingId:
-          params.inputUnit === 'kg' && cleanPackagingId
-            ? cleanPackagingId
+          numericQty > 0 && pkgEval.newPackagingId
+            ? pkgEval.newPackagingId
             : admin.firestore.FieldValue.delete(),
         tareName:
-          params.inputUnit === 'kg' && tareName
-            ? tareName
+          numericQty > 0
+            ? pkgEval.newTareName
             : admin.firestore.FieldValue.delete(),
-        tareWeight: metrics.tareWeight,
+        tareWeight: storedTareWeight,
         netWeight: metrics.netWeight,
-        grossWeight: metrics.grossWeight,
+        grossWeight: storedGrossWeight,
         uom: hydrated.unitOfMeasure,
         materialUnitOfMeasure: hydrated.unitOfMeasure,
         countedUnits: metrics.countedUnits,
@@ -1344,6 +1515,17 @@ export async function updatePendingLedgerInventoryRecord(
         missingConversionFactor: metrics.missingConversionFactor,
         isDirectCount: metrics.isDirectCount,
         hasWeightEstimate: metrics.hasWeightEstimate,
+        packagingChanged: pkgEval.packagingChanged,
+        previousPackagingId:
+          pkgEval.packagingChanged && pkgEval.previousPackagingId
+            ? pkgEval.previousPackagingId
+            : admin.firestore.FieldValue.delete(),
+        previousTareName: pkgEval.packagingChanged
+          ? pkgEval.previousTareName
+          : admin.firestore.FieldValue.delete(),
+        previousTareWeight: pkgEval.packagingChanged
+          ? pkgEval.previousTareWeight
+          : admin.firestore.FieldValue.delete(),
         ...(hydrated.conversionFactor
           ? { conversionFactor: hydrated.conversionFactor }
           : { conversionFactor: admin.firestore.FieldValue.delete() }),

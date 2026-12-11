@@ -569,6 +569,14 @@ export interface NonConformityCase {
   resolvedBy?: string;
 }
 
+export interface PreviousBatchPackagingSnapshot {
+  batchId: string;
+  packagingId?: string;
+  tareWeight: number;
+  tareName?: string;
+  grossWeight: number;
+}
+
 export interface InventoryRecord {
   id: string;
   materialId: string;
@@ -605,6 +613,12 @@ export interface InventoryRecord {
   // FASE 77: Inventory Counting Session Fields
   sessionId?: string | null;
   sessionName?: string | null;
+  // FASE 138: Lot Packaging / Tare Change Tracking & Revert Snapshot
+  packagingChanged?: boolean;
+  previousPackagingId?: string;
+  previousTareName?: string;
+  previousTareWeight?: number;
+  previousBatchPackagings?: PreviousBatchPackagingSnapshot[];
 }
 
 export type InventorySessionCanonicalStatus = 'OPEN' | 'REVIEW' | 'CLOSED';

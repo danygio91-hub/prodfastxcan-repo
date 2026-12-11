@@ -1,7 +1,9 @@
 import { describe, it, expect } from 'vitest';
 import {
   VIRTUAL_SESSION_2025_ID,
+  applyPackagingUpdateToLotBatches,
   computeInventoryMetrics,
+  evaluateLotPackagingChange,
   evaluateLotsForInventorySession,
   getAggregatedLotsForMaterial,
   getAllowedInventoryInputUnits,
@@ -10,8 +12,9 @@ import {
   resolveRecordCountedUnits,
   resolveRecordMetrics,
   resolveRecordSessionId,
+  restoreBatchPackagingsFromSnapshot,
 } from './inventory-ledger-logic';
-import { hydrateMaterialWithWithdrawals } from './stock-logic';
+import { hydrateMaterialWithWithdrawals, selectActiveLotBatch } from './stock-logic';
 import {
   areJobIdsEquivalent,
   expandOperatorDepartments,
@@ -569,6 +572,403 @@ describe('FASE 74 & FASE 106-BIS: SSoT Inventory Ledger & Universal Metrics', ()
     expect(hydrated.currentStockUnits).toBe(80);
     expect(hydrated.currentWeightKg).toBe(20); // 80 mt * 0.25 kg/mt = 20 kg
     expect(hydrated.batches[0].currentWeightKg).toBe(20);
+  });
+
+  describe('FASE 138: Propagazione Cambio Imballo / Tara in Inventario (KG + Conta Diretta), Nessuna Tara & Storno', () => {
+    it('gestisce cambio imballo in modalità KG con delta === 0 (NONE), delta < 0 (WITHDRAWAL) e delta > 0 (ADD_BATCH) senza alterare netQuantity', () => {
+      // Materiale in KG: lotto L-CU con carico iniziale 100 kg netti su Bobina Grande (15 kg) -> grossWeight = 115 kg
+      // Con 20 kg già scaricati in produzione -> residuo teorico live = 80 kg
+      const baseMaterialKg: RawMaterial = {
+        id: 'mat-cu-kg',
+        type: 'TRECCIA',
+        code: 'CU-100',
+        description: 'Treccia Rame',
+        details: {},
+        unitOfMeasure: 'kg',
+        currentStockUnits: 80,
+        currentWeightKg: 80,
+        batches: [
+          {
+            id: 'b-cu-1',
+            date: '2026-03-01T08:00:00.000Z',
+            ddt: 'DDT-300',
+            lotto: 'L-CU',
+            netQuantity: 100,
+            grossWeight: 115,
+            tareWeight: 15,
+            tareName: 'Bobina Grande',
+            packagingId: 'pkg-big',
+            type: 'CARICO',
+          },
+        ],
+      };
+
+      const prodWithdrawals: MaterialWithdrawal[] = [
+        {
+          id: 'w-cu-prod',
+          jobIds: ['J-1'],
+          jobOrderPFs: ['100/PF'],
+          materialId: 'mat-cu-kg',
+          materialCode: 'CU-100',
+          lotto: 'L-CU',
+          consumedUnits: 20,
+          consumedWeight: 20,
+          operatorId: 'op-1',
+          withdrawalDate: '2026-03-05T10:00:00.000Z',
+          status: 'completed',
+        },
+      ];
+
+      const hydratedBefore = hydrateMaterialWithWithdrawals(baseMaterialKg, prodWithdrawals);
+      const lotBefore = getAggregatedLotsForMaterial(hydratedBefore)[0];
+      expect(lotBefore.theoreticalUnits).toBe(80);
+      expect(lotBefore.tareWeight).toBe(15);
+      expect(lotBefore.packagingId).toBe('pkg-big');
+
+      // --- CASO A: Delta === 0 (NONE) — Operatore pesa 85 kg lordi su Bobina Media (5 kg) -> Netto = 80 kg (Delta = 0)
+      const metricsNone = computeInventoryMetrics({
+        material: hydratedBefore,
+        inputQuantity: 85,
+        inputUnit: 'kg',
+        tareWeight: 5,
+        theoreticalUnitsAtScan: lotBefore.theoreticalUnits,
+      });
+      expect(metricsNone.netWeight).toBe(80);
+      expect(metricsNone.countedUnits).toBe(80);
+      expect(metricsNone.deltaUnits).toBe(0);
+
+      const pkgEvalNone = evaluateLotPackagingChange({
+        inputQuantity: 85,
+        matchingLot: lotBefore,
+        newPackagingId: 'pkg-med',
+        newTareWeight: 5,
+        newTareName: 'Bobina Media',
+      });
+      expect(pkgEvalNone.packagingChanged).toBe(true);
+      expect(pkgEvalNone.previousTareName).toBe('Bobina Grande');
+      expect(pkgEvalNone.newTareName).toBe('Bobina Media');
+
+      const updNone = applyPackagingUpdateToLotBatches(
+        hydratedBefore.batches,
+        'L-CU',
+        { packagingId: 'pkg-med', tareWeight: 5, tareName: 'Bobina Media' },
+        hydratedBefore
+      );
+      expect(updNone.updatedBatches[0].netQuantity).toBe(100); // Immutabile!
+      expect(updNone.updatedBatches[0].tareWeight).toBe(5);
+      expect(updNone.updatedBatches[0].tareName).toBe('Bobina Media');
+      expect(updNone.updatedBatches[0].packagingId).toBe('pkg-med');
+      expect(updNone.updatedBatches[0].grossWeight).toBe(105); // 100 kg netti originari + 5 kg nuova tara
+      expect((updNone.updatedBatches[0] as any).currentQuantity).toBeUndefined(); // Campi runtime strippati
+
+      // --- CASO B: Delta < 0 (WITHDRAWAL) — Operatore pesa 75 kg lordi su Bobina Media (5 kg) -> Netto = 70 kg (Delta = -10)
+      const metricsNeg = computeInventoryMetrics({
+        material: hydratedBefore,
+        inputQuantity: 75,
+        inputUnit: 'kg',
+        tareWeight: 5,
+        theoreticalUnitsAtScan: lotBefore.theoreticalUnits,
+      });
+      expect(metricsNeg.countedUnits).toBe(70);
+      expect(metricsNeg.deltaUnits).toBe(-10);
+
+      const negWithdrawal: MaterialWithdrawal = {
+        id: 'w-inv-neg',
+        type: 'RETTIFICA_INVENTARIO',
+        source: 'inventory_reconciliation',
+        jobIds: [],
+        jobOrderPFs: [],
+        materialId: 'mat-cu-kg',
+        materialCode: 'CU-100',
+        lotto: 'L-CU',
+        consumedUnits: 10,
+        consumedWeight: 10,
+        operatorId: 'admin',
+        withdrawalDate: '2026-03-10T10:00:00.000Z',
+        status: 'completed',
+      };
+      const rehydratedAfterNeg = hydrateMaterialWithWithdrawals(baseMaterialKg, [
+        ...prodWithdrawals,
+        negWithdrawal,
+      ]);
+      const updNeg = applyPackagingUpdateToLotBatches(
+        rehydratedAfterNeg.batches,
+        'L-CU',
+        { packagingId: 'pkg-med', tareWeight: 5, tareName: 'Bobina Media' },
+        rehydratedAfterNeg
+      );
+      const finalAfterNeg = hydrateMaterialWithWithdrawals(
+        { ...baseMaterialKg, batches: updNeg.updatedBatches },
+        [...prodWithdrawals, negWithdrawal]
+      );
+      expect(finalAfterNeg.currentStockUnits).toBe(70);
+      expect(finalAfterNeg.batches[0].netQuantity).toBe(100);
+      expect(finalAfterNeg.batches[0].tareWeight).toBe(5);
+      expect(finalAfterNeg.batches[0].grossWeight).toBe(105);
+
+      // --- CASO C: Delta > 0 (ADD_BATCH) — Operatore pesa 95 kg lordi su Bobina Media (5 kg) -> Netto = 90 kg (Delta = +10)
+      const metricsPos = computeInventoryMetrics({
+        material: hydratedBefore,
+        inputQuantity: 95,
+        inputUnit: 'kg',
+        tareWeight: 5,
+        theoreticalUnitsAtScan: lotBefore.theoreticalUnits,
+      });
+      expect(metricsPos.countedUnits).toBe(90);
+      expect(metricsPos.deltaUnits).toBe(10);
+
+      const updPos = applyPackagingUpdateToLotBatches(
+        hydratedBefore.batches,
+        'L-CU',
+        { packagingId: 'pkg-med', tareWeight: 5, tareName: 'Bobina Media' },
+        hydratedBefore
+      );
+      const addBatch: RawMaterialBatch = {
+        id: 'batch-inv-pos',
+        date: '2026-03-10T12:00:00.000Z',
+        ddt: 'RETTIFICA-INV',
+        type: 'RETTIFICA_INVENTARIO',
+        isReturn: true,
+        lotto: 'L-CU',
+        netQuantity: 10,
+        grossWeight: 15, // 10 kg delta + 5 kg tara
+        tareWeight: 5,
+        tareName: 'Bobina Media',
+        packagingId: 'pkg-med',
+        isExhausted: false,
+      };
+      const finalAfterPos = hydrateMaterialWithWithdrawals(
+        { ...baseMaterialKg, batches: [...updPos.updatedBatches, addBatch] },
+        prodWithdrawals
+      );
+      expect(finalAfterPos.currentStockUnits).toBe(90);
+      expect(finalAfterPos.batches[0].netQuantity).toBe(100);
+      expect(finalAfterPos.batches[0].packagingId).toBe('pkg-med');
+      const aggAfterPos = getAggregatedLotsForMaterial(finalAfterPos)[0];
+      expect(aggAfterPos.tareWeight).toBe(5);
+      expect(aggAfterPos.tareName).toBe('Bobina Media');
+      expect(aggAfterPos.packagingId).toBe('pkg-med');
+    });
+
+    it('gestisce cambio imballo in modalità Conta Diretta N (10 tubi travasati da 80X60 25 kg a SC-P 0.65 kg) mantenendo countedUnits = 10', () => {
+      // Materiale a pezzi privo di fattore peso (conversionFactor: null) per verificare anche il fallback grossWeight - tareWeight
+      const tubiMaterial: RawMaterial = {
+        id: 'mat-tubi',
+        type: 'TUBO',
+        code: 'TUBO-10',
+        description: 'Tubo Rame',
+        details: {},
+        unitOfMeasure: 'n',
+        conversionFactor: null,
+        currentStockUnits: 10,
+        currentWeightKg: 0,
+        batches: [
+          {
+            id: 'b-tubi-1',
+            date: '2026-02-01T08:00:00.000Z',
+            ddt: 'DDT-T1',
+            lotto: 'L-TUBI-01',
+            netQuantity: 10,
+            grossWeight: 33, // 8 kg netti storici da DDT + 25 kg pedana
+            tareWeight: 25,
+            tareName: '80X60(1CP+3CL)',
+            packagingId: 'pkg-80x60',
+            type: 'CARICO',
+          },
+        ],
+      };
+
+      const hydrated = hydrateMaterialWithWithdrawals(tubiMaterial, []);
+      const lotBefore = getAggregatedLotsForMaterial(hydrated)[0];
+
+      // Conta diretta di 10 pezzi (nessuna sottrazione della tara sui pezzi!)
+      const metrics = computeInventoryMetrics({
+        material: hydrated,
+        inputQuantity: 10,
+        inputUnit: 'n',
+        tareWeight: 0,
+        theoreticalUnitsAtScan: lotBefore.theoreticalUnits,
+      });
+      expect(metrics.isDirectCount).toBe(true);
+      expect(metrics.countedUnits).toBe(10);
+      expect(metrics.deltaUnits).toBe(0);
+
+      const pkgEval = evaluateLotPackagingChange({
+        inputQuantity: 10,
+        matchingLot: lotBefore,
+        newPackagingId: 'pkg-scp',
+        newTareWeight: 0.65,
+        newTareName: 'SC-P',
+      });
+      expect(pkgEval.packagingChanged).toBe(true);
+      expect(pkgEval.previousTareName).toBe('80X60(1CP+3CL)');
+      expect(pkgEval.newTareName).toBe('SC-P');
+      expect(pkgEval.newTareWeight).toBe(0.65);
+
+      // Se invece l'operatore dichiara Lotto Esaurito (0), packagingChanged deve essere false
+      const pkgEvalZero = evaluateLotPackagingChange({
+        inputQuantity: 0,
+        matchingLot: lotBefore,
+        newPackagingId: 'pkg-scp',
+        newTareWeight: 0.65,
+        newTareName: 'SC-P',
+      });
+      expect(pkgEvalZero.packagingChanged).toBe(false);
+
+      // Applicazione cambio imballo sul lotto
+      const upd = applyPackagingUpdateToLotBatches(
+        hydrated.batches,
+        'L-TUBI-01',
+        { packagingId: 'pkg-scp', tareWeight: 0.65, tareName: 'SC-P' },
+        hydrated
+      );
+      expect(upd.updatedBatches[0].netQuantity).toBe(10); // Intatto!
+      expect(upd.updatedBatches[0].packagingId).toBe('pkg-scp');
+      expect(upd.updatedBatches[0].tareName).toBe('SC-P');
+      expect(upd.updatedBatches[0].tareWeight).toBe(0.65);
+      // Fallback grossWeight: (33 - 25) + 0.65 = 8.65 kg (coerente con data-healing!)
+      expect(upd.updatedBatches[0].grossWeight).toBe(8.65);
+
+      const aggAfter = getAggregatedLotsForMaterial(
+        { ...tubiMaterial, batches: upd.updatedBatches },
+        []
+      )[0];
+      expect(aggAfter.theoreticalUnits).toBe(10);
+      expect(aggAfter.packagingId).toBe('pkg-scp');
+      expect(aggAfter.tareName).toBe('SC-P');
+      expect(aggAfter.tareWeight).toBe(0.65);
+      expect(selectActiveLotBatch(upd.updatedBatches)?.packagingId).toBe('pkg-scp');
+    });
+
+    it('gestisce passaggio esplicito a Nessuna Tara (0 kg) senza riesumare la vecchia tara e ripristina esattamente in storno', () => {
+      // Lotto con 2 sub-batch: b-old esaurito (con vecchia tara 25 kg) e b-active attivo (con tara 25 kg)
+      const multiBatchMaterial: RawMaterial = {
+        id: 'mat-multi',
+        type: 'BARRA',
+        code: 'BR-50',
+        description: 'Barra Rame',
+        details: {},
+        unitOfMeasure: 'kg',
+        currentStockUnits: 40,
+        currentWeightKg: 40,
+        batches: [
+          {
+            id: 'b-old-exhausted',
+            date: '2026-01-10T08:00:00.000Z',
+            ddt: 'DDT-OLD',
+            lotto: 'L-MULTI',
+            netQuantity: 50,
+            grossWeight: 75,
+            tareWeight: 25,
+            tareName: 'Pedana Legno',
+            packagingId: 'pkg-pedana',
+            isExhausted: true,
+            type: 'CARICO',
+          },
+          {
+            id: 'b-active',
+            date: '2026-02-15T08:00:00.000Z',
+            ddt: 'DDT-NEW',
+            lotto: 'L-MULTI',
+            netQuantity: 40,
+            grossWeight: 65,
+            tareWeight: 25,
+            tareName: 'Pedana Legno',
+            packagingId: 'pkg-pedana',
+            isExhausted: false,
+            type: 'CARICO_RIENTRO',
+          },
+        ],
+      };
+
+      const withdrawals: MaterialWithdrawal[] = [
+        {
+          id: 'w-exhaust-first',
+          jobIds: [],
+          jobOrderPFs: [],
+          materialId: 'mat-multi',
+          materialCode: 'BR-50',
+          lotto: 'L-MULTI',
+          consumedUnits: 50,
+          consumedWeight: 50,
+          operatorId: 'op-1',
+          withdrawalDate: '2026-01-20T10:00:00.000Z',
+          status: 'completed',
+        },
+      ];
+
+      const hydrated = hydrateMaterialWithWithdrawals(multiBatchMaterial, withdrawals);
+      expect(hydrated.batches[0].isExhausted).toBe(true);
+      expect(hydrated.batches[1].isExhausted).toBe(false);
+
+      // Passaggio esplicito a Nessuna Tara ('none' -> 0 kg)
+      const upd = applyPackagingUpdateToLotBatches(
+        hydrated.batches,
+        'L-MULTI',
+        { packagingId: 'none', tareWeight: 0, tareName: 'Nessuna Tara' },
+        hydrated
+      );
+
+      // Solo il sub-batch attivo è stato toccato e salvato nello snapshot
+      expect(upd.previousBatchPackagings).toHaveLength(1);
+      expect(upd.previousBatchPackagings[0]).toEqual({
+        batchId: 'b-active',
+        packagingId: 'pkg-pedana',
+        tareWeight: 25,
+        tareName: 'Pedana Legno',
+        grossWeight: 65,
+      });
+
+      const updatedActive = upd.updatedBatches.find((b) => b.id === 'b-active')!;
+      expect(updatedActive.packagingId).toBeUndefined();
+      expect('packagingId' in updatedActive).toBe(false); // Nessuna chiave undefined per Firestore!
+      expect(updatedActive.tareWeight).toBe(0);
+      expect(updatedActive.tareName).toBe('Nessuna Tara');
+      expect(updatedActive.grossWeight).toBe(40); // 40 kg netti + 0 kg tara
+      expect(updatedActive.netQuantity).toBe(40);
+
+      // getAggregatedLotsForMaterial espone 0 kg / Nessuna Tara senza riesumare i 25 kg dal sub-batch esaurito!
+      const aggNoTare = getAggregatedLotsForMaterial(
+        { ...multiBatchMaterial, batches: upd.updatedBatches },
+        withdrawals
+      )[0];
+      expect(aggNoTare.tareWeight).toBe(0);
+      expect(aggNoTare.tareName).toBe('Nessuna Tara');
+      expect(aggNoTare.packagingId).toBeUndefined();
+
+      // Storno via restoreBatchPackagingsFromSnapshot -> ripristino identico all'originale
+      const restoredBatches = restoreBatchPackagingsFromSnapshot(
+        upd.updatedBatches,
+        upd.previousBatchPackagings
+      );
+      const restoredActive = restoredBatches.find((b) => b.id === 'b-active')!;
+      expect(restoredActive.packagingId).toBe('pkg-pedana');
+      expect(restoredActive.tareWeight).toBe(25);
+      expect(restoredActive.tareName).toBe('Pedana Legno');
+      expect(restoredActive.grossWeight).toBe(65);
+      expect(restoredActive.netQuantity).toBe(40);
+
+      const aggRestored = getAggregatedLotsForMaterial(
+        { ...multiBatchMaterial, batches: restoredBatches },
+        withdrawals
+      )[0];
+      expect(aggRestored.tareWeight).toBe(25);
+      expect(aggRestored.tareName).toBe('Pedana Legno');
+      expect(aggRestored.packagingId).toBe('pkg-pedana');
+    });
+
+    it('mantiene invariato e attivo il blocco Lordo < Tara (hasNegativeNetWarning)', () => {
+      const check = computeInventoryMetrics({
+        material: { unitOfMeasure: 'kg', conversionFactor: 1 },
+        inputQuantity: 12.0,
+        inputUnit: 'kg',
+        tareWeight: 25.0,
+        theoreticalUnitsAtScan: 40,
+      });
+      expect(check.hasNegativeNetWarning).toBe(true);
+      expect(check.isAnomaly).toBe(true);
+      expect(check.netWeight).toBe(0);
+    });
   });
 });
 

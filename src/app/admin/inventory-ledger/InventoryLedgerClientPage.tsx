@@ -79,6 +79,7 @@ import { cn, formatDisplayStock } from '@/lib/utils';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import {
   computeInventoryMetrics,
+  evaluateLotPackagingChange,
   evaluateLotsForInventorySession,
   getAllowedInventoryInputUnits,
   normInventoryLot,
@@ -682,6 +683,18 @@ export default function InventoryLedgerClientPage({
   const openEditPendingDialog = (rec: EnrichedLedgerInventoryRecord) => {
     const allowed = getAllowedInventoryInputUnits(rec.uom);
     const initialUnit = allowed.includes(rec.inputUnit) ? rec.inputUnit : (allowed[0] || rec.uom);
+    const matchedLot = (data?.baseLots || []).find(
+      (l) => l.materialId === rec.materialId && l.normLotto === normInventoryLot(rec.lotto)
+    );
+    let initialPackagingId = 'none';
+    if (rec.packagingId) {
+      initialPackagingId = rec.packagingId;
+    } else if (rec.tareName && rec.tareName.trim().toLowerCase() === 'nessuna tara') {
+      initialPackagingId = 'none';
+    } else if (typeof rec.packagingChanged !== 'boolean' && rec.isDirectCount && matchedLot?.packagingId) {
+      // Legacy pre-FASE-138 direct count record without explicit packaging -> prefill current lot packaging
+      initialPackagingId = matchedLot.packagingId;
+    }
     setEditingPendingRecord(rec);
     setEditLotto(rec.lotto || '');
     setEditInputUnit(initialUnit);
@@ -690,7 +703,7 @@ export default function InventoryLedgerClientPage({
         ? String(rec.inputQuantity)
         : ''
     );
-    setEditPackagingId(initialUnit === 'kg' ? rec.packagingId || 'none' : 'none');
+    setEditPackagingId(initialPackagingId);
     const existingFactor =
       rec.uom === 'mt'
         ? rec.liveRapportoKgMt || rec.liveConversionFactor || rec.rapportoKgMt || 0
@@ -791,6 +804,34 @@ export default function InventoryLedgerClientPage({
     data?.baseLots,
   ]);
 
+  const editPackagingChangePreview = useMemo(() => {
+    if (!editingPendingRecord) return null;
+    const cleanLottoNorm = normInventoryLot(editLotto);
+    const matchedLot = (data?.baseLots || []).find(
+      (l) => l.materialId === editingPendingRecord.materialId && l.normLotto === cleanLottoNorm
+    );
+    if (!matchedLot) return null;
+    const trimmedQty = editInputQuantity.trim().replace(',', '.');
+    const isExplicitZero =
+      trimmedQty !== '' && !Number.isNaN(Number(trimmedQty)) && Number(trimmedQty) === 0;
+    const previewQty = isExplicitZero ? 0 : 1;
+    const selectedPkg = allPackagingItems.find((p) => p.id === editPackagingId);
+    return evaluateLotPackagingChange({
+      inputQuantity: previewQty,
+      matchingLot: matchedLot,
+      newPackagingId: editPackagingId,
+      newTareWeight: selectedPkg?.weightKg ?? 0,
+      newTareName: selectedPkg?.name,
+    });
+  }, [
+    editingPendingRecord,
+    editLotto,
+    editInputQuantity,
+    editPackagingId,
+    allPackagingItems,
+    data?.baseLots,
+  ]);
+
   const handleSaveEditPendingRecord = async () => {
     if (!adminUid || !editingPendingRecord || !editPreviewMetrics) return;
     if (editPreviewMetrics.hasNegativeNetWarning) {
@@ -813,12 +854,12 @@ export default function InventoryLedgerClientPage({
           lotto: editLotto,
           inputUnit: editInputUnit,
           inputQuantity: numericQty,
-          packagingId: editInputUnit === 'kg' ? editPackagingId : 'none',
+          packagingId: editPackagingId || 'none',
           newMaterialFactor:
             (editingPendingRecord.uom === 'mt' || editingPendingRecord.uom === 'n') &&
-            editInputUnit === 'kg' &&
-            Number.isFinite(parsedFactor) &&
-            parsedFactor > 0
+              editInputUnit === 'kg' &&
+              Number.isFinite(parsedFactor) &&
+              parsedFactor > 0
               ? parsedFactor
               : null,
         },
@@ -986,8 +1027,8 @@ export default function InventoryLedgerClientPage({
                                 'text-[10px] px-1.5 py-0',
                                 !isLegacy && st === 'OPEN' && 'bg-emerald-600 text-white',
                                 !isLegacy &&
-                                  st === 'REVIEW' &&
-                                  'bg-amber-500/20 text-amber-700 dark:text-amber-300 border border-amber-500/40',
+                                st === 'REVIEW' &&
+                                'bg-amber-500/20 text-amber-700 dark:text-amber-300 border border-amber-500/40',
                                 (isLegacy || st === 'CLOSED') && 'bg-muted text-muted-foreground'
                               )}
                             >
@@ -1202,815 +1243,827 @@ export default function InventoryLedgerClientPage({
       ) : (
         <>
 
-      {/* KPI Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <Card>
-          <CardContent className="p-4 flex items-center justify-between">
-            <div>
-              <p className="text-xs text-muted-foreground uppercase font-semibold">
-                Totale Lotti Attivi
-              </p>
-              <p className="text-2xl font-bold">{kpiStats.totalLots}</p>
-              {kpiStats.postInventoryCount > 0 && (
-                <p className="text-[11px] text-sky-600 dark:text-sky-400 font-medium">
-                  di cui {kpiStats.postInventoryCount} caricati dopo la sessione
-                </p>
-              )}
-            </div>
-            <Package className="h-8 w-8 text-primary/60" />
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardContent className="p-4 flex items-center justify-between">
-            <div>
-              <p className="text-xs text-muted-foreground uppercase font-semibold">
-                Battuti nella Sessione
-              </p>
-              <p className="text-2xl font-bold text-emerald-600">{kpiStats.scannedCount}</p>
-              <p className="text-[11px] text-muted-foreground truncate max-w-[180px]">
-                {selectedSession?.name}
-              </p>
-            </div>
-            <ClipboardCheck className="h-8 w-8 text-emerald-500/70" />
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardContent className="p-4 flex items-center justify-between">
-            <div>
-              <p className="text-xs text-muted-foreground uppercase font-semibold">
-                Rilevazioni da Approvare
-              </p>
-              <p className="text-2xl font-bold text-amber-600">{kpiStats.pendingApprovals}</p>
-            </div>
-            <AlertTriangle className="h-8 w-8 text-amber-500/70" />
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardContent className="p-4 flex items-center justify-between">
-            <div>
-              <p className="text-xs text-muted-foreground uppercase font-semibold">
-                Non Battuti nella Sessione
-              </p>
-              <p className="text-2xl font-bold text-red-600">{kpiStats.unscannedCount}</p>
-              {selectedSessionStatus === 'CLOSED' && (
-                <p className="text-[11px] text-muted-foreground">
-                  Esclusi i lotti caricati dopo il {selectedSession.year}
-                </p>
-              )}
-            </div>
-            <Ghost className="h-8 w-8 text-red-500/70" />
-          </CardContent>
-        </Card>
-      </div>
-
-      {/* 3 Tab Principali */}
-      <Tabs defaultValue="pending_approvals" className="space-y-4">
-        <TabsList className="grid w-full grid-cols-1 md:grid-cols-3 h-auto gap-1 p-1">
-          <TabsTrigger value="all_lots" className="py-2.5 font-semibold">
-            1. Tutti i Lotti Attivi ({filteredActiveLots.length})
-          </TabsTrigger>
-          <TabsTrigger value="pending_approvals" className="py-2.5 font-semibold">
-            2. Rilevazioni da Approvare ({kpiStats.pendingApprovals})
-          </TabsTrigger>
-          <TabsTrigger value="unscanned_lots" className="py-2.5 font-semibold">
-            3. Lotti Non Battuti — Caccia ai Fantasmi ({filteredUnscannedLots.length})
-          </TabsTrigger>
-        </TabsList>
-
-        {/* TAB 1: TUTTI I LOTTI ATTIVI (STATO SPUNTA) */}
-        <TabsContent value="all_lots">
-          <Card>
-            <CardHeader>
-              <CardTitle>
-                Stato Spunta Lotti Attivi — {selectedSession?.name}
-              </CardTitle>
-              <CardDescription>
-                Confronto tra i lotti attivi a magazzino e le rilevazioni effettuate nella sessione selezionata. I lotti caricati dopo la chiusura di una sessione storica sono evidenziati separatamente.
-              </CardDescription>
-            </CardHeader>
-            <CardContent>
-              <div className="overflow-x-auto">
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>Codice Materiale</TableHead>
-                      <TableHead>Descrizione</TableHead>
-                      <TableHead>Lotto</TableHead>
-                      <TableHead>Data Carico Lotto</TableHead>
-                      <TableHead>UdM</TableHead>
-                      <TableHead className="text-right">Giacenza Teorica SSoT</TableHead>
-                      <TableHead className="text-right">Peso Teorico (KG)</TableHead>
-                      <TableHead className="text-center">Stato Spunta Sessione</TableHead>
-                      <TableHead className="text-right">Ultima Rilevazione (Sessione)</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {filteredActiveLots.length === 0 ? (
-                      <TableRow>
-                        <TableCell colSpan={9} className="text-center py-10 text-muted-foreground">
-                          Nessun lotto attivo trovato.
-                        </TableCell>
-                      </TableRow>
-                    ) : (
-                      filteredActiveLots.map((item) => {
-                        const lotKey = `${item.materialId}::${item.normLotto}`;
-                        return (
-                          <TableRow key={lotKey}>
-                            <TableCell className="font-bold font-mono">
-                              {item.materialCode}
-                            </TableCell>
-                            <TableCell className="max-w-[200px] truncate text-xs text-muted-foreground">
-                              {item.materialDescription}
-                            </TableCell>
-                            <TableCell className="font-mono font-semibold">
-                              {item.lotto}
-                            </TableCell>
-                            <TableCell className="text-xs">
-                              <div className="flex items-center gap-1.5 font-mono">
-                                <Calendar className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-                                <span>
-                                  {formatLotLoadDateShort(item.lotLoadDate, item.lotLoadYear)}
-                                </span>
-                                {item.lotLoadYear && (
-                                  <Badge variant="outline" className="text-[10px] px-1 py-0">
-                                    {item.lotLoadYear}
-                                  </Badge>
-                                )}
-                              </div>
-                              {item.ddt && (
-                                <div className="text-[10px] text-muted-foreground truncate max-w-[140px]">
-                                  DDT: {item.ddt}
-                                </div>
-                              )}
-                            </TableCell>
-                            <TableCell className="uppercase text-xs font-bold">
-                              {item.uom}
-                            </TableCell>
-                            <TableCell className="text-right font-semibold">
-                              {formatDisplayStock(item.theoreticalUnits, item.uom)}
-                            </TableCell>
-                            <TableCell className="text-right text-xs text-muted-foreground">
-                              {formatDisplayStock(item.theoreticalWeightKg, 'kg')}
-                            </TableCell>
-                            <TableCell className="text-center">
-                              {item.scanStatus === 'SCANNED_APPROVED' ? (
-                                <Badge className="bg-emerald-600 hover:bg-emerald-700 text-white">
-                                  BATTUTO / SCANSIONATO (Approvato)
-                                </Badge>
-                              ) : item.scanStatus === 'SCANNED_PENDING' ? (
-                                <Badge className="bg-amber-500 hover:bg-amber-600 text-white">
-                                  BATTUTO / SCANSIONATO (In Attesa)
-                                </Badge>
-                              ) : item.scanStatus === 'POST_INVENTORY' ? (
-                                <Badge
-                                  variant="outline"
-                                  className="border-sky-500/50 text-sky-700 dark:text-sky-300 bg-sky-500/10"
-                                >
-                                  Caricato dopo l&apos;inventario ({item.lotLoadYear || 2026})
-                                </Badge>
-                              ) : item.lotTemporalStatus === 'POST_SESSION_OPENED' ? (
-                                <Badge
-                                  variant="outline"
-                                  className="border-indigo-500/50 text-indigo-700 dark:text-indigo-300 bg-indigo-500/10"
-                                >
-                                  Nuovo Arrivo DDT (Da Battere)
-                                </Badge>
-                              ) : (
-                                <Badge
-                                  variant="outline"
-                                  className="border-red-500/50 text-red-600 dark:text-red-400 bg-red-500/10"
-                                >
-                                  NON SCANSIONATO (Da Battere)
-                                </Badge>
-                              )}
-                            </TableCell>
-                            <TableCell className="text-right text-xs">
-                              {item.latestRecord ? (
-                                <div>
-                                  <span className="font-bold">
-                                    {formatDisplayStock(
-                                      item.latestRecord.countedUnits,
-                                      item.latestRecord.uom
-                                    )}
-                                  </span>{' '}
-                                  <span className="text-muted-foreground">
-                                    da {item.latestRecord.operatorName}
-                                  </span>
-                                </div>
-                              ) : (
-                                <span className="text-muted-foreground">---</span>
-                              )}
-                            </TableCell>
-                          </TableRow>
-                        );
-                      })
-                    )}
-                  </TableBody>
-                </Table>
-              </div>
-            </CardContent>
-          </Card>
-        </TabsContent>
-
-        {/* TAB 2: RILEVAZIONI DA APPROVARE (CONFRONTO DELTA) */}
-        <TabsContent value="pending_approvals">
-          <Card>
-            <CardHeader>
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          {/* KPI Cards */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <Card>
+              <CardContent className="p-4 flex items-center justify-between">
                 <div>
-                  <CardTitle>
-                    Rilevazioni Operatori ({selectedSession?.name}) — Confronto Delta SSoT
-                  </CardTitle>
-                  <CardDescription>
-                    Verifica la differenza tra Giacenza Teorica Live e Rilevato Operatore prima di consolidare nel Ledger.
-                  </CardDescription>
-                </div>
-                <div className="flex items-center gap-2 flex-wrap">
-                  <div className="flex rounded-lg border p-1 bg-muted/40">
-                    <Button
-                      size="sm"
-                      variant={statusFilter === 'pending' ? 'default' : 'ghost'}
-                      onClick={() => setStatusFilter('pending')}
-                      className="h-8 text-xs"
-                    >
-                      Da Approvare ({kpiStats.pendingApprovals})
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant={statusFilter === 'approved' ? 'default' : 'ghost'}
-                      onClick={() => setStatusFilter('approved')}
-                      className="h-8 text-xs"
-                    >
-                      Approvate
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant={statusFilter === 'all' ? 'default' : 'ghost'}
-                      onClick={() => setStatusFilter('all')}
-                      className="h-8 text-xs"
-                    >
-                      Tutte ({sessionEvaluated.recordsForTab2.length})
-                    </Button>
-                  </div>
-
-                  {selectedRecordIds.length > 0 && !isReadOnlySelected && (
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onClick={() => setIsConfirmBulkRejectOpen(true)}
-                        disabled={isMutating}
-                        className="border-destructive/50 text-destructive hover:bg-destructive/10 hover:text-destructive"
-                      >
-                        <X className="mr-1.5 h-4 w-4" />
-                        Rifiuta Selezionate ({selectedRecordIds.length})
-                      </Button>
-
-                      <Button
-                        size="sm"
-                        onClick={handleApproveBatch}
-                        disabled={isMutating || approvableSelectedIds.length === 0}
-                        title={
-                          approvableSelectedIds.length === 0
-                            ? 'Le righe selezionate richiedono un fattore di conversione prima di poter essere approvate'
-                            : 'Approva le rilevazioni pronte selezionate'
-                        }
-                        className="bg-emerald-600 hover:bg-emerald-700 text-white"
-                      >
-                        {isMutating ? (
-                          <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                        ) : (
-                          <CheckCheck className="mr-2 h-4 w-4" />
-                        )}
-                        Approva Selezionate ({approvableSelectedIds.length})
-                      </Button>
-                    </div>
+                  <p className="text-xs text-muted-foreground uppercase font-semibold">
+                    Totale Lotti Attivi
+                  </p>
+                  <p className="text-2xl font-bold">{kpiStats.totalLots}</p>
+                  {kpiStats.postInventoryCount > 0 && (
+                    <p className="text-[11px] text-sky-600 dark:text-sky-400 font-medium">
+                      di cui {kpiStats.postInventoryCount} caricati dopo la sessione
+                    </p>
                   )}
                 </div>
-              </div>
-            </CardHeader>
-            <CardContent>
-              <div className="overflow-x-auto">
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead className="w-10">
-                        {!isReadOnlySelected && (
-                          <Checkbox
-                            checked={
-                              pendingRecordsInView.length > 0 &&
-                              selectedRecordIds.length === pendingRecordsInView.length
-                            }
-                            onCheckedChange={(checked) => {
-                              if (checked) {
-                                setSelectedRecordIds(pendingRecordsInView.map((r) => r.id));
-                              } else {
-                                setSelectedRecordIds([]);
-                              }
-                            }}
-                          />
-                        )}
-                      </TableHead>
-                      <TableHead>Data Rilevazione / Operatore</TableHead>
-                      <TableHead>Codice Materiale</TableHead>
-                      <TableHead>Lotto & Data Carico</TableHead>
-                      <TableHead>UdM</TableHead>
-                      <TableHead className="text-right">Giacenza Teorica</TableHead>
-                      <TableHead className="text-right">
-                        Rilevato Operatore (Netto + Tara)
-                      </TableHead>
-                      <TableHead className="text-center">Delta (+ / -)</TableHead>
-                      <TableHead className="text-center">Stato</TableHead>
-                      <TableHead className="text-right">Azioni SSoT</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {filteredRecords.length === 0 ? (
-                      <TableRow>
-                        <TableCell
-                          colSpan={10}
-                          className="text-center py-10 text-muted-foreground"
-                        >
-                          Nessuna rilevazione presente in &ldquo;{selectedSession?.name}&rdquo; per il filtro selezionato.
-                        </TableCell>
-                      </TableRow>
-                    ) : (
-                      filteredRecords.map((rec) => {
-                        const isPending = rec.status === 'pending';
-                        const isApproved = rec.status === 'approved';
-                        const delta = rec.liveDeltaUnits;
-                        const rowHighlight =
-                          rec.missingConversionFactor || delta === null
-                            ? 'bg-amber-500/10'
-                            : Math.abs(delta) <= 0.0001
-                              ? 'bg-blue-500/5'
-                              : delta > 0
-                                ? 'bg-emerald-500/5'
-                                : 'bg-red-500/5';
+                <Package className="h-8 w-8 text-primary/60" />
+              </CardContent>
+            </Card>
 
-                        const factorLabel = rec.uom === 'mt' ? 'kg/mt' : 'kg/pz';
+            <Card>
+              <CardContent className="p-4 flex items-center justify-between">
+                <div>
+                  <p className="text-xs text-muted-foreground uppercase font-semibold">
+                    Battuti nella Sessione
+                  </p>
+                  <p className="text-2xl font-bold text-emerald-600">{kpiStats.scannedCount}</p>
+                  <p className="text-[11px] text-muted-foreground truncate max-w-[180px]">
+                    {selectedSession?.name}
+                  </p>
+                </div>
+                <ClipboardCheck className="h-8 w-8 text-emerald-500/70" />
+              </CardContent>
+            </Card>
 
-                        return (
-                          <TableRow key={rec.id} className={rowHighlight}>
-                            <TableCell>
-                              <Checkbox
-                                disabled={!isPending || isReadOnlySelected}
-                                checked={selectedRecordIds.includes(rec.id)}
-                                onCheckedChange={(checked) => {
-                                  setSelectedRecordIds((prev) =>
-                                    checked
-                                      ? [...prev, rec.id]
-                                      : prev.filter((id) => id !== rec.id)
-                                  );
-                                }}
-                              />
+            <Card>
+              <CardContent className="p-4 flex items-center justify-between">
+                <div>
+                  <p className="text-xs text-muted-foreground uppercase font-semibold">
+                    Rilevazioni da Approvare
+                  </p>
+                  <p className="text-2xl font-bold text-amber-600">{kpiStats.pendingApprovals}</p>
+                </div>
+                <AlertTriangle className="h-8 w-8 text-amber-500/70" />
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardContent className="p-4 flex items-center justify-between">
+                <div>
+                  <p className="text-xs text-muted-foreground uppercase font-semibold">
+                    Non Battuti nella Sessione
+                  </p>
+                  <p className="text-2xl font-bold text-red-600">{kpiStats.unscannedCount}</p>
+                  {selectedSessionStatus === 'CLOSED' && (
+                    <p className="text-[11px] text-muted-foreground">
+                      Esclusi i lotti caricati dopo il {selectedSession.year}
+                    </p>
+                  )}
+                </div>
+                <Ghost className="h-8 w-8 text-red-500/70" />
+              </CardContent>
+            </Card>
+          </div>
+
+          {/* 3 Tab Principali */}
+          <Tabs defaultValue="pending_approvals" className="space-y-4">
+            <TabsList className="grid w-full grid-cols-1 md:grid-cols-3 h-auto gap-1 p-1">
+              <TabsTrigger value="all_lots" className="py-2.5 font-semibold">
+                1. Tutti i Lotti Attivi ({filteredActiveLots.length})
+              </TabsTrigger>
+              <TabsTrigger value="pending_approvals" className="py-2.5 font-semibold">
+                2. Rilevazioni da Approvare ({kpiStats.pendingApprovals})
+              </TabsTrigger>
+              <TabsTrigger value="unscanned_lots" className="py-2.5 font-semibold">
+                3. Lotti Non Battuti — Caccia ai Fantasmi ({filteredUnscannedLots.length})
+              </TabsTrigger>
+            </TabsList>
+
+            {/* TAB 1: TUTTI I LOTTI ATTIVI (STATO SPUNTA) */}
+            <TabsContent value="all_lots">
+              <Card>
+                <CardHeader>
+                  <CardTitle>
+                    Stato Spunta Lotti Attivi — {selectedSession?.name}
+                  </CardTitle>
+                  <CardDescription>
+                    Confronto tra i lotti attivi a magazzino e le rilevazioni effettuate nella sessione selezionata. I lotti caricati dopo la chiusura di una sessione storica sono evidenziati separatamente.
+                  </CardDescription>
+                </CardHeader>
+                <CardContent>
+                  <div className="overflow-x-auto">
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead>Codice Materiale</TableHead>
+                          <TableHead>Descrizione</TableHead>
+                          <TableHead>Lotto</TableHead>
+                          <TableHead>Data Carico Lotto</TableHead>
+                          <TableHead>UdM</TableHead>
+                          <TableHead className="text-right">Giacenza Teorica SSoT</TableHead>
+                          <TableHead className="text-right">Peso Teorico (KG)</TableHead>
+                          <TableHead className="text-center">Stato Spunta Sessione</TableHead>
+                          <TableHead className="text-right">Ultima Rilevazione (Sessione)</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {filteredActiveLots.length === 0 ? (
+                          <TableRow>
+                            <TableCell colSpan={9} className="text-center py-10 text-muted-foreground">
+                              Nessun lotto attivo trovato.
                             </TableCell>
-                            <TableCell className="text-xs">
-                              <div className="font-medium">
-                                {formatSafeDate(rec.recordedAt)}
-                              </div>
-                              <div className="text-muted-foreground">{rec.operatorName || '---'}</div>
-                              {rec.sessionName && (
-                                <div className="text-[10px] text-primary font-medium mt-0.5">
-                                  {rec.sessionName}
-                                </div>
-                              )}
-                            </TableCell>
-                            <TableCell>
-                              <div className="font-bold font-mono">{rec.materialCode || 'N/D'}</div>
-                              <div className="text-xs text-muted-foreground truncate max-w-[180px]">
-                                {rec.materialDescription}
-                              </div>
-                            </TableCell>
-                            <TableCell>
-                              <div className="font-mono font-bold">{rec.lotto || 'SENZA_LOTTO'}</div>
-                              <div className="text-[11px] text-muted-foreground flex items-center gap-1">
-                                <Calendar className="h-3 w-3" />
-                                Carico: {formatLotLoadDateShort(rec.lotLoadDate, rec.lotLoadYear)}
-                              </div>
-                            </TableCell>
-                            <TableCell className="uppercase font-bold text-xs">
-                              {rec.uom || 'kg'}
-                            </TableCell>
-                            <TableCell className="text-right font-mono font-semibold">
-                              {formatDisplayStock(
-                                Number(rec.liveTheoreticalUnits || 0),
-                                (rec.uom || 'kg') as any
-                              )}
-                            </TableCell>
-                            <TableCell className="text-right">
-                              {rec.missingConversionFactor ? (
-                                <>
-                                  <div className="font-bold text-amber-600 dark:text-amber-400 text-xs">
-                                    In attesa fattore
+                          </TableRow>
+                        ) : (
+                          filteredActiveLots.map((item) => {
+                            const lotKey = `${item.materialId}::${item.normLotto}`;
+                            return (
+                              <TableRow key={lotKey}>
+                                <TableCell className="font-bold font-mono">
+                                  {item.materialCode}
+                                </TableCell>
+                                <TableCell className="max-w-[200px] truncate text-xs text-muted-foreground">
+                                  {item.materialDescription}
+                                </TableCell>
+                                <TableCell className="font-mono font-semibold">
+                                  {item.lotto}
+                                </TableCell>
+                                <TableCell className="text-xs">
+                                  <div className="flex items-center gap-1.5 font-mono">
+                                    <Calendar className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+                                    <span>
+                                      {formatLotLoadDateShort(item.lotLoadDate, item.lotLoadYear)}
+                                    </span>
+                                    {item.lotLoadYear && (
+                                      <Badge variant="outline" className="text-[10px] px-1 py-0">
+                                        {item.lotLoadYear}
+                                      </Badge>
+                                    )}
                                   </div>
-                                  <div className="text-[11px] text-muted-foreground">
-                                    Lordo: {Number(rec.grossWeight || 0).toFixed(2)} kg | Tara:{' '}
-                                    {Number(rec.tareWeight || 0).toFixed(2)} kg | Netto:{' '}
-                                    {Number(rec.netWeight || 0).toFixed(2)} kg
-                                  </div>
-                                  <div className="mt-1 flex justify-end">
+                                  {item.ddt && (
+                                    <div className="text-[10px] text-muted-foreground truncate max-w-[140px]">
+                                      DDT: {item.ddt}
+                                    </div>
+                                  )}
+                                </TableCell>
+                                <TableCell className="uppercase text-xs font-bold">
+                                  {item.uom}
+                                </TableCell>
+                                <TableCell className="text-right font-semibold">
+                                  {formatDisplayStock(item.theoreticalUnits, item.uom)}
+                                </TableCell>
+                                <TableCell className="text-right text-xs text-muted-foreground">
+                                  {formatDisplayStock(item.theoreticalWeightKg, 'kg')}
+                                </TableCell>
+                                <TableCell className="text-center">
+                                  {item.scanStatus === 'SCANNED_APPROVED' ? (
+                                    <Badge className="bg-emerald-600 hover:bg-emerald-700 text-white">
+                                      BATTUTO / SCANSIONATO (Approvato)
+                                    </Badge>
+                                  ) : item.scanStatus === 'SCANNED_PENDING' ? (
+                                    <Badge className="bg-amber-500 hover:bg-amber-600 text-white">
+                                      BATTUTO / SCANSIONATO (In Attesa)
+                                    </Badge>
+                                  ) : item.scanStatus === 'POST_INVENTORY' ? (
                                     <Badge
                                       variant="outline"
-                                      className="border-amber-500/70 bg-amber-500/15 text-amber-800 dark:text-amber-300 text-[10px] gap-1 font-semibold"
+                                      className="border-sky-500/50 text-sky-700 dark:text-sky-300 bg-sky-500/10"
                                     >
-                                      <AlertTriangle className="h-3 w-3" />
-                                      ⚠ MANCA FATTORE ({factorLabel})
+                                      Caricato dopo l&apos;inventario ({item.lotLoadYear || 2026})
                                     </Badge>
-                                  </div>
-                                </>
-                              ) : rec.isDirectCount ? (
-                                <>
-                                  <div className="font-bold font-mono text-primary">
-                                    {formatDisplayStock(
-                                      Number(rec.countedUnits || 0),
-                                      (rec.uom || 'kg') as any
-                                    )}
-                                  </div>
-                                  <div className="text-[11px] text-muted-foreground">
-                                    Conteggio diretto ({(rec.uom || 'kg').toUpperCase()})
-                                    {rec.hasWeightEstimate && Number(rec.netWeight || 0) > 0
-                                      ? ` | ≈ ${Number(rec.netWeight).toFixed(2)} kg stimati`
-                                      : ''}
-                                  </div>
-                                </>
-                              ) : (
-                                <>
-                                  <div className="font-bold font-mono text-primary">
-                                    {formatDisplayStock(
-                                      Number(rec.countedUnits || 0),
-                                      (rec.uom || 'kg') as any
-                                    )}
-                                  </div>
-                                  <div className="text-[11px] text-muted-foreground">
-                                    Lordo: {Number(rec.grossWeight || 0).toFixed(2)} kg | Tara:{' '}
-                                    {Number(rec.tareWeight || 0).toFixed(2)} kg | Netto:{' '}
-                                    {Number(rec.netWeight || 0).toFixed(2)} kg
-                                    {rec.uom !== 'kg' && rec.appliedFactor > 0
-                                      ? ` (÷ ${rec.appliedFactor} ${factorLabel})`
-                                      : ''}
-                                  </div>
-                                </>
-                              )}
-                              {rec.isAnomaly && !rec.missingConversionFactor && (
-                                <div className="mt-1 flex justify-end">
-                                  <Badge
-                                    variant="outline"
-                                    className="border-amber-500/60 bg-amber-500/10 text-amber-700 dark:text-amber-400 text-[10px] gap-1"
-                                  >
-                                    <AlertTriangle className="h-3 w-3" />
-                                    {rec.anomalyReason || 'Anomalia dato storico'}
-                                  </Badge>
-                                </div>
-                              )}
-                            </TableCell>
-                            <TableCell className="text-center">
-                              {rec.missingConversionFactor || delta === null ? (
-                                <Badge
-                                  variant="outline"
-                                  className="border-amber-500/60 bg-amber-500/15 text-amber-800 dark:text-amber-300 font-semibold"
-                                >
-                                  Da convertire
-                                </Badge>
-                              ) : (
-                                renderDeltaBadge(delta, rec.uom)
-                              )}
-                            </TableCell>
-                            <TableCell className="text-center">
-                              {isPending && (
-                                <Badge variant="secondary">In Attesa</Badge>
-                              )}
-                              {isApproved && (
-                                <Badge className="bg-emerald-600 text-white">Approvato</Badge>
-                              )}
-                              {rec.status === 'rejected' && (
-                                <Badge variant="destructive">Rifiutato</Badge>
-                              )}
-                            </TableCell>
-                            <TableCell className="text-right">
-                              {isReadOnlySelected ? (
-                                <span className="text-xs text-muted-foreground italic">
-                                  Sola lettura
-                                </span>
-                              ) : (
-                                <div className="flex items-center justify-end gap-1.5">
-                                  {isPending && (
-                                    <>
-                                      <Button
-                                        size="sm"
-                                        variant="outline"
-                                        onClick={() => openEditPendingDialog(rec)}
-                                        disabled={isMutating}
-                                        title="Modifica rilevazione o inserisci fattore mancante"
-                                        className="h-8 px-2"
-                                      >
-                                        <Pencil className="h-3.5 w-3.5" />
-                                      </Button>
-                                      <Button
-                                        size="sm"
-                                        onClick={() => handleApproveSingle(rec.id)}
-                                        disabled={isMutating || Boolean(rec.missingConversionFactor)}
-                                        title={
-                                          rec.missingConversionFactor
-                                            ? `Impossibile approvare senza fattore ${factorLabel}. Clicca Modifica per inserirlo.`
-                                            : 'Approva e consolida nel Ledger SSoT'
-                                        }
-                                        className="bg-emerald-600 hover:bg-emerald-700 text-white h-8 disabled:opacity-40"
-                                      >
-                                        <Check className="mr-1 h-3.5 w-3.5" />
-                                        Approva
-                                      </Button>
-                                      <Button
-                                        size="sm"
-                                        variant="outline"
-                                        onClick={() => handleRejectRecord(rec.id)}
-                                        disabled={isMutating}
-                                        className="text-destructive hover:text-destructive h-8"
-                                      >
-                                        <X className="h-3.5 w-3.5" />
-                                      </Button>
-                                    </>
-                                  )}
-                                  {isApproved && (
-                                    <Button
-                                      size="sm"
+                                  ) : item.lotTemporalStatus === 'POST_SESSION_OPENED' ? (
+                                    <Badge
                                       variant="outline"
-                                      onClick={() => handleRevertRecord(rec.id)}
-                                      disabled={isMutating}
-                                      className="h-8 text-amber-600 border-amber-500/40 hover:bg-amber-500/10"
+                                      className="border-indigo-500/50 text-indigo-700 dark:text-indigo-300 bg-indigo-500/10"
                                     >
-                                      <RotateCcw className="mr-1 h-3.5 w-3.5" />
-                                      Storna SSoT
-                                    </Button>
+                                      Nuovo Arrivo DDT (Da Battere)
+                                    </Badge>
+                                  ) : (
+                                    <Badge
+                                      variant="outline"
+                                      className="border-red-500/50 text-red-600 dark:text-red-400 bg-red-500/10"
+                                    >
+                                      NON SCANSIONATO (Da Battere)
+                                    </Badge>
                                   )}
-                                </div>
-                              )}
-                            </TableCell>
-                          </TableRow>
-                        );
-                      })
-                    )}
-                  </TableBody>
-                </Table>
-              </div>
-            </CardContent>
-          </Card>
-        </TabsContent>
-
-        {/* TAB 3: LOTTI NON BATTUTI (CACCIA AI FANTASMI) */}
-        <TabsContent value="unscanned_lots">
-          <Card>
-            <CardHeader>
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                <div>
-                  <CardTitle className="flex items-center gap-2 text-red-600 dark:text-red-400">
-                    <Ghost className="h-5 w-5" />
-                    Lotti Non Battuti nella Sessione ({selectedSession?.name})
-                  </CardTitle>
-                  <CardDescription>
-                    Lotti con giacenza &gt; 0 non scansionati nella sessione selezionata. I lotti caricati dopo la chiusura di una sessione storica (es. lotti 2026 rispetto all&apos;inventario 2025) sono automaticamente esclusi.
-                  </CardDescription>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2">
-                  {!selectedSession?.isVirtual && selectedSessionStatus !== 'CLOSED' && (
-                    <div className="flex rounded-lg border p-1 bg-muted/40">
-                      <Button
-                        size="sm"
-                        variant={ghostSubFilter === 'all' ? 'default' : 'ghost'}
-                        onClick={() => setGhostSubFilter('all')}
-                        className="h-8 text-xs"
-                      >
-                        Tutti ({sessionEvaluated.unscannedLots.length})
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant={ghostSubFilter === 'pre_existing' ? 'default' : 'ghost'}
-                        onClick={() => setGhostSubFilter('pre_existing')}
-                        className="h-8 text-xs"
-                      >
-                        Pre-esistenti all&apos;apertura
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant={ghostSubFilter === 'post_opened' ? 'default' : 'ghost'}
-                        onClick={() => setGhostSubFilter('post_opened')}
-                        className="h-8 text-xs"
-                      >
-                        Nuovi Arrivi DDT
-                      </Button>
-                    </div>
-                  )}
-
-                  {selectedUnscannedKeys.length > 0 && !isReadOnlySelected && (
-                    <Button
-                      variant="destructive"
-                      size="sm"
-                      disabled={isMutating}
-                      onClick={() => {
-                        const chosen = filteredUnscannedLots
-                          .filter((l) =>
-                            selectedUnscannedKeys.includes(
-                              `${l.materialId}::${l.normLotto}`
-                            )
-                          )
-                          .map((l) => ({
-                            materialId: l.materialId,
-                            materialCode: l.materialCode,
-                            lotto: l.lotto,
-                            theoreticalUnits: l.theoreticalUnits,
-                            uom: l.uom,
-                          }));
-                        setLotsPendingWriteOff(chosen);
-                      }}
-                    >
-                      <Trash2 className="mr-2 h-4 w-4" />
-                      Scarica Lotti Non Presenti Selezionati ({selectedUnscannedKeys.length})
-                    </Button>
-                  )}
-                </div>
-              </div>
-            </CardHeader>
-            <CardContent className="space-y-4">
-              {selectedSessionScope === 'PARTIAL' && !selectedSession.isVirtual && (
-                <Alert className="border-amber-500/60 bg-amber-500/10 text-amber-900 dark:text-amber-200">
-                  <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400" />
-                  <AlertTitle>Inventario Parziale / Secondario</AlertTitle>
-                  <AlertDescription>
-                    È normale che gli altri lotti risultino non battuti. Usa l&apos;azzeramento solo sui lotti effettivamente verificati.
-                  </AlertDescription>
-                </Alert>
-              )}
-              <div className="overflow-x-auto">
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead className="w-10">
-                        {!isReadOnlySelected && (
-                          <Checkbox
-                            checked={
-                              filteredUnscannedLots.length > 0 &&
-                              selectedUnscannedKeys.length === filteredUnscannedLots.length
-                            }
-                            onCheckedChange={(checked) => {
-                              if (checked) {
-                                setSelectedUnscannedKeys(
-                                  filteredUnscannedLots.map(
-                                    (l) => `${l.materialId}::${l.normLotto}`
-                                  )
-                                );
-                              } else {
-                                setSelectedUnscannedKeys([]);
-                              }
-                            }}
-                          />
+                                </TableCell>
+                                <TableCell className="text-right text-xs">
+                                  {item.latestRecord ? (
+                                    <div>
+                                      <span className="font-bold">
+                                        {formatDisplayStock(
+                                          item.latestRecord.countedUnits,
+                                          item.latestRecord.uom
+                                        )}
+                                      </span>{' '}
+                                      <span className="text-muted-foreground">
+                                        da {item.latestRecord.operatorName}
+                                      </span>
+                                    </div>
+                                  ) : (
+                                    <span className="text-muted-foreground">---</span>
+                                  )}
+                                </TableCell>
+                              </TableRow>
+                            );
+                          })
                         )}
-                      </TableHead>
-                      <TableHead>Codice Materiale</TableHead>
-                      <TableHead>Descrizione</TableHead>
-                      <TableHead>Lotto Non Battuto</TableHead>
-                      <TableHead>Data Carico Lotto</TableHead>
-                      <TableHead>Origine Temporale</TableHead>
-                      <TableHead>Ultimo Inventario</TableHead>
-                      <TableHead>UdM</TableHead>
-                      <TableHead className="text-right">Giacenza Teorica a Sistema</TableHead>
-                      <TableHead className="text-right">Peso Teorico (KG)</TableHead>
-                      <TableHead className="text-right">Azione Rapida</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {filteredUnscannedLots.length === 0 ? (
-                      <TableRow>
-                        <TableCell colSpan={11} className="text-center py-10 text-muted-foreground">
-                          Ottimo! Nessun lotto non battuto per la campagna e il filtro selezionati.
-                        </TableCell>
-                      </TableRow>
-                    ) : (
-                      filteredUnscannedLots.map((lot) => {
-                        const key = `${lot.materialId}::${lot.normLotto}`;
-                        const lastInv =
-                          data?.lastInventoryByLot?.[
-                            buildMaterialLotKey(lot.materialCode, lot.lotto)
-                          ] || null;
-                        return (
-                          <TableRow key={key}>
-                            <TableCell>
+                      </TableBody>
+                    </Table>
+                  </div>
+                </CardContent>
+              </Card>
+            </TabsContent>
+
+            {/* TAB 2: RILEVAZIONI DA APPROVARE (CONFRONTO DELTA) */}
+            <TabsContent value="pending_approvals">
+              <Card>
+                <CardHeader>
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                    <div>
+                      <CardTitle>
+                        Rilevazioni Operatori ({selectedSession?.name}) — Confronto Delta SSoT
+                      </CardTitle>
+                      <CardDescription>
+                        Verifica la differenza tra Giacenza Teorica Live e Rilevato Operatore prima di consolidare nel Ledger.
+                      </CardDescription>
+                    </div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <div className="flex rounded-lg border p-1 bg-muted/40">
+                        <Button
+                          size="sm"
+                          variant={statusFilter === 'pending' ? 'default' : 'ghost'}
+                          onClick={() => setStatusFilter('pending')}
+                          className="h-8 text-xs"
+                        >
+                          Da Approvare ({kpiStats.pendingApprovals})
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant={statusFilter === 'approved' ? 'default' : 'ghost'}
+                          onClick={() => setStatusFilter('approved')}
+                          className="h-8 text-xs"
+                        >
+                          Approvate
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant={statusFilter === 'all' ? 'default' : 'ghost'}
+                          onClick={() => setStatusFilter('all')}
+                          className="h-8 text-xs"
+                        >
+                          Tutte ({sessionEvaluated.recordsForTab2.length})
+                        </Button>
+                      </div>
+
+                      {selectedRecordIds.length > 0 && !isReadOnlySelected && (
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => setIsConfirmBulkRejectOpen(true)}
+                            disabled={isMutating}
+                            className="border-destructive/50 text-destructive hover:bg-destructive/10 hover:text-destructive"
+                          >
+                            <X className="mr-1.5 h-4 w-4" />
+                            Rifiuta Selezionate ({selectedRecordIds.length})
+                          </Button>
+
+                          <Button
+                            size="sm"
+                            onClick={handleApproveBatch}
+                            disabled={isMutating || approvableSelectedIds.length === 0}
+                            title={
+                              approvableSelectedIds.length === 0
+                                ? 'Le righe selezionate richiedono un fattore di conversione prima di poter essere approvate'
+                                : 'Approva le rilevazioni pronte selezionate'
+                            }
+                            className="bg-emerald-600 hover:bg-emerald-700 text-white"
+                          >
+                            {isMutating ? (
+                              <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                            ) : (
+                              <CheckCheck className="mr-2 h-4 w-4" />
+                            )}
+                            Approva Selezionate ({approvableSelectedIds.length})
+                          </Button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </CardHeader>
+                <CardContent>
+                  <div className="overflow-x-auto">
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead className="w-10">
+                            {!isReadOnlySelected && (
                               <Checkbox
-                                disabled={isReadOnlySelected}
-                                checked={selectedUnscannedKeys.includes(key)}
+                                checked={
+                                  pendingRecordsInView.length > 0 &&
+                                  selectedRecordIds.length === pendingRecordsInView.length
+                                }
                                 onCheckedChange={(checked) => {
-                                  setSelectedUnscannedKeys((prev) =>
-                                    checked
-                                      ? [...prev, key]
-                                      : prev.filter((k) => k !== key)
-                                  );
+                                  if (checked) {
+                                    setSelectedRecordIds(pendingRecordsInView.map((r) => r.id));
+                                  } else {
+                                    setSelectedRecordIds([]);
+                                  }
                                 }}
                               />
-                            </TableCell>
-                            <TableCell className="font-bold font-mono">
-                              {lot.materialCode}
-                            </TableCell>
-                            <TableCell className="max-w-[200px] truncate text-xs text-muted-foreground">
-                              {lot.materialDescription}
-                            </TableCell>
-                            <TableCell className="font-mono font-bold text-red-600 dark:text-red-400">
-                              {lot.lotto}
-                            </TableCell>
-                            <TableCell className="text-xs font-mono">
-                              <div className="flex items-center gap-1.5">
-                                <Calendar className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-                                <span>
-                                  {formatLotLoadDateShort(lot.lotLoadDate, lot.lotLoadYear)}
-                                </span>
-                                {lot.lotLoadYear && (
-                                  <Badge variant="outline" className="text-[10px] px-1 py-0">
-                                    {lot.lotLoadYear}
-                                  </Badge>
-                                )}
-                              </div>
-                            </TableCell>
-                            <TableCell>
-                              {lot.lotTemporalStatus === 'POST_SESSION_OPENED' ? (
-                                <Badge
-                                  variant="outline"
-                                  className="border-indigo-500/50 text-indigo-700 dark:text-indigo-300 bg-indigo-500/10 text-[11px]"
-                                >
-                                  Nuovo Arrivo DDT (Post-Apertura)
-                                </Badge>
-                              ) : (
-                                <Badge
-                                  variant="outline"
-                                  className="border-amber-500/50 text-amber-700 dark:text-amber-300 bg-amber-500/10 text-[11px]"
-                                >
-                                  Pre-esistente (Da Battere / Fantasma)
-                                </Badge>
-                              )}
-                            </TableCell>
-                            <TableCell className="text-xs">
-                              {lastInv ? (
-                                <div className="space-y-0.5">
-                                  <div className="font-medium text-foreground">
-                                    {formatShortDateOnly(lastInv.date)} · {lastInv.sessionName}
-                                  </div>
-                                  <div className="text-[11px] text-muted-foreground font-mono">
-                                    Q.tà: {formatDisplayStock(lastInv.quantity, (lastInv.uom || lot.uom) as any)}
-                                  </div>
-                                </div>
-                              ) : (
-                                <span className="text-muted-foreground/70 italic">
-                                  Mai inventariato
-                                </span>
-                              )}
-                            </TableCell>
-                            <TableCell className="uppercase text-xs font-bold">
-                              {lot.uom}
-                            </TableCell>
-                            <TableCell className="text-right font-mono font-bold">
-                              {formatDisplayStock(lot.theoreticalUnits, lot.uom)}
-                            </TableCell>
-                            <TableCell className="text-right text-xs text-muted-foreground">
-                              {formatDisplayStock(lot.theoreticalWeightKg, 'kg')}
-                            </TableCell>
-                            <TableCell className="text-right">
-                              {isReadOnlySelected ? (
-                                <span className="text-xs text-muted-foreground italic">
-                                  Sola lettura
-                                </span>
-                              ) : (
-                                <Button
-                                  size="sm"
-                                  variant="destructive"
-                                  disabled={isMutating}
-                                  onClick={() =>
-                                    setLotsPendingWriteOff([
-                                      {
-                                        materialId: lot.materialId,
-                                        materialCode: lot.materialCode,
-                                        lotto: lot.lotto,
-                                        theoreticalUnits: lot.theoreticalUnits,
-                                        uom: lot.uom,
-                                      },
-                                    ])
-                                  }
-                                >
-                                  Scarica Lotto Non Presente (Porta a 0)
-                                </Button>
-                              )}
+                            )}
+                          </TableHead>
+                          <TableHead>Data Rilevazione / Operatore</TableHead>
+                          <TableHead>Codice Materiale</TableHead>
+                          <TableHead>Lotto & Data Carico</TableHead>
+                          <TableHead>UdM</TableHead>
+                          <TableHead className="text-right">Giacenza Teorica</TableHead>
+                          <TableHead className="text-right">
+                            Rilevato Operatore (Netto + Tara)
+                          </TableHead>
+                          <TableHead className="text-center">Delta (+ / -)</TableHead>
+                          <TableHead className="text-center">Stato</TableHead>
+                          <TableHead className="text-right">Azioni SSoT</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {filteredRecords.length === 0 ? (
+                          <TableRow>
+                            <TableCell
+                              colSpan={10}
+                              className="text-center py-10 text-muted-foreground"
+                            >
+                              Nessuna rilevazione presente in &ldquo;{selectedSession?.name}&rdquo; per il filtro selezionato.
                             </TableCell>
                           </TableRow>
-                        );
-                      })
-                    )}
-                  </TableBody>
-                </Table>
-              </div>
-            </CardContent>
-          </Card>
-        </TabsContent>
-      </Tabs>
+                        ) : (
+                          filteredRecords.map((rec) => {
+                            const isPending = rec.status === 'pending';
+                            const isApproved = rec.status === 'approved';
+                            const delta = rec.liveDeltaUnits;
+                            const rowHighlight =
+                              rec.missingConversionFactor || delta === null
+                                ? 'bg-amber-500/10'
+                                : Math.abs(delta) <= 0.0001
+                                  ? 'bg-blue-500/5'
+                                  : delta > 0
+                                    ? 'bg-emerald-500/5'
+                                    : 'bg-red-500/5';
+
+                            const factorLabel = rec.uom === 'mt' ? 'kg/mt' : 'kg/pz';
+
+                            return (
+                              <TableRow key={rec.id} className={rowHighlight}>
+                                <TableCell>
+                                  <Checkbox
+                                    disabled={!isPending || isReadOnlySelected}
+                                    checked={selectedRecordIds.includes(rec.id)}
+                                    onCheckedChange={(checked) => {
+                                      setSelectedRecordIds((prev) =>
+                                        checked
+                                          ? [...prev, rec.id]
+                                          : prev.filter((id) => id !== rec.id)
+                                      );
+                                    }}
+                                  />
+                                </TableCell>
+                                <TableCell className="text-xs">
+                                  <div className="font-medium">
+                                    {formatSafeDate(rec.recordedAt)}
+                                  </div>
+                                  <div className="text-muted-foreground">{rec.operatorName || '---'}</div>
+                                  {rec.sessionName && (
+                                    <div className="text-[10px] text-primary font-medium mt-0.5">
+                                      {rec.sessionName}
+                                    </div>
+                                  )}
+                                </TableCell>
+                                <TableCell>
+                                  <div className="font-bold font-mono">{rec.materialCode || 'N/D'}</div>
+                                  <div className="text-xs text-muted-foreground truncate max-w-[180px]">
+                                    {rec.materialDescription}
+                                  </div>
+                                </TableCell>
+                                <TableCell>
+                                  <div className="font-mono font-bold">{rec.lotto || 'SENZA_LOTTO'}</div>
+                                  <div className="text-[11px] text-muted-foreground flex items-center gap-1">
+                                    <Calendar className="h-3 w-3" />
+                                    Carico: {formatLotLoadDateShort(rec.lotLoadDate, rec.lotLoadYear)}
+                                  </div>
+                                </TableCell>
+                                <TableCell className="uppercase font-bold text-xs">
+                                  {rec.uom || 'kg'}
+                                </TableCell>
+                                <TableCell className="text-right font-mono font-semibold">
+                                  {formatDisplayStock(
+                                    Number(rec.liveTheoreticalUnits || 0),
+                                    (rec.uom || 'kg') as any
+                                  )}
+                                </TableCell>
+                                <TableCell className="text-right">
+                                  {rec.missingConversionFactor ? (
+                                    <>
+                                      <div className="font-bold text-amber-600 dark:text-amber-400 text-xs">
+                                        In attesa fattore
+                                      </div>
+                                      <div className="text-[11px] text-muted-foreground">
+                                        Lordo: {Number(rec.grossWeight || 0).toFixed(2)} kg | Tara:{' '}
+                                        {Number(rec.tareWeight || 0).toFixed(2)} kg | Netto:{' '}
+                                        {Number(rec.netWeight || 0).toFixed(2)} kg
+                                      </div>
+                                      <div className="mt-1 flex justify-end">
+                                        <Badge
+                                          variant="outline"
+                                          className="border-amber-500/70 bg-amber-500/15 text-amber-800 dark:text-amber-300 text-[10px] gap-1 font-semibold"
+                                        >
+                                          <AlertTriangle className="h-3 w-3" />
+                                          ⚠ MANCA FATTORE ({factorLabel})
+                                        </Badge>
+                                      </div>
+                                    </>
+                                  ) : rec.isDirectCount ? (
+                                    <>
+                                      <div className="font-bold font-mono text-primary">
+                                        {formatDisplayStock(
+                                          Number(rec.countedUnits || 0),
+                                          (rec.uom || 'kg') as any
+                                        )}
+                                      </div>
+                                      <div className="text-[11px] text-muted-foreground">
+                                        Conteggio diretto ({(rec.uom || 'kg').toUpperCase()})
+                                        {rec.hasWeightEstimate && Number(rec.netWeight || 0) > 0
+                                          ? ` | ≈ ${Number(rec.netWeight).toFixed(2)} kg stimati`
+                                          : ''}
+                                      </div>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <div className="font-bold font-mono text-primary">
+                                        {formatDisplayStock(
+                                          Number(rec.countedUnits || 0),
+                                          (rec.uom || 'kg') as any
+                                        )}
+                                      </div>
+                                      <div className="text-[11px] text-muted-foreground">
+                                        Lordo: {Number(rec.grossWeight || 0).toFixed(2)} kg | Tara:{' '}
+                                        {Number(rec.tareWeight || 0).toFixed(2)} kg | Netto:{' '}
+                                        {Number(rec.netWeight || 0).toFixed(2)} kg
+                                        {rec.uom !== 'kg' && rec.appliedFactor > 0
+                                          ? ` (÷ ${rec.appliedFactor} ${factorLabel})`
+                                          : ''}
+                                      </div>
+                                    </>
+                                  )}
+                                  {rec.packagingChanged && (
+                                    <div className="mt-1 flex justify-end">
+                                      <Badge
+                                        variant="outline"
+                                        className="border-sky-500/60 bg-sky-500/10 text-sky-700 dark:text-sky-300 text-[10px] gap-1 font-semibold"
+                                      >
+                                        <Archive className="h-3 w-3" />
+                                        Imballo: {rec.previousTareName || 'Nessuna Tara'} →{' '}
+                                        {rec.tareName || 'Nessuna Tara'}
+                                      </Badge>
+                                    </div>
+                                  )}
+                                  {rec.isAnomaly && !rec.missingConversionFactor && (
+                                    <div className="mt-1 flex justify-end">
+                                      <Badge
+                                        variant="outline"
+                                        className="border-amber-500/60 bg-amber-500/10 text-amber-700 dark:text-amber-400 text-[10px] gap-1"
+                                      >
+                                        <AlertTriangle className="h-3 w-3" />
+                                        {rec.anomalyReason || 'Anomalia dato storico'}
+                                      </Badge>
+                                    </div>
+                                  )}
+                                </TableCell>
+                                <TableCell className="text-center">
+                                  {rec.missingConversionFactor || delta === null ? (
+                                    <Badge
+                                      variant="outline"
+                                      className="border-amber-500/60 bg-amber-500/15 text-amber-800 dark:text-amber-300 font-semibold"
+                                    >
+                                      Da convertire
+                                    </Badge>
+                                  ) : (
+                                    renderDeltaBadge(delta, rec.uom)
+                                  )}
+                                </TableCell>
+                                <TableCell className="text-center">
+                                  {isPending && (
+                                    <Badge variant="secondary">In Attesa</Badge>
+                                  )}
+                                  {isApproved && (
+                                    <Badge className="bg-emerald-600 text-white">Approvato</Badge>
+                                  )}
+                                  {rec.status === 'rejected' && (
+                                    <Badge variant="destructive">Rifiutato</Badge>
+                                  )}
+                                </TableCell>
+                                <TableCell className="text-right">
+                                  {isReadOnlySelected ? (
+                                    <span className="text-xs text-muted-foreground italic">
+                                      Sola lettura
+                                    </span>
+                                  ) : (
+                                    <div className="flex items-center justify-end gap-1.5">
+                                      {isPending && (
+                                        <>
+                                          <Button
+                                            size="sm"
+                                            variant="outline"
+                                            onClick={() => openEditPendingDialog(rec)}
+                                            disabled={isMutating}
+                                            title="Modifica rilevazione o inserisci fattore mancante"
+                                            className="h-8 px-2"
+                                          >
+                                            <Pencil className="h-3.5 w-3.5" />
+                                          </Button>
+                                          <Button
+                                            size="sm"
+                                            onClick={() => handleApproveSingle(rec.id)}
+                                            disabled={isMutating || Boolean(rec.missingConversionFactor)}
+                                            title={
+                                              rec.missingConversionFactor
+                                                ? `Impossibile approvare senza fattore ${factorLabel}. Clicca Modifica per inserirlo.`
+                                                : 'Approva e consolida nel Ledger SSoT'
+                                            }
+                                            className="bg-emerald-600 hover:bg-emerald-700 text-white h-8 disabled:opacity-40"
+                                          >
+                                            <Check className="mr-1 h-3.5 w-3.5" />
+                                            Approva
+                                          </Button>
+                                          <Button
+                                            size="sm"
+                                            variant="outline"
+                                            onClick={() => handleRejectRecord(rec.id)}
+                                            disabled={isMutating}
+                                            className="text-destructive hover:text-destructive h-8"
+                                          >
+                                            <X className="h-3.5 w-3.5" />
+                                          </Button>
+                                        </>
+                                      )}
+                                      {isApproved && (
+                                        <Button
+                                          size="sm"
+                                          variant="outline"
+                                          onClick={() => handleRevertRecord(rec.id)}
+                                          disabled={isMutating}
+                                          className="h-8 text-amber-600 border-amber-500/40 hover:bg-amber-500/10"
+                                        >
+                                          <RotateCcw className="mr-1 h-3.5 w-3.5" />
+                                          Storna SSoT
+                                        </Button>
+                                      )}
+                                    </div>
+                                  )}
+                                </TableCell>
+                              </TableRow>
+                            );
+                          })
+                        )}
+                      </TableBody>
+                    </Table>
+                  </div>
+                </CardContent>
+              </Card>
+            </TabsContent>
+
+            {/* TAB 3: LOTTI NON BATTUTI (CACCIA AI FANTASMI) */}
+            <TabsContent value="unscanned_lots">
+              <Card>
+                <CardHeader>
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                    <div>
+                      <CardTitle className="flex items-center gap-2 text-red-600 dark:text-red-400">
+                        <Ghost className="h-5 w-5" />
+                        Lotti Non Battuti nella Sessione ({selectedSession?.name})
+                      </CardTitle>
+                      <CardDescription>
+                        Lotti con giacenza &gt; 0 non scansionati nella sessione selezionata. I lotti caricati dopo la chiusura di una sessione storica (es. lotti 2026 rispetto all&apos;inventario 2025) sono automaticamente esclusi.
+                      </CardDescription>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      {!selectedSession?.isVirtual && selectedSessionStatus !== 'CLOSED' && (
+                        <div className="flex rounded-lg border p-1 bg-muted/40">
+                          <Button
+                            size="sm"
+                            variant={ghostSubFilter === 'all' ? 'default' : 'ghost'}
+                            onClick={() => setGhostSubFilter('all')}
+                            className="h-8 text-xs"
+                          >
+                            Tutti ({sessionEvaluated.unscannedLots.length})
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant={ghostSubFilter === 'pre_existing' ? 'default' : 'ghost'}
+                            onClick={() => setGhostSubFilter('pre_existing')}
+                            className="h-8 text-xs"
+                          >
+                            Pre-esistenti all&apos;apertura
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant={ghostSubFilter === 'post_opened' ? 'default' : 'ghost'}
+                            onClick={() => setGhostSubFilter('post_opened')}
+                            className="h-8 text-xs"
+                          >
+                            Nuovi Arrivi DDT
+                          </Button>
+                        </div>
+                      )}
+
+                      {selectedUnscannedKeys.length > 0 && !isReadOnlySelected && (
+                        <Button
+                          variant="destructive"
+                          size="sm"
+                          disabled={isMutating}
+                          onClick={() => {
+                            const chosen = filteredUnscannedLots
+                              .filter((l) =>
+                                selectedUnscannedKeys.includes(
+                                  `${l.materialId}::${l.normLotto}`
+                                )
+                              )
+                              .map((l) => ({
+                                materialId: l.materialId,
+                                materialCode: l.materialCode,
+                                lotto: l.lotto,
+                                theoreticalUnits: l.theoreticalUnits,
+                                uom: l.uom,
+                              }));
+                            setLotsPendingWriteOff(chosen);
+                          }}
+                        >
+                          <Trash2 className="mr-2 h-4 w-4" />
+                          Scarica Lotti Non Presenti Selezionati ({selectedUnscannedKeys.length})
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                </CardHeader>
+                <CardContent className="space-y-4">
+                  {selectedSessionScope === 'PARTIAL' && !selectedSession.isVirtual && (
+                    <Alert className="border-amber-500/60 bg-amber-500/10 text-amber-900 dark:text-amber-200">
+                      <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400" />
+                      <AlertTitle>Inventario Parziale / Secondario</AlertTitle>
+                      <AlertDescription>
+                        È normale che gli altri lotti risultino non battuti. Usa l&apos;azzeramento solo sui lotti effettivamente verificati.
+                      </AlertDescription>
+                    </Alert>
+                  )}
+                  <div className="overflow-x-auto">
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead className="w-10">
+                            {!isReadOnlySelected && (
+                              <Checkbox
+                                checked={
+                                  filteredUnscannedLots.length > 0 &&
+                                  selectedUnscannedKeys.length === filteredUnscannedLots.length
+                                }
+                                onCheckedChange={(checked) => {
+                                  if (checked) {
+                                    setSelectedUnscannedKeys(
+                                      filteredUnscannedLots.map(
+                                        (l) => `${l.materialId}::${l.normLotto}`
+                                      )
+                                    );
+                                  } else {
+                                    setSelectedUnscannedKeys([]);
+                                  }
+                                }}
+                              />
+                            )}
+                          </TableHead>
+                          <TableHead>Codice Materiale</TableHead>
+                          <TableHead>Descrizione</TableHead>
+                          <TableHead>Lotto Non Battuto</TableHead>
+                          <TableHead>Data Carico Lotto</TableHead>
+                          <TableHead>Origine Temporale</TableHead>
+                          <TableHead>Ultimo Inventario</TableHead>
+                          <TableHead>UdM</TableHead>
+                          <TableHead className="text-right">Giacenza Teorica a Sistema</TableHead>
+                          <TableHead className="text-right">Peso Teorico (KG)</TableHead>
+                          <TableHead className="text-right">Azione Rapida</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {filteredUnscannedLots.length === 0 ? (
+                          <TableRow>
+                            <TableCell colSpan={11} className="text-center py-10 text-muted-foreground">
+                              Ottimo! Nessun lotto non battuto per la campagna e il filtro selezionati.
+                            </TableCell>
+                          </TableRow>
+                        ) : (
+                          filteredUnscannedLots.map((lot) => {
+                            const key = `${lot.materialId}::${lot.normLotto}`;
+                            const lastInv =
+                              data?.lastInventoryByLot?.[
+                              buildMaterialLotKey(lot.materialCode, lot.lotto)
+                              ] || null;
+                            return (
+                              <TableRow key={key}>
+                                <TableCell>
+                                  <Checkbox
+                                    disabled={isReadOnlySelected}
+                                    checked={selectedUnscannedKeys.includes(key)}
+                                    onCheckedChange={(checked) => {
+                                      setSelectedUnscannedKeys((prev) =>
+                                        checked
+                                          ? [...prev, key]
+                                          : prev.filter((k) => k !== key)
+                                      );
+                                    }}
+                                  />
+                                </TableCell>
+                                <TableCell className="font-bold font-mono">
+                                  {lot.materialCode}
+                                </TableCell>
+                                <TableCell className="max-w-[200px] truncate text-xs text-muted-foreground">
+                                  {lot.materialDescription}
+                                </TableCell>
+                                <TableCell className="font-mono font-bold text-red-600 dark:text-red-400">
+                                  {lot.lotto}
+                                </TableCell>
+                                <TableCell className="text-xs font-mono">
+                                  <div className="flex items-center gap-1.5">
+                                    <Calendar className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+                                    <span>
+                                      {formatLotLoadDateShort(lot.lotLoadDate, lot.lotLoadYear)}
+                                    </span>
+                                    {lot.lotLoadYear && (
+                                      <Badge variant="outline" className="text-[10px] px-1 py-0">
+                                        {lot.lotLoadYear}
+                                      </Badge>
+                                    )}
+                                  </div>
+                                </TableCell>
+                                <TableCell>
+                                  {lot.lotTemporalStatus === 'POST_SESSION_OPENED' ? (
+                                    <Badge
+                                      variant="outline"
+                                      className="border-indigo-500/50 text-indigo-700 dark:text-indigo-300 bg-indigo-500/10 text-[11px]"
+                                    >
+                                      Nuovo Arrivo DDT (Post-Apertura)
+                                    </Badge>
+                                  ) : (
+                                    <Badge
+                                      variant="outline"
+                                      className="border-amber-500/50 text-amber-700 dark:text-amber-300 bg-amber-500/10 text-[11px]"
+                                    >
+                                      Pre-esistente (Da Battere / Fantasma)
+                                    </Badge>
+                                  )}
+                                </TableCell>
+                                <TableCell className="text-xs">
+                                  {lastInv ? (
+                                    <div className="space-y-0.5">
+                                      <div className="font-medium text-foreground">
+                                        {formatShortDateOnly(lastInv.date)} · {lastInv.sessionName}
+                                      </div>
+                                      <div className="text-[11px] text-muted-foreground font-mono">
+                                        Q.tà: {formatDisplayStock(lastInv.quantity, (lastInv.uom || lot.uom) as any)}
+                                      </div>
+                                    </div>
+                                  ) : (
+                                    <span className="text-muted-foreground/70 italic">
+                                      Mai inventariato
+                                    </span>
+                                  )}
+                                </TableCell>
+                                <TableCell className="uppercase text-xs font-bold">
+                                  {lot.uom}
+                                </TableCell>
+                                <TableCell className="text-right font-mono font-bold">
+                                  {formatDisplayStock(lot.theoreticalUnits, lot.uom)}
+                                </TableCell>
+                                <TableCell className="text-right text-xs text-muted-foreground">
+                                  {formatDisplayStock(lot.theoreticalWeightKg, 'kg')}
+                                </TableCell>
+                                <TableCell className="text-right">
+                                  {isReadOnlySelected ? (
+                                    <span className="text-xs text-muted-foreground italic">
+                                      Sola lettura
+                                    </span>
+                                  ) : (
+                                    <Button
+                                      size="sm"
+                                      variant="destructive"
+                                      disabled={isMutating}
+                                      onClick={() =>
+                                        setLotsPendingWriteOff([
+                                          {
+                                            materialId: lot.materialId,
+                                            materialCode: lot.materialCode,
+                                            lotto: lot.lotto,
+                                            theoreticalUnits: lot.theoreticalUnits,
+                                            uom: lot.uom,
+                                          },
+                                        ])
+                                      }
+                                    >
+                                      Scarica Lotto Non Presente (Porta a 0)
+                                    </Button>
+                                  )}
+                                </TableCell>
+                              </TableRow>
+                            );
+                          })
+                        )}
+                      </TableBody>
+                    </Table>
+                  </div>
+                </CardContent>
+              </Card>
+            </TabsContent>
+          </Tabs>
         </>
       )}
 
@@ -2307,9 +2360,6 @@ export default function InventoryLedgerClientPage({
                       variant={editInputUnit === u ? 'default' : 'outline'}
                       onClick={() => {
                         setEditInputUnit(u);
-                        if (u !== 'kg') {
-                          setEditPackagingId('none');
-                        }
                       }}
                       className="uppercase font-bold"
                     >
@@ -2320,7 +2370,7 @@ export default function InventoryLedgerClientPage({
                 </div>
               </div>
 
-              <div className={cn('grid gap-4', editInputUnit === 'kg' ? 'grid-cols-1 sm:grid-cols-2' : 'grid-cols-1')}>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div className="space-y-1.5">
                   <Label htmlFor="edit-pending-qty">
                     {editInputUnit === 'kg'
@@ -2337,36 +2387,51 @@ export default function InventoryLedgerClientPage({
                   />
                 </div>
 
-                {editInputUnit === 'kg' && (
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <Label htmlFor="edit-pending-packaging">Tara (Imballo)</Label>
-                      {editHasFilteredPackaging && (
-                        <button
-                          type="button"
-                          onClick={() => setShowAllEditPackaging((prev) => !prev)}
-                          className="text-[11px] text-primary hover:underline"
-                        >
-                          {showAllEditPackaging ? 'Solo compatibili' : 'Mostra tutti'}
-                        </button>
-                      )}
-                    </div>
-                    <Select value={editPackagingId} onValueChange={setEditPackagingId}>
-                      <SelectTrigger id="edit-pending-packaging">
-                        <SelectValue placeholder="Seleziona tara..." />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="none">Nessuna Tara (0.000 kg)</SelectItem>
-                        {editDisplayedPackagingItems.map((p) => (
-                          <SelectItem key={p.id} value={p.id}>
-                            {p.name} ({p.weightKg.toFixed(3)} kg)
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <Label htmlFor="edit-pending-packaging">
+                      {editInputUnit === 'kg' ? 'Tara (Imballo)' : 'Imballo / Tara Lotto'}
+                    </Label>
+                    {editHasFilteredPackaging && (
+                      <button
+                        type="button"
+                        onClick={() => setShowAllEditPackaging((prev) => !prev)}
+                        className="text-[11px] text-primary hover:underline"
+                      >
+                        {showAllEditPackaging ? 'Solo compatibili' : 'Mostra tutti'}
+                      </button>
+                    )}
                   </div>
-                )}
+                  <Select value={editPackagingId} onValueChange={setEditPackagingId}>
+                    <SelectTrigger id="edit-pending-packaging">
+                      <SelectValue placeholder="Seleziona tara..." />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="none">Nessuna Tara (0.000 kg)</SelectItem>
+                      {editDisplayedPackagingItems.map((p) => (
+                        <SelectItem key={p.id} value={p.id}>
+                          {p.name} ({p.weightKg.toFixed(3)} kg)
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
               </div>
+
+              {editPackagingChangePreview?.packagingChanged && (
+                <div className="rounded-lg border border-sky-500/50 bg-sky-500/10 px-3 py-2 flex items-center justify-between gap-2 flex-wrap text-xs text-sky-800 dark:text-sky-200">
+                  <div className="flex items-center gap-1.5 font-semibold">
+                    <Archive className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400 shrink-0" />
+                    <span>
+                      Cambio Imballo:{' '}
+                      <span className="font-mono">{editPackagingChangePreview.previousTareName}</span> →{' '}
+                      <span className="font-mono underline">
+                        {editPackagingChangePreview.newTareName}
+                      </span>
+                    </span>
+                  </div>
+                </div>
+              )}
 
               {(editingPendingRecord.uom === 'mt' || editingPendingRecord.uom === 'n') &&
                 editInputUnit === 'kg' && (
@@ -2428,9 +2493,9 @@ export default function InventoryLedgerClientPage({
                       : editPreviewMetrics.missingConversionFactor
                         ? 'Manca fattore'
                         : formatDisplayStock(
-                            editPreviewMetrics.countedUnits,
-                            editingPendingRecord.uom
-                          )}
+                          editPreviewMetrics.countedUnits,
+                          editingPendingRecord.uom
+                        )}
                   </span>
                 </div>
                 <div>
@@ -2453,12 +2518,12 @@ export default function InventoryLedgerClientPage({
                     {!editPreviewMetrics
                       ? '---'
                       : editPreviewMetrics.missingConversionFactor ||
-                          editPreviewMetrics.deltaUnits === null
+                        editPreviewMetrics.deltaUnits === null
                         ? 'Da convertire'
                         : `${editPreviewMetrics.deltaUnits > 0 ? '+' : ''}${formatDisplayStock(
-                            editPreviewMetrics.deltaUnits,
-                            editingPendingRecord.uom
-                          )}`}
+                          editPreviewMetrics.deltaUnits,
+                          editingPendingRecord.uom
+                        )}`}
                   </span>
                 </div>
               </div>

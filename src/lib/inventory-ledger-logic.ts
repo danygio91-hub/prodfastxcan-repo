@@ -5,8 +5,9 @@ import type {
   UnitOfMeasure,
   InventoryRecord,
   InventoryCountingSession,
+  PreviousBatchPackagingSnapshot,
 } from '@/types';
-import { hydrateMaterialWithWithdrawals } from './stock-logic';
+import { hydrateMaterialWithWithdrawals, stripDerivedBatchFields } from './stock-logic';
 import { parseRobustDate } from './utils';
 
 export const VIRTUAL_SESSION_2025_ID = 'VIRTUAL_2025';
@@ -175,6 +176,10 @@ export function getAggregatedLotsForMaterial(
 
   const uom = toSafeUom(hydrated.unitOfMeasure, 'kg');
   const map = new Map<string, AggregatedMaterialLot>();
+  const packagingSourceByNormLot = new Map<
+    string,
+    { isActive: boolean; latestDate: string }
+  >();
   const batches = Array.isArray(hydrated.batches) ? hydrated.batches : [];
 
   for (const batch of batches) {
@@ -185,10 +190,27 @@ export function getAggregatedLotsForMaterial(
     const currentWeight = toSafeFiniteNumber(batch.currentWeightKg ?? batch.netQuantity, 0);
     const initialUnits = toSafeFiniteNumber(batch.netQuantity, 0);
     const batchTare = Math.max(0, toSafeFiniteNumber(batch.tareWeight, 0));
+    const cleanBatchPkgId = normalizePackagingId(batch.packagingId);
+    const isBatchActive = !batch.isExhausted && currentUnits > 0.001;
     const dateInfo = extractBatchLoadDateInfo(batch);
+    const isExplicitNoTare =
+      batchTare === 0 &&
+      String(batch.tareName ?? '').trim().toLowerCase() === 'nessuna tara';
+    const isUnassignedLegacyAdjustmentTare =
+      dateInfo.isAdjustment &&
+      batchTare === 0 &&
+      !isExplicitNoTare &&
+      !cleanBatchPkgId;
+    const resolvedBatchTareName =
+      batchTare === 0
+        ? isExplicitNoTare
+          ? 'Nessuna Tara'
+          : batch.tareName
+        : batch.tareName;
 
     const existing = map.get(normLotto);
     if (!existing) {
+      const initialLatestDate = dateInfo.isoDate || batch.date || new Date(0).toISOString();
       map.set(normLotto, {
         materialId: hydrated.id || '',
         materialCode: hydrated.code || '',
@@ -203,14 +225,18 @@ export function getAggregatedLotsForMaterial(
         theoreticalUnits: Number(currentUnits.toFixed(4)),
         theoreticalWeightKg: Number(currentWeight.toFixed(4)),
         tareWeight: batchTare,
-        tareName: batch.tareName,
-        packagingId: batch.packagingId,
-        latestDate: dateInfo.isoDate || batch.date || new Date(0).toISOString(),
+        tareName: resolvedBatchTareName,
+        packagingId: cleanBatchPkgId,
+        latestDate: initialLatestDate,
         lotLoadDate: dateInfo.isoDate || batch.date || '',
         lotLoadYear: dateInfo.year,
         ddt: !dateInfo.isAdjustment && batch.ddt ? String(batch.ddt) : undefined,
         isExhausted: currentUnits <= 0.001,
         batchCount: 1,
+      });
+      packagingSourceByNormLot.set(normLotto, {
+        isActive: isBatchActive,
+        latestDate: initialLatestDate,
       });
     } else {
       existing.initialUnits = Number((existing.initialUnits + initialUnits).toFixed(4));
@@ -238,11 +264,29 @@ export function getAggregatedLotsForMaterial(
       const candidateLatest = dateInfo.isoDate || batch.date || '';
       if (candidateLatest >= existing.latestDate) {
         existing.latestDate = candidateLatest || existing.latestDate;
-        if (batchTare > 0) {
-          existing.tareWeight = batchTare;
-          existing.tareName = batch.tareName;
-          existing.packagingId = batch.packagingId;
-        }
+      }
+
+      // FASE 138: Active sub-batches always win over exhausted historical sub-batches,
+      // and an explicit "Nessuna Tara" (0 kg) cleanly replaces any previous tare without resurrecting old values.
+      const prevSource = packagingSourceByNormLot.get(normLotto) || {
+        isActive: false,
+        latestDate: '',
+      };
+      const shouldReplacePackaging =
+        !(isUnassignedLegacyAdjustmentTare && existing.tareWeight > 0) &&
+        ((isBatchActive && !prevSource.isActive) ||
+          (isBatchActive === prevSource.isActive &&
+            candidateLatest >= prevSource.latestDate));
+
+      if (shouldReplacePackaging) {
+        existing.tareWeight = batchTare;
+        existing.tareName =
+          batchTare === 0 ? resolvedBatchTareName || 'Nessuna Tara' : resolvedBatchTareName;
+        existing.packagingId = batchTare === 0 && !cleanBatchPkgId ? undefined : cleanBatchPkgId;
+        packagingSourceByNormLot.set(normLotto, {
+          isActive: isBatchActive,
+          latestDate: candidateLatest || prevSource.latestDate,
+        });
       }
     }
   }
@@ -768,6 +812,220 @@ export function evaluateLotsForInventorySession<
     sessionRecords,
     recordsForTab2,
   };
+}
+
+/**
+ * FASE 138: Normalizes a packagingId ('none', '', null, undefined -> undefined).
+ */
+export function normalizePackagingId(packagingId?: string | null): string | undefined {
+  const clean = String(packagingId ?? '').trim();
+  if (!clean || clean.toLowerCase() === 'none') return undefined;
+  return clean;
+}
+
+/**
+ * FASE 138: Human-readable label for a packaging / tare state.
+ */
+export function formatPackagingDisplayLabel(
+  tareName?: string | null,
+  tareWeight?: number | null
+): string {
+  const safeTare = Math.max(0, toSafeFiniteNumber(tareWeight, 0));
+  const cleanName = String(tareName ?? '').trim();
+  if (cleanName && cleanName.toUpperCase() !== 'N/D') {
+    return cleanName;
+  }
+  if (safeTare <= 0.0001) {
+    return 'Nessuna Tara';
+  }
+  return `Tara ${safeTare.toFixed(3)} kg`;
+}
+
+/**
+ * FASE 138: Evaluates whether the selected packaging differs from the active lot's current packaging.
+ * Always returns `packagingChanged: false` when `inputQuantity <= 0` (exhausted lot declaration)
+ * or when the lot does not exist yet in `batches[]`.
+ */
+export function evaluateLotPackagingChange(params: {
+  inputQuantity: number;
+  matchingLot?: Pick<AggregatedMaterialLot, 'packagingId' | 'tareWeight' | 'tareName'> | null;
+  newPackagingId?: string | null;
+  newTareWeight: number;
+  newTareName?: string | null;
+}): {
+  packagingChanged: boolean;
+  previousPackagingId?: string;
+  previousTareName: string;
+  previousTareWeight: number;
+  newPackagingId?: string;
+  newTareName: string;
+  newTareWeight: number;
+} {
+  const { inputQuantity, matchingLot, newPackagingId, newTareWeight, newTareName } = params;
+  const safeQty = toSafeFiniteNumber(inputQuantity, 0);
+
+  const prevPkgId = normalizePackagingId(matchingLot?.packagingId);
+  const prevTareWeight = Number(Math.max(0, toSafeFiniteNumber(matchingLot?.tareWeight, 0)).toFixed(4));
+  const prevTareName = formatPackagingDisplayLabel(matchingLot?.tareName, prevTareWeight);
+
+  const nextPkgId = normalizePackagingId(newPackagingId);
+  const rawNextTare = Number(Math.max(0, toSafeFiniteNumber(newTareWeight, 0)).toFixed(4));
+  const effectiveNextTare = nextPkgId ? rawNextTare : 0;
+  const effectiveNextName =
+    effectiveNextTare <= 0.0001
+      ? 'Nessuna Tara'
+      : formatPackagingDisplayLabel(newTareName, effectiveNextTare);
+
+  if (!matchingLot || safeQty <= 0) {
+    return {
+      packagingChanged: false,
+      ...(prevPkgId ? { previousPackagingId: prevPkgId } : {}),
+      previousTareName: prevTareName,
+      previousTareWeight: prevTareWeight,
+      ...(nextPkgId ? { newPackagingId: nextPkgId } : {}),
+      newTareName: effectiveNextName,
+      newTareWeight: effectiveNextTare,
+    };
+  }
+
+  const idDiffers = prevPkgId !== nextPkgId;
+  const tareDiffers = Math.abs(prevTareWeight - effectiveNextTare) > 0.0005;
+  const packagingChanged = idDiffers || tareDiffers;
+
+  return {
+    packagingChanged,
+    ...(prevPkgId ? { previousPackagingId: prevPkgId } : {}),
+    previousTareName: prevTareName,
+    previousTareWeight: prevTareWeight,
+    ...(nextPkgId ? { newPackagingId: nextPkgId } : {}),
+    newTareName: effectiveNextName,
+    newTareWeight: effectiveNextTare,
+  };
+}
+
+/**
+ * FASE 138: Updates packagingId, tareWeight, tareName, and realigns grossWeight on all active
+ * sub-batches of `lotNumber`, WITHOUT EVER altering `netQuantity`.
+ * Captures `previousBatchPackagings` before mutating so `restoreBatchPackagingsFromSnapshot`
+ * can restore the exact pre-approval state on revert.
+ */
+export function applyPackagingUpdateToLotBatches(
+  batches: RawMaterialBatch[],
+  lotNumber: string | null | undefined,
+  newPackaging: {
+    packagingId?: string | null;
+    tareWeight: number;
+    tareName?: string | null;
+  },
+  material?: Partial<Pick<RawMaterial, 'unitOfMeasure' | 'conversionFactor' | 'rapportoKgMt'>> | null
+): {
+  updatedBatches: RawMaterialBatch[];
+  previousBatchPackagings: PreviousBatchPackagingSnapshot[];
+} {
+  const safeBatches = Array.isArray(batches) ? batches : [];
+  const targetNorm = normInventoryLot(lotNumber);
+
+  const cleanPkgId = normalizePackagingId(newPackaging.packagingId);
+  const explicitNone =
+    !cleanPkgId && String(newPackaging.packagingId ?? '').trim().toLowerCase() === 'none';
+  const effectiveTareWeight = explicitNone
+    ? 0
+    : Number(Math.max(0, toSafeFiniteNumber(newPackaging.tareWeight, 0)).toFixed(4));
+  const effectiveTareName =
+    effectiveTareWeight <= 0.0001
+      ? 'Nessuna Tara'
+      : formatPackagingDisplayLabel(newPackaging.tareName, effectiveTareWeight);
+
+  const uom = toSafeUom(material?.unitOfMeasure, 'kg');
+  const factor = resolveMaterialConversionFactor(material, uom);
+
+  const previousBatchPackagings: PreviousBatchPackagingSnapshot[] = [];
+
+  const mapped = safeBatches.map((b) => {
+    const isSameLot = normInventoryLot(b.lotto) === targetNorm;
+    const isActiveSubBatch =
+      !b.isExhausted &&
+      (b.currentQuantity === undefined || toSafeFiniteNumber(b.currentQuantity, 0) > 0.001);
+
+    if (!isSameLot || !isActiveSubBatch) {
+      return { ...b };
+    }
+
+    const snap: PreviousBatchPackagingSnapshot = {
+      batchId: b.id,
+      ...(b.packagingId ? { packagingId: b.packagingId } : {}),
+      tareWeight: toSafeFiniteNumber(b.tareWeight, 0),
+      ...(b.tareName !== undefined ? { tareName: b.tareName } : {}),
+      grossWeight: toSafeFiniteNumber(b.grossWeight, 0),
+    };
+    previousBatchPackagings.push(snap);
+
+    const netQty = toSafeFiniteNumber(b.netQuantity, 0);
+    const originalBatchNetWeightKg =
+      factor > 0
+        ? netQty * factor
+        : Math.max(0, toSafeFiniteNumber(b.grossWeight, 0) - toSafeFiniteNumber(b.tareWeight, 0));
+
+    const nextBatch: RawMaterialBatch = { ...b };
+    if (cleanPkgId) {
+      nextBatch.packagingId = cleanPkgId;
+    } else {
+      delete nextBatch.packagingId;
+    }
+    nextBatch.tareWeight = effectiveTareWeight;
+    nextBatch.tareName = effectiveTareName;
+    nextBatch.grossWeight = Number((originalBatchNetWeightKg + effectiveTareWeight).toFixed(4));
+
+    return nextBatch;
+  });
+
+  return {
+    updatedBatches: stripDerivedBatchFields(mapped),
+    previousBatchPackagings,
+  };
+}
+
+/**
+ * FASE 138: Symmetric pure helper to restore original packagingId, tareWeight, tareName,
+ * and grossWeight on sub-batches during `revertLedgerInventoryRecord`.
+ */
+export function restoreBatchPackagingsFromSnapshot(
+  batches: RawMaterialBatch[],
+  previousBatchPackagings?: PreviousBatchPackagingSnapshot[] | null
+): RawMaterialBatch[] {
+  const safeBatches = Array.isArray(batches) ? batches : [];
+  if (!Array.isArray(previousBatchPackagings) || previousBatchPackagings.length === 0) {
+    return stripDerivedBatchFields(safeBatches);
+  }
+
+  const snapById = new Map<string, PreviousBatchPackagingSnapshot>();
+  for (const s of previousBatchPackagings) {
+    if (s && s.batchId) {
+      snapById.set(s.batchId, s);
+    }
+  }
+
+  const restored = safeBatches.map((b) => {
+    const snap = snapById.get(b.id);
+    if (!snap) return { ...b };
+
+    const nextBatch: RawMaterialBatch = { ...b };
+    if (snap.packagingId) {
+      nextBatch.packagingId = snap.packagingId;
+    } else {
+      delete nextBatch.packagingId;
+    }
+    nextBatch.tareWeight = toSafeFiniteNumber(snap.tareWeight, 0);
+    if (snap.tareName !== undefined) {
+      nextBatch.tareName = snap.tareName;
+    } else {
+      delete nextBatch.tareName;
+    }
+    nextBatch.grossWeight = toSafeFiniteNumber(snap.grossWeight, 0);
+    return nextBatch;
+  });
+
+  return stripDerivedBatchFields(restored);
 }
 
 

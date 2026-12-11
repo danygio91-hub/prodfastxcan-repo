@@ -14,9 +14,11 @@ import { revalidatePath } from 'next/cache';
 import { hydrateMaterialWithWithdrawals } from '@/lib/stock-logic';
 import {
   computeInventoryMetrics,
+  evaluateLotPackagingChange,
   getAggregatedLotsForMaterial,
   getAllowedInventoryInputUnits,
   normInventoryLot,
+  normalizePackagingId,
 } from '@/lib/inventory-ledger-logic';
 import {
   normalizeInventorySession,
@@ -229,19 +231,20 @@ export async function registerInventoryBatch(
     const targetNormLot = normInventoryLot(finalLotto);
     const matchingLot = aggregatedLots.find((l) => l.normLotto === targetNormLot);
 
-    // Resolve tareWeight ONLY when inputUnit === 'kg' (direct counts 'mt'/'n' force 0 tare & no packaging)
-    let tareWeight = 0;
-    let tareName: string | undefined = undefined;
-    const effectivePackagingId =
-      inputUnit === 'kg' && packagingId && packagingId !== 'none' ? packagingId : undefined;
+    // FASE 138: Resolve selected lot packaging in ALL modes ('kg', 'mt', 'n').
+    // For direct counts ('mt'/'n'), countedUnits remains 100% direct count (no tare subtracted),
+    // while tracking any explicit lot packaging/tare change for approval.
+    let pkgWeightKg = 0;
+    let pkgName: string | undefined = undefined;
+    const effectivePackagingId = normalizePackagingId(packagingId);
 
     if (effectivePackagingId) {
       const packagingRef = adminDb.collection('packaging').doc(effectivePackagingId);
       const packagingSnap = await packagingRef.get();
       if (packagingSnap.exists) {
         const pkgData = packagingSnap.data() as Packaging;
-        tareWeight = pkgData.weightKg || 0;
-        tareName = pkgData.name;
+        pkgWeightKg = pkgData.weightKg || 0;
+        pkgName = pkgData.name;
       }
     }
 
@@ -251,7 +254,7 @@ export async function registerInventoryBatch(
       material: hydratedMaterial,
       inputQuantity,
       inputUnit,
-      tareWeight,
+      tareWeight: inputUnit === 'kg' ? pkgWeightKg : 0,
       theoreticalUnitsAtScan,
     });
 
@@ -263,15 +266,32 @@ export async function registerInventoryBatch(
       };
     }
 
+    const pkgEval = evaluateLotPackagingChange({
+      inputQuantity,
+      matchingLot,
+      newPackagingId: effectivePackagingId,
+      newTareWeight: pkgWeightKg,
+      newTareName: pkgName,
+    });
+
+    const storedTareWeight = inputQuantity > 0 ? pkgEval.newTareWeight : 0;
+    const storedGrossWeight = metrics.isDirectCount
+      ? metrics.hasWeightEstimate && inputQuantity > 0
+        ? Number((metrics.netWeight + storedTareWeight).toFixed(4))
+        : 0
+      : metrics.grossWeight;
+
     const newInventoryRecord: Omit<InventoryRecord, 'id'> = {
       materialId,
       materialCode: hydratedMaterial.code,
       lotto: finalLotto,
-      grossWeight: metrics.grossWeight,
-      tareWeight: metrics.tareWeight,
-      ...(tareName ? { tareName } : {}),
+      grossWeight: storedGrossWeight,
+      tareWeight: storedTareWeight,
+      ...(inputQuantity > 0 ? { tareName: pkgEval.newTareName } : {}),
       netWeight: metrics.netWeight,
-      ...(effectivePackagingId ? { packagingId: effectivePackagingId } : {}),
+      ...(inputQuantity > 0 && pkgEval.newPackagingId
+        ? { packagingId: pkgEval.newPackagingId }
+        : {}),
       operatorId,
       operatorName,
       recordedAt: admin.firestore.Timestamp.now(),
@@ -288,6 +308,16 @@ export async function registerInventoryBatch(
       hasWeightEstimate: metrics.hasWeightEstimate,
       sessionId: activeSession.id,
       sessionName: activeSession.name,
+      packagingChanged: pkgEval.packagingChanged,
+      ...(pkgEval.packagingChanged
+        ? {
+            ...(pkgEval.previousPackagingId
+              ? { previousPackagingId: pkgEval.previousPackagingId }
+              : {}),
+            previousTareName: pkgEval.previousTareName,
+            previousTareWeight: pkgEval.previousTareWeight,
+          }
+        : {}),
       ...(hydratedMaterial.conversionFactor
         ? { conversionFactor: hydratedMaterial.conversionFactor }
         : {}),
@@ -301,17 +331,21 @@ export async function registerInventoryBatch(
     revalidatePath('/admin/inventory-management');
     revalidatePath('/admin/inventory-ledger');
 
+    const pkgChangeSuffix = pkgEval.packagingChanged
+      ? ` Cambio imballo lotto: ${pkgEval.previousTareName} → ${pkgEval.newTareName}.`
+      : '';
+
     if (metrics.missingConversionFactor) {
       return {
         success: true,
-        message: `Pesata registrata (${metrics.netWeight} kg netti) per Lotto "${finalLotto}" e parcheggiata in attesa di fattore di conversione in ufficio.`,
+        message: `Pesata registrata (${metrics.netWeight} kg netti) per Lotto "${finalLotto}" e parcheggiata in attesa di fattore di conversione in ufficio.${pkgChangeSuffix}`,
       };
     }
 
     const deltaVal = metrics.deltaUnits ?? 0;
     return {
       success: true,
-      message: `Inventario registrato per Lotto "${finalLotto}" (Rilevato: ${metrics.countedUnits} ${metrics.uom.toUpperCase()}, Delta: ${deltaVal >= 0 ? '+' : ''}${deltaVal} ${metrics.uom.toUpperCase()}). In attesa di approvazione.`,
+      message: `Inventario registrato per Lotto "${finalLotto}" (Rilevato: ${metrics.countedUnits} ${metrics.uom.toUpperCase()}, Delta: ${deltaVal >= 0 ? '+' : ''}${deltaVal} ${metrics.uom.toUpperCase()}).${pkgChangeSuffix} In attesa di approvazione.`,
     };
   } catch (error) {
     return {
