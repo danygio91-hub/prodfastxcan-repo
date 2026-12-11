@@ -36,7 +36,7 @@ import { useActiveJob } from '@/contexts/ActiveJobProvider';
 import { useAuth } from '@/components/auth/AuthProvider';
 import { useActiveMaterialSession } from '@/contexts/ActiveMaterialSessionProvider';
 import { useMasterData } from '@/contexts/MasterDataProvider';
-import { cn } from '@/lib/utils';
+import { cn, parseRobustDate } from '@/lib/utils';
 import {
   canFastForwardToFinishing,
   canWorkOnPhase,
@@ -66,8 +66,12 @@ function calculateTotalActiveTime(workPeriods: WorkPeriod[]): string {
   let total = 0;
   workPeriods.forEach(p => { 
     if (p && p.end && p.start) {
-      const diff = new Date(p.end).getTime() - new Date(p.start).getTime();
-      if (!isNaN(diff) && diff > 0) total += diff;
+      const start = parseRobustDate(p.start);
+      const end = parseRobustDate(p.end);
+      if (start && end) {
+        const diff = end.getTime() - start.getTime();
+        if (Number.isFinite(diff) && diff > 0) total += diff;
+      }
     }
   });
   if (total === 0 || isNaN(total)) return workPeriods.some(p => p && p.end === null) ? "Iniziata" : "0s";
@@ -143,7 +147,10 @@ const PhaseCard = ({ phase, job, handlers, isGlobalProcessing }: { phase: JobPha
           </div>
           
           {isExternal && phase.status === 'in-progress' && (
-              <p className="text-[10px] text-teal-600 font-bold mt-2 flex items-center gap-1">In Lavorazione Esterna dal {(phase.workPeriods && phase.workPeriods.length > 0 && phase.workPeriods[0]?.start) ? new Date(phase.workPeriods[0].start).toLocaleDateString() : ''}</p>
+              <p className="text-[10px] text-teal-600 font-bold mt-2 flex items-center gap-1">In Lavorazione Esterna dal {(() => {
+                  const firstStart = (phase.workPeriods && phase.workPeriods.length > 0 && phase.workPeriods[0]?.start) ? parseRobustDate(phase.workPeriods[0].start) : null;
+                  return firstStart ? firstStart.toLocaleDateString() : '';
+              })()}</p>
           )}
           
           {isOwner && !isExternal && <p className="text-[10px] text-green-600 font-bold mt-2 flex items-center gap-1"><div className="w-1.5 h-1.5 rounded-full bg-green-500 animate-pulse"/> SEI ATTIVO IN QUESTA FASE</p>}

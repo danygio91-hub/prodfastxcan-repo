@@ -39,6 +39,10 @@ import { canFastForwardToFinishing, canManagePackingList, hasLogisticsDepartment
 import { updateArticleHistoricalTimes } from '@/lib/production-time-server-utils';
 import { areJobIdsEquivalent } from '@/lib/utils';
 import { computeEarlyCompletionSchedulePatch } from '@/lib/early-completion-utils';
+import {
+    normalizePhasesForFirestore,
+    sanitizeForFirestorePreservingTimestamps,
+} from '@/lib/firestore-timestamp-server-utils';
 
 export { dissolveWorkGroup };
 
@@ -210,7 +214,10 @@ export async function fastForwardToPackaging(jobId: string, _opId?: string): Pro
             const dependsOnPreparation = resolveDepartmentDependsOnPreparation(data.department, departments);
             const updatedPhases = updatePhasesMaterialReadiness(phs, { dependsOnPreparation, phaseTypes });
 
-            const updates: any = { phases: updatedPhases };
+            const updates: any = {
+                phases: normalizePhasesForFirestore(updatedPhases),
+                updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            };
             const currentStatusLower = String(data.status || '').toLowerCase().trim();
             const isAlreadyShipped =
                 ['spedita', 'spedito', 'shipped'].includes(currentStatusLower) ||
@@ -509,7 +516,12 @@ export async function updateJob(job: JobOrder) {
     if (!job || !job.id) return { success: false, message: 'Dati commessa incompleti.' };
     if (job.id.startsWith('group-')) return { success: false, message: 'Tentativo di salvataggio errato.' };
 
-    await adminDb.collection("jobOrders").doc(job.id).set(JSON.parse(JSON.stringify(job)), { merge: true });
+    const payload = sanitizeForFirestorePreservingTimestamps({
+        ...job,
+        ...(Array.isArray(job.phases) ? { phases: normalizePhasesForFirestore(job.phases) } : {}),
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    });
+    await adminDb.collection("jobOrders").doc(job.id).set(payload, { merge: true });
     revalidatePath('/scan-job');
     return { success: true, message: 'Commessa aggiornata.' };
 }
@@ -518,7 +530,12 @@ export async function updateWorkGroup(group: WorkGroup, _opId: string) {
     await requireAuthenticatedOperator();
     if (!group || !group.id) return { success: false, message: 'Dati gruppo incompleti.' };
     try {
-        await adminDb.collection("workGroups").doc(group.id).update(JSON.parse(JSON.stringify(group)));
+        const payload = sanitizeForFirestorePreservingTimestamps({
+            ...group,
+            ...(Array.isArray(group.phases) ? { phases: normalizePhasesForFirestore(group.phases) } : {}),
+            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        });
+        await adminDb.collection("workGroups").doc(group.id).update(payload as any);
         revalidatePath('/scan-job');
         return { success: true, message: 'Gruppo aggiornato.' };
     } catch (e) { return { success: false, message: "Errore." }; }
@@ -780,8 +797,9 @@ export async function abandonOperatorActiveJob(
                 const updatedPhases = updatePhasesMaterialReadiness(phases, { dependsOnPreparation, phaseTypes });
                 const newStatus = getOverallStatus({ ...docData, phases: updatedPhases }, phaseTypes);
                 const payload: any = {
-                    phases: updatedPhases,
+                    phases: normalizePhasesForFirestore(updatedPhases),
                     status: newStatus,
+                    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
                 };
                 await docRef.update(payload);
 
@@ -934,8 +952,9 @@ export async function handlePhaseScanResult(
                     const dependsOnPreparation = resolveDepartmentDependsOnPreparation(docData?.department, departments);
                     const updatedPhases = updatePhasesMaterialReadiness(healedPhases, { dependsOnPreparation, phaseTypes });
                     await docRef.update({
-                        phases: updatedPhases,
+                        phases: normalizePhasesForFirestore(updatedPhases),
                         status: getOverallStatus({ ...(docData || {}), phases: updatedPhases }, phaseTypes),
+                        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
                     });
                 }
 
@@ -1057,8 +1076,9 @@ export async function handlePhaseScanResult(
                 const newStatus = getOverallStatus(dummyJob, phaseTypes);
 
                 const updates: any = {
-                    phases: updatedPhases,
+                    phases: normalizePhasesForFirestore(updatedPhases),
                     status: newStatus,
+                    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
                     ...(newStatus === 'CHIUSO' ? { overallEndTime: new Date() } : {})
                 };
 
@@ -1223,11 +1243,12 @@ export async function handlePhaseScanResult(
                 const newStatus = getOverallStatus(dummyJob, phaseTypes);
 
                 const startUpdates: any = {
-                    phases: updatedPhases,
+                    phases: normalizePhasesForFirestore(updatedPhases),
                     status: newStatus,
                     overallStartTime: data.overallStartTime || sessionStartDate,
                     isSuspended: false,
-                    isProblemReported: false
+                    isProblemReported: false,
+                    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
                 };
 
                 if (data.hasMaterialShortage) {
@@ -1361,7 +1382,11 @@ export async function handlePhasePause(
             }
 
             const dummyJob = { ...data, phases: phs };
-            const updateData: any = { phases: phs, status: getOverallStatus(dummyJob, phaseTypes) };
+            const updateData: any = {
+                phases: normalizePhasesForFirestore(phs),
+                status: getOverallStatus(dummyJob, phaseTypes),
+                updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            };
             const operatorName = (opSnap.data() as any)?.nome || 'Operatore';
 
             if (reason === 'Manca Materiale') {
@@ -1970,10 +1995,12 @@ export async function createWorkGroup(jobIds: string[], creatorId: string) {
             dataConsegnaFinale: firstJob.dataConsegnaFinale || '',
         };
 
-        // SANITIZZAZIONE TOTALE: Rimuove chiavi undefined native non gestite da Firebase
-        const safeGroupPayload = JSON.parse(JSON.stringify(newGroup));
-        // Ripristino l'oggetto Timestamp nativo
-        safeGroupPayload.createdAt = admin.firestore.Timestamp.now();
+        // SANITIZZAZIONE TOTALE preservando Timestamp nativi senza JSON.parse(JSON.stringify(...))
+        const safeGroupPayload = sanitizeForFirestorePreservingTimestamps({
+            ...newGroup,
+            phases: normalizePhasesForFirestore(newGroup.phases),
+            createdAt: admin.firestore.Timestamp.now(),
+        });
 
         batch.set(groupRef, safeGroupPayload);
         jobIds.forEach(id => batch.update(adminDb.collection("jobOrders").doc(id), { workGroupId: newGroupId }));

@@ -3,31 +3,34 @@
 import { adminDb } from '@/lib/firebase-admin';
 import * as admin from 'firebase-admin';
 import type { JobOrder, Operator, WorkPeriod, MaterialWithdrawal, RawMaterial, JobPhase, RawMaterialType, WorkPhaseTemplate, WorkGroup, Article } from '@/types';
-import { differenceInMilliseconds, startOfDay, endOfDay, startOfWeek, endOfWeek, format, getWeek, startOfMonth, endOfMonth } from 'date-fns';
+import { startOfDay, endOfDay, format, getWeek } from 'date-fns';
 import { it } from 'date-fns/locale';
 import { getOverallStatus } from '@/lib/types';
 import { revalidatePath } from 'next/cache';
 import { ensureAdmin } from '@/lib/server-auth';
-import { convertTimestampsToDates, parseRobustDate } from '@/lib/utils';
+import {
+  convertTimestampsToDates,
+  formatDuration,
+  getRomeDayBounds,
+  getRomeMonthBounds,
+  getRomeWeekBounds,
+  parseRobustDate,
+} from '@/lib/utils';
+import {
+  normalizePhasesForFirestore,
+  toFirestoreTimestampOrNull,
+} from '@/lib/firestore-timestamp-server-utils';
 import { updateArticleHistoricalTimes } from '@/lib/production-time-server-utils';
 import { getItemRefAndSnap } from '@/lib/firestore-utils';
 
-function formatDuration(ms: number): string {
-  if (ms < 0) ms = 0;
-  const totalSeconds = Math.floor(ms / 1000);
-  const hours = Math.floor(totalSeconds / 3600);
-  const minutes = Math.floor((totalSeconds % 3600) / 60);
-  const seconds = totalSeconds % 60;
-  return `${hours.toString().padStart(2, '0')}:${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}`;
-}
-
 function calculateTimeForPeriods(periods: WorkPeriod[]): number {
   return periods.reduce((acc, period) => {
-    const start = new Date(period.start);
-    if (isNaN(start.getTime())) return acc;
-    const end = period.end ? new Date(period.end) : new Date();
-    if (isNaN(end.getTime())) return acc;
-    return acc + differenceInMilliseconds(end, start);
+    if (!period?.start) return acc;
+    const start = parseRobustDate(period.start);
+    const end = period.end ? parseRobustDate(period.end) : new Date();
+    if (!start || !end) return acc;
+    const diff = end.getTime() - start.getTime();
+    return Number.isFinite(diff) && diff > 0 ? acc + diff : acc;
   }, 0);
 }
 
@@ -84,9 +87,12 @@ export async function getJobsReport() {
         if (job.workGroupId && groupsMap.has(job.workGroupId)) {
             const group = groupsMap.get(job.workGroupId)!;
             const groupTotalMs = (group.phases || []).flatMap(p => p.workPeriods || []).reduce((acc, wp) => {
-                const start = new Date(wp.start).getTime();
-                const end = wp.end ? new Date(wp.end).getTime() : new Date().getTime();
-                return acc + (end - start);
+                if (!wp?.start) return acc;
+                const start = parseRobustDate(wp.start);
+                const end = wp.end ? parseRobustDate(wp.end) : new Date();
+                if (!start || !end) return acc;
+                const diff = end.getTime() - start.getTime();
+                return Number.isFinite(diff) && diff > 0 ? acc + diff : acc;
             }, 0);
             timeElapsedMs = group.totalQuantity > 0 ? (groupTotalMs / group.totalQuantity) * job.qta : 0;
             
@@ -113,10 +119,11 @@ export async function getJobsReport() {
 export async function getOperatorsReport(targetDateString?: string) {
     const operatorsSnapshot = await adminDb.collection("operators").get();
     const operators = operatorsSnapshot.docs.map(doc => doc.data() as Operator);
-    const referenceDate = targetDateString ? new Date(targetDateString) : new Date();
-    const todayInterval = { start: startOfDay(referenceDate), end: endOfDay(referenceDate) };
-    const thisWeekInterval = { start: startOfWeek(referenceDate, { weekStartsOn: 1 }), end: endOfWeek(referenceDate, { weekStartsOn: 1 }) };
-    const thisMonthInterval = { start: startOfMonth(referenceDate), end: endOfMonth(referenceDate) };
+    const dayBounds = getRomeDayBounds(targetDateString);
+    const todayInterval = { start: dayBounds.start, end: dayBounds.end };
+    const thisWeekInterval = getRomeWeekBounds(targetDateString);
+    const thisMonthInterval = getRomeMonthBounds(targetDateString);
+    const labelAnchorDate = new Date(dayBounds.year, dayBounds.month - 1, dayBounds.day, 12, 0, 0);
 
     const { jobs, groups } = await fetchRelevantJobsAndGroups(400);
 
@@ -130,9 +137,10 @@ export async function getOperatorsReport(targetDateString?: string) {
         const operatorPeriods = allWorkPeriods.filter(p => p.operatorId === op.id);
         const getTimeInInterval = (interval: { start: Date, end: Date }) => {
             return operatorPeriods.reduce((acc, period) => {
-                if (!period.start) return acc;
-                const periodStart = new Date(period.start);
-                const periodEnd = period.end ? new Date(period.end) : new Date();
+                if (!period?.start) return acc;
+                const periodStart = parseRobustDate(period.start);
+                const periodEnd = period.end ? parseRobustDate(period.end) : new Date();
+                if (!periodStart || !periodEnd) return acc;
                 const overlapStart = Math.max(periodStart.getTime(), interval.start.getTime());
                 const overlapEnd = Math.min(periodEnd.getTime(), interval.end.getTime());
                 return overlapStart < overlapEnd ? acc + (overlapEnd - overlapStart) : acc;
@@ -147,9 +155,9 @@ export async function getOperatorsReport(targetDateString?: string) {
             timeToday: formatDuration(getTimeInInterval(todayInterval)),
             timeWeek: formatDuration(getTimeInInterval(thisWeekInterval)),
             timeMonth: formatDuration(getTimeInInterval(thisMonthInterval)),
-            todayDate: format(referenceDate, 'dd/MM/yyyy'),
-            weekLabel: `Settimana ${getWeek(referenceDate, { weekStartsOn: 1 })}`,
-            monthLabel: format(referenceDate, 'MMMM yyyy', { locale: it }),
+            todayDate: format(labelAnchorDate, 'dd/MM/yyyy'),
+            weekLabel: `Settimana ${getWeek(labelAnchorDate, { weekStartsOn: 1 })}`,
+            monthLabel: format(labelAnchorDate, 'MMMM yyyy', { locale: it }),
         };
     });
 }
@@ -158,9 +166,10 @@ export async function getOperatorDetailReport(operatorId: string, date: string) 
     const operatorSnap = await adminDb.collection("operators").doc(operatorId).get();
     if (!operatorSnap.exists) return null;
     const operator = operatorSnap.data() as Operator;
-    const targetDate = new Date(date);
-    const dayStart = startOfDay(targetDate);
-    const dayEnd = endOfDay(targetDate);
+    const dayBounds = getRomeDayBounds(date);
+    const dayStart = dayBounds.start;
+    const dayEnd = dayBounds.end;
+    const labelAnchorDate = new Date(dayBounds.year, dayBounds.month - 1, dayBounds.day, 12, 0, 0);
     
     const { jobs, groups } = await fetchRelevantJobsAndGroups(400);
 
@@ -175,8 +184,9 @@ export async function getOperatorDetailReport(operatorId: string, date: string) 
             const group = groups.find(g => g.id === job.workGroupId)!;
             (group.phases || []).forEach(phase => {
                 const groupTimeInPhaseMs = (phase.workPeriods || []).filter(wp => wp.operatorId === operatorId).reduce((acc, period) => {
-                    const periodStart = new Date(period.start);
-                    const periodEnd = period.end ? new Date(period.end) : new Date();
+                    const periodStart = parseRobustDate(period.start);
+                    const periodEnd = period.end ? parseRobustDate(period.end) : new Date();
+                    if (!periodStart || !periodEnd) return acc;
                     const overlapStart = Math.max(periodStart.getTime(), dayStart.getTime());
                     const overlapEnd = Math.min(periodEnd.getTime(), dayEnd.getTime());
                     return overlapStart < overlapEnd ? acc + (overlapEnd - overlapStart) : acc;
@@ -187,27 +197,31 @@ export async function getOperatorDetailReport(operatorId: string, date: string) 
                     phasesWorkedOn.push({ 
                         name: `(GRUPPO) ${phase.name}`, 
                         time: formatDuration(proportionalTimeMs), 
-                        date: format(dayStart, 'dd/MM/yyyy') 
+                        date: format(labelAnchorDate, 'dd/MM/yyyy') 
                     });
                 }
             });
         } else {
             (job.phases || []).forEach(phase => {
                 const timeInPhaseMs = (phase.workPeriods || []).filter(wp => wp.operatorId === operatorId).reduce((acc, period) => {
-                    const periodStart = new Date(period.start);
-                    const periodEnd = period.end ? new Date(period.end) : new Date();
+                    const periodStart = parseRobustDate(period.start);
+                    const periodEnd = period.end ? parseRobustDate(period.end) : new Date();
+                    if (!periodStart || !periodEnd) return acc;
                     const overlapStart = Math.max(periodStart.getTime(), dayStart.getTime());
                     const overlapEnd = Math.min(periodEnd.getTime(), dayEnd.getTime());
                     return overlapStart < overlapEnd ? acc + (overlapEnd - overlapStart) : acc;
                 }, 0);
-                if (timeInPhaseMs > 0) phasesWorkedOn.push({ name: phase.name, time: formatDuration(timeInPhaseMs), date: format(new Date(phase.workPeriods[0].start), 'dd/MM/yyyy') });
+                if (timeInPhaseMs > 0) {
+                    const firstStart = (phase.workPeriods || []).map(w => parseRobustDate(w.start)).find(Boolean) || labelAnchorDate;
+                    phasesWorkedOn.push({ name: phase.name, time: formatDuration(timeInPhaseMs), date: format(firstStart, 'dd/MM/yyyy') });
+                }
             });
         }
         
         if (phasesWorkedOn.length > 0) jobsWorkedOn.push({ id: job.ordinePF, details: job.details, cliente: job.cliente, phases: phasesWorkedOn });
     });
 
-    return { operator, timeToday: operatorMetrics?.timeToday || '00:00:00', timeWeek: operatorMetrics?.timeWeek || '00:00:00', timeMonth: operatorMetrics?.timeMonth || '00:00:00', dateLabels: { today: format(targetDate, 'dd MMMM yyyy', { locale: it }), week: `Settimana ${getWeek(targetDate, { weekStartsOn: 1 })}`, month: format(targetDate, 'MMMM yyyy', { locale: it }) }, jobsWorkedOn };
+    return { operator, timeToday: operatorMetrics?.timeToday || '00:00:00', timeWeek: operatorMetrics?.timeWeek || '00:00:00', timeMonth: operatorMetrics?.timeMonth || '00:00:00', dateLabels: { today: format(labelAnchorDate, 'dd MMMM yyyy', { locale: it }), week: `Settimana ${getWeek(labelAnchorDate, { weekStartsOn: 1 })}`, month: format(labelAnchorDate, 'MMMM yyyy', { locale: it }) }, jobsWorkedOn };
 }
 
 export async function getJobTimeData(job: JobOrder): Promise<{ totalMs: number; isReliable: boolean; phasesWithDetails: Array<{ phase: JobPhase; timeMs: number }> }> {
@@ -215,7 +229,14 @@ export async function getJobTimeData(job: JobOrder): Promise<{ totalMs: number; 
     const settingsDoc = await adminDb.collection('configuration').doc('timeTrackingSettings').get();
     const timeSettings = settingsDoc.exists ? settingsDoc.data() : { minimumPhaseDurationSeconds: 10 } as any;
     const MIN_MS = (timeSettings.minimumPhaseDurationSeconds || 10) * 1000;
-    const getMs = (p: JobPhase) => (p.workPeriods || []).reduce((acc, wp) => wp.start && wp.end ? acc + (new Date(wp.end).getTime() - new Date(wp.start).getTime()) : acc, 0);
+    const getMs = (p: JobPhase) => (p.workPeriods || []).reduce((acc, wp) => {
+        if (!wp?.start || !wp?.end) return acc;
+        const start = parseRobustDate(wp.start);
+        const end = parseRobustDate(wp.end);
+        if (!start || !end) return acc;
+        const diff = end.getTime() - start.getTime();
+        return Number.isFinite(diff) && diff > 0 ? acc + diff : acc;
+    }, 0);
     
     let isReliable = true;
     let phasesWithDetails: any[] = [];
@@ -270,15 +291,75 @@ export async function getJobDetailReport(jobId: string) {
 export async function updateWorkPeriodsForPhase(jobId: string, phaseId: string, updatedPeriods: WorkPeriod[], uid: string) {
     await ensureAdmin(uid);
     const decodedId = decodeURIComponent(jobId);
-    const { itemRef: jobRef } = await getItemRefAndSnap(adminDb, decodedId);
+
+    const normalizedPeriods: WorkPeriod[] = [];
+    for (const p of (updatedPeriods || [])) {
+        const startTs = toFirestoreTimestampOrNull(p?.start);
+        if (!startTs) {
+            return { success: false, message: "Orario di inizio non valido." };
+        }
+        const hasEnd = p?.end !== null && p?.end !== undefined && (typeof p.end !== 'string' || p.end.trim() !== '');
+        const endTs = hasEnd ? toFirestoreTimestampOrNull(p.end) : null;
+        if (hasEnd && !endTs) {
+            return { success: false, message: "Orario di fine non valido." };
+        }
+        if (endTs && endTs.toMillis() < startTs.toMillis()) {
+            return { success: false, message: "L'orario di fine non può essere precedente all'inizio." };
+        }
+        normalizedPeriods.push({
+            ...p,
+            start: startTs as any,
+            end: endTs as any,
+        });
+    }
+
+    let articleCodeToUpdate = '';
+    const isGroup = decodedId.startsWith('group-');
+
     await adminDb.runTransaction(async (t) => {
-        const snap = await t.get(jobRef);
+        const { itemRef: jobRef, itemSnap: snap } = await getItemRefAndSnap(adminDb, decodedId, t);
         if (!snap.exists) throw new Error("Non trovata.");
-        const phs = snap.data()?.phases || [];
-        const idx = phs.findIndex((p:any) => p.id === phaseId);
-        if (idx !== -1) { phs[idx].workPeriods = updatedPeriods; t.update(jobRef, { phases: phs }); }
+        const itemData = snap.data() as any;
+        const phs = [...(itemData?.phases || [])];
+        const idx = phs.findIndex((p: any) => p.id === phaseId);
+        if (idx === -1) throw new Error("Fase non trovata.");
+
+        articleCodeToUpdate = itemData?.details || '';
+
+        const childRefs: admin.firestore.DocumentReference[] = [];
+        if (isGroup && Array.isArray(itemData?.jobOrderIds)) {
+            for (const cid of itemData.jobOrderIds) {
+                const { itemRef: cRef } = await getItemRefAndSnap(adminDb, cid, t);
+                childRefs.push(cRef);
+            }
+        }
+
+        phs[idx] = {
+            ...phs[idx],
+            workPeriods: normalizedPeriods,
+        };
+        const cleanPhases = normalizePhasesForFirestore(phs);
+
+        t.update(jobRef, {
+            phases: cleanPhases,
+            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        });
+
+        for (const childRef of childRefs) {
+            t.update(childRef, {
+                phases: cleanPhases,
+                updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            });
+        }
     });
+
+    if (articleCodeToUpdate) {
+        await updateArticleHistoricalTimes(articleCodeToUpdate).catch(console.error);
+    }
+
     revalidatePath(`/admin/reports/${jobId}`);
+    revalidatePath('/admin/reports');
+    revalidatePath('/admin/production-console');
     return { success: true, message: "Aggiornato." };
 }
 

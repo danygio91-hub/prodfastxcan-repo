@@ -4,7 +4,13 @@ import { adminDb } from '@/lib/firebase-admin';
 import * as admin from 'firebase-admin';
 import { RawMaterial, InventoryRecord, MaterialWithdrawal, JobOrder, Operator, JobPhase, Article, RawMaterialBatch, PhaseType } from '@/types';
 import { getGlobalSettings } from '@/lib/settings-actions';
-import { ensureStrictAdmin } from '@/lib/server-auth';
+import { ensureAdmin, ensureStrictAdmin } from '@/lib/server-auth';
+import {
+    isPlainTimestampLikeObject,
+    normalizePhasesForFirestore,
+    toFirestoreTimestampOrNull,
+} from '@/lib/firestore-timestamp-server-utils';
+import { parseRobustDate } from '@/lib/utils';
 import { recalculateMaterialStock } from '@/lib/stock-sync';
 import { syncJobBOMItems, calculateInventoryMovement } from '@/lib/inventory-utils';
 import { revalidatePath } from 'next/cache';
@@ -765,14 +771,14 @@ export async function forceUnlockAndDissolveGroup(groupId: string, operatorId: s
                     const correctedWPs = p.workPeriods.map(wp => 
                         !wp.end ? { ...wp, end: wp.start, reason: 'Chiusura Forzata Healing' } : wp
                     );
-                    return { ...p, status: 'paused', workPeriods: correctedWPs };
+                    return { ...p, status: 'paused' as const, workPeriods: correctedWPs };
                 }
                 return p;
             });
 
-            // CRITICAL: Filter out any 'undefined' values that crash Firestore update()
-            const cleanedPhases = JSON.parse(JSON.stringify(updatedPhases));
-            t.update(groupRef, { phases: cleanedPhases });
+            // CRITICAL: Preserva Timestamp nativi e rimuove proprietà 'undefined' senza usare JSON.parse(JSON.stringify(...))
+            const cleanedPhases = normalizePhasesForFirestore(updatedPhases);
+            t.update(groupRef, { phases: cleanedPhases, updatedAt: admin.firestore.FieldValue.serverTimestamp() });
         });
 
         // 3. LOGGING
@@ -1617,6 +1623,425 @@ export async function healCorruptedInventoryBatches(uid: string): Promise<{ succ
         return { success: false, message: error instanceof Error ? error.message : "Errore durante la sanatoria." };
     }
 }
+
+export interface CorruptedTimestampDocSample {
+    collection: 'jobOrders' | 'workGroups';
+    docId: string;
+    ordinePF: string;
+    department: string;
+    status: string;
+    corruptedWorkPeriodsCount: number;
+    corruptedPhaseFieldsCount: number;
+    sampleDetails: string[];
+}
+
+export interface HistoricalWorkPeriodAnomaly {
+    collection: 'jobOrders' | 'workGroups';
+    docId: string;
+    ordinePF: string;
+    phaseName: string;
+    wpIndex: number;
+    kind: 'INVALID_START' | 'MISSING_END_ON_COMPLETED' | 'END_BEFORE_START';
+    details: string;
+}
+
+export interface CorruptedTimestampsPreviewResult {
+    success: boolean;
+    message?: string;
+    totalDocsScanned: number;
+    corruptedDocsCount: number;
+    corruptedWorkPeriodsCount: number;
+    corruptedPhaseFieldsCount: number;
+    sampleOrders: CorruptedTimestampDocSample[];
+    historicalAnomalies: HistoricalWorkPeriodAnomaly[];
+}
+
+export interface CorruptedTimestampsApplyResult {
+    success: boolean;
+    message: string;
+    repairedDocsCount: number;
+    repairedWorkPeriodsCount: number;
+    repairedPhaseFieldsCount: number;
+}
+
+function repairPlainTimestampsOnly(value: unknown, onReplaced: (pathHint: string) => void, pathHint: string): unknown {
+    if (value === null || value === undefined || typeof value !== 'object') {
+        return value;
+    }
+
+    if (value instanceof admin.firestore.Timestamp || value instanceof Date || value instanceof admin.firestore.FieldValue) {
+        return value;
+    }
+
+    if (typeof (value as any).toDate === 'function') {
+        return value;
+    }
+
+    if (isPlainTimestampLikeObject(value)) {
+        const ts = toFirestoreTimestampOrNull(value);
+        if (ts) {
+            onReplaced(pathHint);
+            return ts;
+        }
+        return value;
+    }
+
+    if (Array.isArray(value)) {
+        return value.map((item, idx) =>
+            item === undefined ? null : repairPlainTimestampsOnly(item, onReplaced, `${pathHint}[${idx}]`)
+        );
+    }
+
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== null && proto !== Object.prototype) {
+        return value;
+    }
+
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        if (v === undefined) continue;
+        out[k] = repairPlainTimestampsOnly(v, onReplaced, pathHint ? `${pathHint}.${k}` : k);
+    }
+    return out;
+}
+
+function analyzeAndRepairPhasesPlainTimestamps(
+    rawPhases: any[],
+    collection: 'jobOrders' | 'workGroups',
+    docId: string,
+    ordinePF: string
+): {
+    repairedPhases: any[];
+    corruptedWorkPeriodsCount: number;
+    corruptedPhaseFieldsCount: number;
+    sampleDetails: string[];
+    workPeriodAnomalies: HistoricalWorkPeriodAnomaly[];
+} {
+    if (!Array.isArray(rawPhases) || rawPhases.length === 0) {
+        return {
+            repairedPhases: Array.isArray(rawPhases) ? rawPhases : [],
+            corruptedWorkPeriodsCount: 0,
+            corruptedPhaseFieldsCount: 0,
+            sampleDetails: [],
+            workPeriodAnomalies: [],
+        };
+    }
+
+    let corruptedWorkPeriodsCount = 0;
+    let corruptedPhaseFieldsCount = 0;
+    const sampleDetails: string[] = [];
+    const workPeriodAnomalies: HistoricalWorkPeriodAnomaly[] = [];
+
+    const repairedPhases = rawPhases.map((phase, pIdx) => {
+        if (!phase || typeof phase !== 'object') return phase;
+        const phaseName = String(phase.name || phase.id || `Fase ${pIdx + 1}`);
+        const wps = Array.isArray(phase.workPeriods) ? phase.workPeriods : [];
+
+        for (let wpIdx = 0; wpIdx < wps.length; wpIdx++) {
+            const wp = wps[wpIdx];
+            if (!wp || typeof wp !== 'object') continue;
+
+            const brokenFields: string[] = [];
+            if (isPlainTimestampLikeObject(wp.start)) brokenFields.push('start');
+            if (isPlainTimestampLikeObject(wp.end)) brokenFields.push('end');
+            if (brokenFields.length > 0) {
+                corruptedWorkPeriodsCount++;
+                if (sampleDetails.length < 6) {
+                    sampleDetails.push(`${phaseName} [wp#${wpIdx}]: ${brokenFields.join(', ')}`);
+                }
+            }
+
+            const parsedStart = parseRobustDate(wp.start);
+            if (!parsedStart) {
+                workPeriodAnomalies.push({
+                    collection,
+                    docId,
+                    ordinePF,
+                    phaseName,
+                    wpIndex: wpIdx,
+                    kind: 'INVALID_START',
+                    details: 'Start mancante o non valido',
+                });
+            } else {
+                const hasEnd = wp.end !== null && wp.end !== undefined && wp.end !== '';
+                if (!hasEnd && String(phase.status || '').toLowerCase() === 'completed') {
+                    workPeriodAnomalies.push({
+                        collection,
+                        docId,
+                        ordinePF,
+                        phaseName,
+                        wpIndex: wpIdx,
+                        kind: 'MISSING_END_ON_COMPLETED',
+                        details: 'End nullo su fase già completata',
+                    });
+                } else if (hasEnd) {
+                    const parsedEnd = parseRobustDate(wp.end);
+                    if (parsedEnd && parsedEnd.getTime() < parsedStart.getTime()) {
+                        workPeriodAnomalies.push({
+                            collection,
+                            docId,
+                            ordinePF,
+                            phaseName,
+                            wpIndex: wpIdx,
+                            kind: 'END_BEFORE_START',
+                            details: `${parsedStart.toISOString()} > ${parsedEnd.toISOString()}`,
+                        });
+                    }
+                }
+            }
+        }
+
+        const otherHints: string[] = [];
+        const repairedPhase = repairPlainTimestampsOnly(
+            phase,
+            (pathHint) => {
+                corruptedPhaseFieldsCount++;
+                if (!pathHint.startsWith('workPeriods[') && otherHints.length < 3) {
+                    otherHints.push(pathHint);
+                }
+            },
+            ''
+        );
+
+        for (const hint of otherHints) {
+            if (sampleDetails.length < 6) {
+                sampleDetails.push(`${phaseName}: ${hint}`);
+            }
+        }
+
+        return repairedPhase;
+    });
+
+    return {
+        repairedPhases,
+        corruptedWorkPeriodsCount,
+        corruptedPhaseFieldsCount,
+        sampleDetails,
+        workPeriodAnomalies,
+    };
+}
+
+/**
+ * FASE 137-BIS (Dry-Run read-only): Scansiona jobOrders e workGroups individuando
+ * tutti i documenti con timestamp degradati a plain object dentro `phases[]`
+ * (e segnala separatamente eventuali anomalie storiche come end < start senza alterarle).
+ */
+export async function previewCorruptedTimestampsRepair(): Promise<CorruptedTimestampsPreviewResult> {
+    try {
+        await ensureAdmin();
+
+        const [jobsSnap, groupsSnap] = await Promise.all([
+            adminDb.collection('jobOrders').get(),
+            adminDb.collection('workGroups').get(),
+        ]);
+
+        let totalDocsScanned = 0;
+        let corruptedDocsCount = 0;
+        let corruptedWorkPeriodsCount = 0;
+        let corruptedPhaseFieldsCount = 0;
+        const allSamples: CorruptedTimestampDocSample[] = [];
+        const historicalAnomalies: HistoricalWorkPeriodAnomaly[] = [];
+
+        const scanSnap = (
+            snap: FirebaseFirestore.QuerySnapshot,
+            collection: 'jobOrders' | 'workGroups'
+        ) => {
+            for (const docSnap of snap.docs) {
+                totalDocsScanned++;
+                const data = docSnap.data() || {};
+                const ordinePF =
+                    String(
+                        data.ordinePF ||
+                            (Array.isArray(data.jobOrderPFs) && data.jobOrderPFs.length > 0
+                                ? data.jobOrderPFs.join(', ')
+                                : docSnap.id)
+                    ).trim();
+
+                const res = analyzeAndRepairPhasesPlainTimestamps(
+                    data.phases,
+                    collection,
+                    docSnap.id,
+                    ordinePF
+                );
+
+                if (res.workPeriodAnomalies.length > 0) {
+                    historicalAnomalies.push(...res.workPeriodAnomalies);
+                }
+
+                if (res.corruptedPhaseFieldsCount > 0) {
+                    corruptedDocsCount++;
+                    corruptedWorkPeriodsCount += res.corruptedWorkPeriodsCount;
+                    corruptedPhaseFieldsCount += res.corruptedPhaseFieldsCount;
+                    allSamples.push({
+                        collection,
+                        docId: docSnap.id,
+                        ordinePF,
+                        department: String(data.department || 'N/D'),
+                        status: String(data.status || 'N/D'),
+                        corruptedWorkPeriodsCount: res.corruptedWorkPeriodsCount,
+                        corruptedPhaseFieldsCount: res.corruptedPhaseFieldsCount,
+                        sampleDetails: res.sampleDetails,
+                    });
+                }
+            }
+        };
+
+        scanSnap(jobsSnap, 'jobOrders');
+        scanSnap(groupsSnap, 'workGroups');
+
+        allSamples.sort((a, b) => {
+            if (b.corruptedWorkPeriodsCount !== a.corruptedWorkPeriodsCount) {
+                return b.corruptedWorkPeriodsCount - a.corruptedWorkPeriodsCount;
+            }
+            return a.ordinePF.localeCompare(b.ordinePF);
+        });
+
+        return {
+            success: true,
+            totalDocsScanned,
+            corruptedDocsCount,
+            corruptedWorkPeriodsCount,
+            corruptedPhaseFieldsCount,
+            sampleOrders: allSamples.slice(0, 30),
+            historicalAnomalies: historicalAnomalies.slice(0, 50),
+        };
+    } catch (error: any) {
+        console.error('[previewCorruptedTimestampsRepair] Errore:', error);
+        return {
+            success: false,
+            message: error?.message || 'Errore durante la scansione dei timestamp.',
+            totalDocsScanned: 0,
+            corruptedDocsCount: 0,
+            corruptedWorkPeriodsCount: 0,
+            corruptedPhaseFieldsCount: 0,
+            sampleOrders: [],
+            historicalAnomalies: [],
+        };
+    }
+}
+
+/**
+ * FASE 137-BIS (Apply transazionale & idempotente):
+ * Per ogni documento con almeno un plain object timestamp dentro `phases[]`,
+ * esegue `runTransaction` rileggendo lo snapshot fresco e ripristina veri `admin.firestore.Timestamp`
+ * preservando esattamente secondi e nanosecondi, senza alterare `status`, `updatedAt` né altri campi.
+ */
+export async function applyCorruptedTimestampsRepair(): Promise<CorruptedTimestampsApplyResult> {
+    try {
+        const actor = await ensureAdmin();
+
+        const [jobsSnap, groupsSnap] = await Promise.all([
+            adminDb.collection('jobOrders').get(),
+            adminDb.collection('workGroups').get(),
+        ]);
+
+        const candidateRefs: Array<{
+            ref: admin.firestore.DocumentReference;
+            collection: 'jobOrders' | 'workGroups';
+        }> = [];
+
+        const collectCandidates = (
+            snap: FirebaseFirestore.QuerySnapshot,
+            collection: 'jobOrders' | 'workGroups'
+        ) => {
+            for (const docSnap of snap.docs) {
+                const data = docSnap.data() || {};
+                const res = analyzeAndRepairPhasesPlainTimestamps(
+                    data.phases,
+                    collection,
+                    docSnap.id,
+                    String(data.ordinePF || docSnap.id)
+                );
+                if (res.corruptedPhaseFieldsCount > 0) {
+                    candidateRefs.push({ ref: docSnap.ref, collection });
+                }
+            }
+        };
+
+        collectCandidates(jobsSnap, 'jobOrders');
+        collectCandidates(groupsSnap, 'workGroups');
+
+        if (candidateRefs.length === 0) {
+            return {
+                success: true,
+                message: 'Nessun documento con timestamp degradati trovato: database già sano.',
+                repairedDocsCount: 0,
+                repairedWorkPeriodsCount: 0,
+                repairedPhaseFieldsCount: 0,
+            };
+        }
+
+        let repairedDocsCount = 0;
+        let repairedWorkPeriodsCount = 0;
+        let repairedPhaseFieldsCount = 0;
+
+        const TX_CONCURRENCY = 10;
+        for (let i = 0; i < candidateRefs.length; i += TX_CONCURRENCY) {
+            const chunk = candidateRefs.slice(i, i + TX_CONCURRENCY);
+            const outcomes = await Promise.all(
+                chunk.map(({ ref, collection }) =>
+                    adminDb.runTransaction(async (t) => {
+                        const freshSnap = await t.get(ref);
+                        if (!freshSnap.exists) return null;
+                        const freshData = freshSnap.data() || {};
+                        const res = analyzeAndRepairPhasesPlainTimestamps(
+                            freshData.phases,
+                            collection,
+                            freshSnap.id,
+                            String(freshData.ordinePF || freshSnap.id)
+                        );
+                        if (res.corruptedPhaseFieldsCount === 0) return null;
+
+                        t.update(ref, { phases: res.repairedPhases });
+                        return {
+                            workPeriods: res.corruptedWorkPeriodsCount,
+                            fields: res.corruptedPhaseFieldsCount,
+                        };
+                    })
+                )
+            );
+
+            for (const out of outcomes) {
+                if (!out) continue;
+                repairedDocsCount++;
+                repairedWorkPeriodsCount += out.workPeriods;
+                repairedPhaseFieldsCount += out.fields;
+            }
+        }
+
+        await adminDb.collection('system_maintenance_logs').add({
+            action: 'REPAIR_CORRUPTED_PHASE_TIMESTAMPS',
+            executedBy: actor.id,
+            timestamp: admin.firestore.Timestamp.now(),
+            repairedDocsCount,
+            repairedWorkPeriodsCount,
+            repairedPhaseFieldsCount,
+            summary: `FASE 137-BIS: Riparati ${repairedPhaseFieldsCount} campi timestamp (${repairedWorkPeriodsCount} workPeriods) su ${repairedDocsCount} documenti.`,
+        });
+
+        revalidatePath('/admin/reports');
+        revalidatePath('/admin/production-console');
+        revalidatePath('/admin/data-healing');
+
+        return {
+            success: true,
+            message: `Bonifica completata: riparati ${repairedDocsCount} documenti (${repairedWorkPeriodsCount} workPeriods, ${repairedPhaseFieldsCount} campi timestamp).`,
+            repairedDocsCount,
+            repairedWorkPeriodsCount,
+            repairedPhaseFieldsCount,
+        };
+    } catch (error: any) {
+        console.error('[applyCorruptedTimestampsRepair] Errore:', error);
+        return {
+            success: false,
+            message: error?.message || 'Errore durante la bonifica dei timestamp.',
+            repairedDocsCount: 0,
+            repairedWorkPeriodsCount: 0,
+            repairedPhaseFieldsCount: 0,
+        };
+    }
+}
+
 
 
 

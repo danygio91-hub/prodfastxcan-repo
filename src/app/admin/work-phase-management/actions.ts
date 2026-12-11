@@ -17,6 +17,7 @@ import {
 import { ensureAdmin } from '@/lib/server-auth';
 import { getGlobalSettings } from '@/lib/settings-actions';
 import { bumpMrpSyncVersion } from '@/lib/mrp-sync';
+import { normalizePhasesForFirestore } from '@/lib/firestore-timestamp-server-utils';
 import {
   resolveDepartmentDependsOnPreparation,
   type PhaseTypeConfig,
@@ -158,9 +159,9 @@ export async function deleteSelectedWorkPhaseTemplates(ids: string[]): Promise<{
     }
 }
 
-interface PendingPhaseSyncUpdate {
+interface PendingPhaseSyncCandidate {
   ref: admin.firestore.DocumentReference;
-  phases: any[];
+  collectionName: 'jobOrders' | 'workGroups';
 }
 
 async function scanOpenJobsForPhaseTemplateSync(): Promise<{
@@ -168,7 +169,14 @@ async function scanOpenJobsForPhaseTemplateSync(): Promise<{
   jobsNeedingSyncCount: number;
   changesByField: Record<string, number>;
   sampleOrders: OpenJobsPhaseTemplateSyncSample[];
-  pendingUpdates: PendingPhaseSyncUpdate[];
+  pendingCandidates: PendingPhaseSyncCandidate[];
+  context: {
+    templates: WorkPhaseTemplate[];
+    cycles: WorkCycle[];
+    departments: Department[];
+    phaseTypes: PhaseTypeConfig[];
+    jobCycleById: Map<string, string>;
+  };
 }> {
   const [templatesSnap, cyclesSnap, deptsSnap, globalSettings, jobsSnap, groupsSnap] = await Promise.all([
     adminDb.collection('workPhaseTemplates').get(),
@@ -199,18 +207,18 @@ async function scanOpenJobsForPhaseTemplateSync(): Promise<{
   let jobsNeedingSyncCount = 0;
   const changesByField: Record<string, number> = {};
   const sampleOrders: OpenJobsPhaseTemplateSyncSample[] = [];
-  const pendingUpdates: PendingPhaseSyncUpdate[] = [];
+  const pendingCandidates: PendingPhaseSyncCandidate[] = [];
 
-  const inspectDoc = (
-    doc: admin.firestore.QueryDocumentSnapshot,
+  const buildJobLike = (
+    doc: admin.firestore.DocumentSnapshot,
     collectionName: 'jobOrders' | 'workGroups'
-  ) => {
-    const raw = doc.data() as Partial<JobOrder & WorkGroup>;
+  ): JobOrder => {
+    const raw = (doc.data() || {}) as Partial<JobOrder & WorkGroup>;
     const inferredGroupCycleId =
       collectionName === 'workGroups' && !raw.workCycleId && Array.isArray(raw.jobOrderIds)
         ? raw.jobOrderIds.map((jid) => jobCycleById.get(jid)).find(Boolean)
         : undefined;
-    const jobLike = {
+    return {
       ...raw,
       id: doc.id,
       ...(inferredGroupCycleId ? { workCycleId: inferredGroupCycleId } : {}),
@@ -221,6 +229,13 @@ async function scanOpenJobsForPhaseTemplateSync(): Promise<{
           : doc.id),
       phases: Array.isArray(raw.phases) ? raw.phases : [],
     } as JobOrder;
+  };
+
+  const inspectDoc = (
+    doc: admin.firestore.QueryDocumentSnapshot,
+    collectionName: 'jobOrders' | 'workGroups'
+  ) => {
+    const jobLike = buildJobLike(doc, collectionName);
 
     if (!isJobOpenForPhaseTemplateSync(jobLike)) {
       return;
@@ -260,9 +275,9 @@ async function scanOpenJobsForPhaseTemplateSync(): Promise<{
       });
     }
 
-    pendingUpdates.push({
+    pendingCandidates.push({
       ref: doc.ref,
-      phases: JSON.parse(JSON.stringify(syncRes.updatedPhases)),
+      collectionName,
     });
   };
 
@@ -274,7 +289,14 @@ async function scanOpenJobsForPhaseTemplateSync(): Promise<{
     jobsNeedingSyncCount,
     changesByField,
     sampleOrders,
-    pendingUpdates,
+    pendingCandidates,
+    context: {
+      templates,
+      cycles,
+      departments,
+      phaseTypes,
+      jobCycleById,
+    },
   };
 }
 
@@ -315,7 +337,7 @@ export async function applyOpenJobsPhaseTemplateSync(): Promise<OpenJobsPhaseTem
     await ensureAdmin();
     const scan = await scanOpenJobsForPhaseTemplateSync();
 
-    if (scan.pendingUpdates.length === 0) {
+    if (scan.pendingCandidates.length === 0) {
       return {
         success: true,
         message: 'Tutte le commesse aperte sono già allineate ai template correnti.',
@@ -325,17 +347,76 @@ export async function applyOpenJobsPhaseTemplateSync(): Promise<OpenJobsPhaseTem
       };
     }
 
-    const FIRESTORE_CHUNK_SIZE = 400;
-    for (let i = 0; i < scan.pendingUpdates.length; i += FIRESTORE_CHUNK_SIZE) {
-      const slice = scan.pendingUpdates.slice(i, i + FIRESTORE_CHUNK_SIZE);
-      const batch = adminDb.batch();
-      for (const item of slice) {
-        batch.update(item.ref, {
-          phases: item.phases,
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-        });
+    const { templates, cycles, departments, phaseTypes, jobCycleById } = scan.context;
+    const appliedChangesByField: Record<string, number> = {};
+    let updatedJobsCount = 0;
+
+    const TX_CONCURRENCY = 10;
+    for (let i = 0; i < scan.pendingCandidates.length; i += TX_CONCURRENCY) {
+      const slice = scan.pendingCandidates.slice(i, i + TX_CONCURRENCY);
+      const results = await Promise.all(
+        slice.map((candidate) =>
+          adminDb.runTransaction(async (t) => {
+            const freshSnap = await t.get(candidate.ref);
+            if (!freshSnap.exists) return null;
+
+            const raw = (freshSnap.data() || {}) as Partial<JobOrder & WorkGroup>;
+            const inferredGroupCycleId =
+              candidate.collectionName === 'workGroups' &&
+              !raw.workCycleId &&
+              Array.isArray(raw.jobOrderIds)
+                ? raw.jobOrderIds.map((jid) => jobCycleById.get(jid)).find(Boolean)
+                : undefined;
+
+            const freshJobLike = {
+              ...raw,
+              id: freshSnap.id,
+              ...(inferredGroupCycleId ? { workCycleId: inferredGroupCycleId } : {}),
+              ordinePF:
+                raw.ordinePF ||
+                (Array.isArray(raw.jobOrderPFs) && raw.jobOrderPFs.length > 0
+                  ? raw.jobOrderPFs.join(', ')
+                  : freshSnap.id),
+              phases: Array.isArray(raw.phases) ? raw.phases : [],
+            } as JobOrder;
+
+            if (!isJobOpenForPhaseTemplateSync(freshJobLike)) {
+              return null;
+            }
+
+            const deptDependsOnPrep = resolveDepartmentDependsOnPreparation(
+              freshJobLike.department,
+              departments
+            );
+            const freshSync = computeJobPhasesTemplateSync(
+              freshJobLike,
+              templates,
+              phaseTypes,
+              deptDependsOnPrep,
+              cycles
+            );
+
+            if (!freshSync.changed) {
+              return null;
+            }
+
+            const normalizedPhases = normalizePhasesForFirestore(freshSync.updatedPhases);
+            t.update(candidate.ref, {
+              phases: normalizedPhases,
+              updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            });
+            return freshSync.changedFields;
+          })
+        )
+      );
+
+      for (const fields of results) {
+        if (!fields) continue;
+        updatedJobsCount++;
+        for (const field of fields) {
+          appliedChangesByField[field] = (appliedChangesByField[field] || 0) + 1;
+        }
       }
-      await batch.commit();
     }
 
     await bumpMrpSyncVersion('jobsBom', 'work-phase-management:applyOpenJobsPhaseTemplateSync');
@@ -347,10 +428,10 @@ export async function applyOpenJobsPhaseTemplateSync(): Promise<OpenJobsPhaseTem
 
     return {
       success: true,
-      message: `Riallineamento completato: ${scan.pendingUpdates.length} commesse/gruppi aperti aggiornati su ${scan.totalOpenJobsScanned} analizzati.`,
+      message: `Riallineamento completato: ${updatedJobsCount} commesse/gruppi aperti aggiornati su ${scan.totalOpenJobsScanned} analizzati.`,
       totalOpenJobsScanned: scan.totalOpenJobsScanned,
-      updatedJobsCount: scan.pendingUpdates.length,
-      changesByField: scan.changesByField,
+      updatedJobsCount,
+      changesByField: appliedChangesByField,
     };
   } catch (error: any) {
     console.error('[applyOpenJobsPhaseTemplateSync] Errore:', error);

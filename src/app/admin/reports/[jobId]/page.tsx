@@ -12,8 +12,8 @@ import { getJobDetailReport, updateWorkPeriodsForPhase } from '../actions';
 import { notFound, useRouter } from 'next/navigation';
 import { BarChart3, ArrowLeft, Package, User, Clock, Calendar, CheckCircle2, Circle, Hourglass, ShieldAlert, XCircle, Pencil, Save, Loader2, ThumbsDown, Copy } from 'lucide-react';
 import type { JobPhase, WorkPeriod } from '@/types';
-import { cn } from '@/lib/utils';
-import { format, parseISO, toDate } from 'date-fns';
+import { cn, parseRobustDate } from '@/lib/utils';
+import { format, toDate } from 'date-fns';
 import { it } from 'date-fns/locale';
 import { useAuth } from '@/components/auth/AuthProvider';
 import React, { useState, useEffect } from 'react';
@@ -84,11 +84,15 @@ export default function JobReportDetailPage({ params }: { params: { jobId: strin
   
   const handleOpenEditModal = (phase: JobPhase) => {
     setSelectedPhase(phase);
-    const periodsToEdit = (phase.workPeriods || []).map(wp => ({
-        ...wp,
-        start: format(new Date(wp.start), "yyyy-MM-dd'T'HH:mm:ss"),
-        end: wp.end ? format(new Date(wp.end), "yyyy-MM-dd'T'HH:mm:ss") : null,
-    }));
+    const periodsToEdit = (phase.workPeriods || []).map(wp => {
+        const s = parseRobustDate(wp.start);
+        const e = wp.end ? parseRobustDate(wp.end) : null;
+        return {
+            ...wp,
+            start: s ? format(s, "yyyy-MM-dd'T'HH:mm:ss") : '',
+            end: e ? format(e, "yyyy-MM-dd'T'HH:mm:ss") : null,
+        };
+    });
     setEditablePeriods(periodsToEdit);
     setIsEditModalOpen(true);
   };
@@ -101,6 +105,28 @@ export default function JobReportDetailPage({ params }: { params: { jobId: strin
   
   const handleSaveChanges = async () => {
     if (!report || !selectedPhase || !operator?.uid) return;
+    for (const p of editablePeriods) {
+      const s = p.start ? toDate(p.start) : null;
+      if (!s || isNaN(s.getTime())) {
+        toast({
+          title: "Errore",
+          description: "Inserire un orario di inizio valido per tutti i periodi.",
+          variant: "destructive",
+        });
+        return;
+      }
+      if (p.end) {
+        const e = toDate(p.end);
+        if (isNaN(e.getTime()) || e.getTime() < s.getTime()) {
+          toast({
+            title: "Errore",
+            description: "L'orario di fine non è valido o precede l'inizio.",
+            variant: "destructive",
+          });
+          return;
+        }
+      }
+    }
     setIsSaving(true);
     
     // Convert back to Date objects for the server action
@@ -227,7 +253,10 @@ export default function JobReportDetailPage({ params }: { params: { jobId: strin
                     <Calendar className="h-6 w-6 text-primary"/>
                     <div>
                         <p className="text-muted-foreground">Data Consegna Prevista</p>
-                        <p className="font-semibold">{report.dataConsegnaFinale ? format(parseISO(report.dataConsegnaFinale), 'dd MMM yyyy', { locale: it }) : 'N/D'}</p>
+                        <p className="font-semibold">{(() => {
+                            const parsed = report.dataConsegnaFinale ? parseRobustDate(report.dataConsegnaFinale) : null;
+                            return parsed ? format(parsed, 'dd MMM yyyy', { locale: it }) : 'N/D';
+                        })()}</p>
                     </div>
                 </div>
                  <div className="flex items-center gap-3">

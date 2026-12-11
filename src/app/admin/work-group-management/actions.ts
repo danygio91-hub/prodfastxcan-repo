@@ -6,6 +6,7 @@ import { adminDb } from '@/lib/firebase-admin';
 import * as admin from 'firebase-admin';
 import type { WorkGroup, JobOrder, JobPhase, WorkPeriod, Operator } from '@/types';
 import { pulseOperatorsForJob } from '@/lib/job-sync-server';
+import { parseRobustDate } from '@/lib/utils';
 
 /**
  * Rimuove ricorsivamente tutte le proprietà 'undefined' da un oggetto per compatibilità con Firestore.
@@ -220,27 +221,32 @@ export async function dissolveWorkGroup(groupId: string, forceComplete: boolean 
                 if (!matchedGroupPhase) return originalPhase;
 
                 // 1. Tempi (Work Periods)
-                const scaledWorkPeriods = (matchedGroupPhase.workPeriods || []).map((wp, wpIdx) => {
-                    const startTs = typeof wp.start?.toDate === 'function' ? wp.start.toDate().getTime() : new Date(wp.start).getTime();
-                    const endTs = typeof wp.end?.toDate === 'function' ? wp.end.toDate().getTime() : new Date(wp.end as any).getTime();
+                const scaledWorkPeriods = (matchedGroupPhase.workPeriods || [])
+                    .map((wp, wpIdx) => {
+                        const startDate = parseRobustDate(wp.start);
+                        const endDate = wp.end ? parseRobustDate(wp.end) : null;
+                        if (!startDate || !endDate) return null;
+                        const startTs = startDate.getTime();
+                        const endTs = endDate.getTime();
 
-                    const totalDuration = endTs - startTs;
-                    const key = `${matchedGroupPhase.id}-${wpIdx}`;
+                        const totalDuration = Math.max(0, endTs - startTs);
+                        const key = `${matchedGroupPhase.id}-${wpIdx}`;
 
-                    let allocatedDuration: number;
-                    if (!isLastJob) {
-                        allocatedDuration = Math.round(totalDuration * jobShare);
-                        accWorkDurations.set(key, (accWorkDurations.get(key) || 0) + allocatedDuration);
-                    } else {
-                        allocatedDuration = totalDuration - (accWorkDurations.get(key) || 0);
-                    }
+                        let allocatedDuration: number;
+                        if (!isLastJob) {
+                            allocatedDuration = Math.round(totalDuration * jobShare);
+                            accWorkDurations.set(key, (accWorkDurations.get(key) || 0) + allocatedDuration);
+                        } else {
+                            allocatedDuration = totalDuration - (accWorkDurations.get(key) || 0);
+                        }
 
-                    return cleanUndefined({
-                        ...wp,
-                        start: admin.firestore.Timestamp.fromMillis(startTs),
-                        end: admin.firestore.Timestamp.fromMillis(startTs + Math.max(0, allocatedDuration))
-                    });
-                });
+                        return cleanUndefined({
+                            ...wp,
+                            start: admin.firestore.Timestamp.fromMillis(startTs),
+                            end: admin.firestore.Timestamp.fromMillis(startTs + Math.max(0, allocatedDuration))
+                        });
+                    })
+                    .filter(Boolean);
 
                 // 2. Materiali (Consumptions)
                 const scaledConsumptions = (matchedGroupPhase.materialConsumptions || []).map((mc, mcIdx) => {
@@ -384,9 +390,12 @@ export async function removeSingleJobFromGroup(groupId: string, jobId: string): 
             const scaledWorkPeriods = (matchedGroupPhase.workPeriods || [])
                 .filter(wp => wp.end !== null) // Solo periodi chiusi
                 .map((wp) => {
-                    const startTs = typeof wp.start?.toDate === 'function' ? wp.start.toDate().getTime() : new Date(wp.start).getTime();
-                    const endTs = typeof wp.end?.toDate === 'function' ? wp.end.toDate().getTime() : new Date(wp.end as any).getTime();
-                    const duration = endTs - startTs;
+                    const startDate = parseRobustDate(wp.start);
+                    const endDate = parseRobustDate(wp.end);
+                    if (!startDate || !endDate) return null;
+                    const startTs = startDate.getTime();
+                    const endTs = endDate.getTime();
+                    const duration = Math.max(0, endTs - startTs);
                     const allocatedDuration = Math.round(duration * jobShare);
 
                     return cleanUndefined({
@@ -394,7 +403,8 @@ export async function removeSingleJobFromGroup(groupId: string, jobId: string): 
                         start: admin.firestore.Timestamp.fromMillis(startTs),
                         end: admin.firestore.Timestamp.fromMillis(startTs + Math.max(0, allocatedDuration))
                     });
-                });
+                })
+                .filter(Boolean);
 
             const scaledConsumptions = (matchedGroupPhase.materialConsumptions || []).map((mc) => {
                 const round3 = (v: number) => Math.round(v * 1000) / 1000;

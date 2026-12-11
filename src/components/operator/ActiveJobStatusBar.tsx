@@ -13,7 +13,7 @@ import { Separator } from '@/components/ui/separator';
 import { updateJob, updateWorkGroup, updateOperatorStatus } from '@/app/scan-job/actions';
 import { Play, Pause, Check, Activity, Truck } from 'lucide-react';
 import type { JobOrder, JobPhase, WorkGroup } from '@/types';
-import { cn, areJobIdsEquivalent } from '@/lib/utils';
+import { cn, areJobIdsEquivalent, parseRobustDate } from '@/lib/utils';
 import { getDerivedJobStatus } from '@/lib/job-status';
 import { isExternalPhase } from '@/lib/phase-utils';
 
@@ -110,10 +110,10 @@ export default function ActiveJobStatusBar() {
   const myLastPausedPhase = [...(activeJob.phases || [])]
       .filter(p => p.status === 'paused' && (p.workPeriods || []).some(wp => wp.operatorId === operator.id))
       .sort((a,b) => {
-          const aEnds = (a.workPeriods || []).filter(wp => wp.end).map(wp => new Date(wp.end!).getTime());
+          const aEnds = (a.workPeriods || []).map(wp => parseRobustDate(wp.end)?.getTime() ?? 0).filter(ms => ms > 0);
           const aLastEnd = aEnds.length > 0 ? Math.max(...aEnds) : 0;
           
-          const bEnds = (b.workPeriods || []).filter(wp => wp.end).map(wp => new Date(wp.end!).getTime());
+          const bEnds = (b.workPeriods || []).map(wp => parseRobustDate(wp.end)?.getTime() ?? 0).filter(ms => ms > 0);
           const bLastEnd = bEnds.length > 0 ? Math.max(...bEnds) : 0;
           
           return bLastEnd - aLastEnd;

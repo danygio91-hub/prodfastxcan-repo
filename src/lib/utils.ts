@@ -6,9 +6,46 @@ export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs))
 }
 
+function extractPlainTimestampParts(val: unknown): { seconds: number; nanoseconds: number } | null {
+    if (!val || typeof val !== 'object' || val instanceof Date || Array.isArray(val) || typeof (val as any).toDate === 'function') {
+        return null;
+    }
+    const keys = Object.keys(val);
+    if (keys.length === 0 || keys.length > 2) {
+        return null;
+    }
+    const raw = val as Record<string, unknown>;
+    if (
+        keys.every((k) => k === '_seconds' || k === '_nanoseconds') &&
+        typeof raw._seconds === 'number' &&
+        Number.isFinite(raw._seconds)
+    ) {
+        const nano = typeof raw._nanoseconds === 'number' && Number.isFinite(raw._nanoseconds) ? raw._nanoseconds : 0;
+        return { seconds: raw._seconds, nanoseconds: nano };
+    }
+    if (
+        keys.every((k) => k === 'seconds' || k === 'nanoseconds') &&
+        typeof raw.seconds === 'number' &&
+        Number.isFinite(raw.seconds)
+    ) {
+        const nano = typeof raw.nanoseconds === 'number' && Number.isFinite(raw.nanoseconds) ? raw.nanoseconds : 0;
+        return { seconds: raw.seconds, nanoseconds: nano };
+    }
+    return null;
+}
+
 export function convertTimestampsToDates(obj: any): any {
-    if (obj === null || typeof obj !== 'object') return obj;
-    if (obj.toDate && typeof obj.toDate === 'function') return obj.toDate();
+    if (obj === null || obj === undefined || typeof obj !== 'object') return obj;
+    if (obj instanceof Date) return isNaN(obj.getTime()) ? null : obj;
+    if (obj.toDate && typeof obj.toDate === 'function') {
+        const d = obj.toDate();
+        return d instanceof Date && !isNaN(d.getTime()) ? d : null;
+    }
+    const plainTs = extractPlainTimestampParts(obj);
+    if (plainTs) {
+        const d = new Date(plainTs.seconds * 1000 + plainTs.nanoseconds / 1_000_000);
+        return isNaN(d.getTime()) ? null : d;
+    }
     if (Array.isArray(obj)) return obj.map(item => convertTimestampsToDates(item));
     const newObj: { [key: string]: any } = {};
     for (const key in obj) { newObj[key] = convertTimestampsToDates(obj[key]); }
@@ -43,6 +80,11 @@ export function serializeForClient<T>(obj: T): T {
     }
     if (typeof (obj as any).toDate === 'function') {
         const d = (obj as any).toDate();
+        return (d instanceof Date && !isNaN(d.getTime()) ? d.toISOString() : null) as any;
+    }
+    const plainTs = extractPlainTimestampParts(obj);
+    if (plainTs) {
+        const d = new Date(plainTs.seconds * 1000 + plainTs.nanoseconds / 1_000_000);
         return (isNaN(d.getTime()) ? null : d.toISOString()) as any;
     }
     if (Array.isArray(obj)) {
@@ -119,19 +161,40 @@ function buildValidatedLocalDate(year: number, month: number, day: number): Date
  * Utility Parser Robusto & Universale (Firebase, ISO, DD/MM/YYYY)
  */
 export function parseRobustDate(dateInput: any): Date | null {
-    if (!dateInput) return null;
-    
+    if (dateInput === null || dateInput === undefined || dateInput === '') return null;
+
+    // Date object
+    if (dateInput instanceof Date) return isNaN(dateInput.getTime()) ? null : dateInput;
+
     // Firestore Timestamp (Admin or Client SDK)
-    if (typeof dateInput.toDate === 'function') return dateInput.toDate();
-    
-    // Firestore-like plain object (after JSON serialization)
-    if (typeof dateInput === 'object' && dateInput._seconds !== undefined) {
-        return new Date(dateInput._seconds * 1000 + (dateInput._nanoseconds || 0) / 1000000);
+    if (typeof dateInput?.toDate === 'function') {
+        const d = dateInput.toDate();
+        return d instanceof Date && !isNaN(d.getTime()) ? d : null;
     }
-    
-    // String (ISO or Italian)
+
+    // Firestore-like plain object (after JSON serialization: {_seconds,_nanoseconds} or {seconds,nanoseconds})
+    const plainTs = extractPlainTimestampParts(dateInput);
+    if (plainTs) {
+        const d = new Date(plainTs.seconds * 1000 + plainTs.nanoseconds / 1_000_000);
+        return isNaN(d.getTime()) ? null : d;
+    }
+    if (typeof dateInput === 'object') {
+        if (typeof dateInput._seconds === 'number' && Number.isFinite(dateInput._seconds)) {
+            const nano = typeof dateInput._nanoseconds === 'number' && Number.isFinite(dateInput._nanoseconds) ? dateInput._nanoseconds : 0;
+            const d = new Date(dateInput._seconds * 1000 + nano / 1_000_000);
+            return isNaN(d.getTime()) ? null : d;
+        }
+        if (typeof dateInput.seconds === 'number' && Number.isFinite(dateInput.seconds)) {
+            const nano = typeof dateInput.nanoseconds === 'number' && Number.isFinite(dateInput.nanoseconds) ? dateInput.nanoseconds : 0;
+            const d = new Date(dateInput.seconds * 1000 + nano / 1_000_000);
+            return isNaN(d.getTime()) ? null : d;
+        }
+    }
+
+    // String (ISO, Italian, RFC/UTC)
     if (typeof dateInput === 'string') {
         const trimmed = dateInput.trim();
+        if (!trimmed) return null;
         // Pure ISO date YYYY-MM-DD -> anchor to 12:00 local to prevent timezone/DST shift
         const pureIsoMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})$/);
         if (pureIsoMatch) {
@@ -179,15 +242,155 @@ export function parseRobustDate(dateInput: any): Date | null {
                 parseInt(sixDigitsMatch[1], 10)
             );
         }
+        const fallbackParsed = new Date(trimmed);
+        return isNaN(fallbackParsed.getTime()) ? null : fallbackParsed;
     }
-    
-    // Date object
-    if (dateInput instanceof Date && !isNaN(dateInput.getTime())) return dateInput;
-    
+
     // Fallback for numeric timestamp
-    if (typeof dateInput === 'number' && !isNaN(dateInput)) return new Date(dateInput);
+    if (typeof dateInput === 'number' && Number.isFinite(dateInput)) {
+        const d = new Date(dateInput);
+        return isNaN(d.getTime()) ? null : d;
+    }
 
     return null;
+}
+
+/**
+ * Formatta una durata in millisecondi come HH:MM:SS.
+ * Protetta contro NaN, Infinity e valori negativi (restituisce sempre '00:00:00').
+ */
+export function formatDuration(ms: number): string {
+    if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) {
+        return '00:00:00';
+    }
+    const totalSeconds = Math.floor(ms / 1000);
+    const hours = Math.floor(totalSeconds / 3600);
+    const minutes = Math.floor((totalSeconds % 3600) / 60);
+    const seconds = totalSeconds % 60;
+    return `${hours.toString().padStart(2, '0')}:${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}`;
+}
+
+const ROME_TIMEZONE = 'Europe/Rome';
+
+function getRomeOffsetMs(utcMs: number): number {
+    const parts = new Intl.DateTimeFormat('en-US', {
+        timeZone: ROME_TIMEZONE,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hourCycle: 'h23',
+    }).formatToParts(new Date(utcMs));
+    const map: Record<string, number> = {};
+    for (const p of parts) {
+        if (p.type !== 'literal') map[p.type] = parseInt(p.value, 10);
+    }
+    const romeUtc = Date.UTC(map.year, map.month - 1, map.day, map.hour === 24 ? 0 : map.hour, map.minute, map.second);
+    return romeUtc - Math.floor(utcMs / 1000) * 1000;
+}
+
+export function getRomeCalendarParts(reference?: Date | string | number | null): { year: number; month: number; day: number } {
+    if (typeof reference === 'string') {
+        const m = reference.trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+        if (m) {
+            return {
+                year: parseInt(m[1], 10),
+                month: parseInt(m[2], 10),
+                day: parseInt(m[3], 10),
+            };
+        }
+    }
+    const refDate = (reference !== undefined && reference !== null ? parseRobustDate(reference) : null) ?? new Date();
+    const parts = new Intl.DateTimeFormat('en-CA', {
+        timeZone: ROME_TIMEZONE,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+    }).formatToParts(refDate);
+    const map: Record<string, number> = {};
+    for (const p of parts) {
+        if (p.type !== 'literal') map[p.type] = parseInt(p.value, 10);
+    }
+    return { year: map.year, month: map.month, day: map.day };
+}
+
+export function romeWallClockToUtcDate(
+    year: number,
+    month: number,
+    day: number,
+    hour: number = 0,
+    minute: number = 0,
+    second: number = 0,
+    ms: number = 0
+): Date {
+    const targetUtc = Date.UTC(year, month - 1, day, hour, minute, second, ms);
+    const pass1 = targetUtc - getRomeOffsetMs(targetUtc);
+    const pass2 = targetUtc - getRomeOffsetMs(pass1);
+    return new Date(pass2);
+}
+
+export function getStartOfDayRome(reference?: Date | string | number | null): Date {
+    const { year, month, day } = getRomeCalendarParts(reference);
+    return romeWallClockToUtcDate(year, month, day, 0, 0, 0, 0);
+}
+
+export function getRomeDayBounds(reference?: Date | string | number | null): {
+    start: Date;
+    end: Date;
+    year: number;
+    month: number;
+    day: number;
+} {
+    const { year, month, day } = getRomeCalendarParts(reference);
+    const start = romeWallClockToUtcDate(year, month, day, 0, 0, 0, 0);
+    const nextUtc = new Date(Date.UTC(year, month - 1, day + 1));
+    const nextStart = romeWallClockToUtcDate(
+        nextUtc.getUTCFullYear(),
+        nextUtc.getUTCMonth() + 1,
+        nextUtc.getUTCDate(),
+        0,
+        0,
+        0,
+        0
+    );
+    return { start, end: new Date(nextStart.getTime() - 1), year, month, day };
+}
+
+export function getRomeWeekBounds(reference?: Date | string | number | null): { start: Date; end: Date } {
+    const { year, month, day } = getRomeCalendarParts(reference);
+    const anchor = new Date(Date.UTC(year, month - 1, day));
+    const isoDay = (anchor.getUTCDay() + 6) % 7; // Monday = 0 .. Sunday = 6
+    const monUtc = new Date(Date.UTC(year, month - 1, day - isoDay));
+    const nextMonUtc = new Date(Date.UTC(year, month - 1, day - isoDay + 7));
+    const start = romeWallClockToUtcDate(monUtc.getUTCFullYear(), monUtc.getUTCMonth() + 1, monUtc.getUTCDate(), 0, 0, 0, 0);
+    const nextWeekStart = romeWallClockToUtcDate(
+        nextMonUtc.getUTCFullYear(),
+        nextMonUtc.getUTCMonth() + 1,
+        nextMonUtc.getUTCDate(),
+        0,
+        0,
+        0,
+        0
+    );
+    return { start, end: new Date(nextWeekStart.getTime() - 1) };
+}
+
+export function getRomeMonthBounds(reference?: Date | string | number | null): { start: Date; end: Date } {
+    const { year, month } = getRomeCalendarParts(reference);
+    const start = romeWallClockToUtcDate(year, month, 1, 0, 0, 0, 0);
+    const nextMonthUtc = new Date(Date.UTC(year, month, 1));
+    const nextMonthStart = romeWallClockToUtcDate(
+        nextMonthUtc.getUTCFullYear(),
+        nextMonthUtc.getUTCMonth() + 1,
+        nextMonthUtc.getUTCDate(),
+        0,
+        0,
+        0,
+        0
+    );
+    return { start, end: new Date(nextMonthStart.getTime() - 1) };
 }
 /**
  * Normalizza qualsiasi input di data in una stringa "YYYY-MM-DD" sicura.

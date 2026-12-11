@@ -10,7 +10,7 @@ import { ensureAdmin } from '@/lib/server-auth';
 import type { JobOrder, JobPhase, Department, Operator, WorkGroup, MaterialWithdrawal, RawMaterial, WorkPhaseTemplate, Article } from '@/types';
 import { getProductionTimeAnalysisReport as fetchProductionTimeAnalysisReport } from '@/app/admin/reports/actions';
 import { pulseOperatorsForJob } from '@/lib/job-sync-server';
-import { areJobIdsEquivalent, convertTimestampsToDates, normalizeDateStr, parseRobustDate, serializeForClient } from '@/lib/utils';
+import { areJobIdsEquivalent, convertTimestampsToDates, getStartOfDayRome, normalizeDateStr, parseRobustDate, serializeForClient } from '@/lib/utils';
 import { bumpMrpSyncVersion } from '@/lib/mrp-sync';
 import { getOverallStatus } from '@/lib/types';
 import { getGlobalSettings } from '@/lib/settings-actions';
@@ -1155,16 +1155,14 @@ export async function getOperatorDashboardData(
 ) {
     await ensureAdmin(uid);
 
-    const startOfToday = new Date();
-    startOfToday.setHours(0, 0, 0, 0);
-    // Buffer per assorbire differenze di fuso orario (es. CEST vs UTC)
-    startOfToday.setHours(startOfToday.getHours() - 6);
+    const startOfToday = getStartOfDayRome();
 
     const timeline: any[] = [];
     const activeOrPausedJobs: any[] = [];
 
     const ACTIVE_DASHBOARD_STATUSES = [
         'IN_PREPARAZIONE',
+        'PRONTO_PROD',
         'IN_PRODUZIONE',
         'QLTY_PACK',
         'FINE_PRODUZIONE',
@@ -1231,14 +1229,14 @@ export async function getOperatorDashboardData(
                 (phase.workPeriods || []).forEach((wp: any, wpIndex: number) => {
                     if (wp.operatorId === operatorId) {
                         try {
-                            const wpStart = wp.start ? (wp.start.toDate ? wp.start.toDate() : new Date(wp.start)) : null;
-                            const wpEnd = wp.end ? (wp.end.toDate ? wp.end.toDate() : new Date(wp.end)) : null;
+                            const wpStart = parseRobustDate(wp.start);
+                            const wpEnd = wp.end ? parseRobustDate(wp.end) : null;
 
                             if (!wp.end) {
                                 isOperatorActiveInPhase = true;
                             }
 
-                            if (wpStart && !isNaN(wpStart.getTime()) && (!wp.end || wpStart >= startOfToday)) {
+                            if (wpStart && (!wp.end || wpStart >= startOfToday || (wpEnd && wpEnd >= startOfToday))) {
                                 timeline.push({
                                     jobId: id,
                                     jobOrderPF: displayJobPF,
@@ -1248,7 +1246,7 @@ export async function getOperatorDashboardData(
                                     phaseStatus: phase.status,
                                     workPeriodIndex: wpIndex,
                                     start: wpStart.toISOString(),
-                                    end: (wpEnd && !isNaN(wpEnd.getTime())) ? wpEnd.toISOString() : null,
+                                    end: wpEnd ? wpEnd.toISOString() : null,
                                 });
                             }
                         } catch (err) {
@@ -1263,9 +1261,9 @@ export async function getOperatorDashboardData(
                         const calculateMs = (p: any) => (p.workPeriods || []).reduce((acc: number, w: any) => {
                             if (!w.start) return acc;
                             try {
-                                const start = w.start.toDate ? w.start.toDate() : new Date(w.start);
-                                const end = w.end ? (w.end.toDate ? w.end.toDate() : new Date(w.end)) : new Date();
-                                if (isNaN(start.getTime()) || isNaN(end.getTime())) return acc;
+                                const start = parseRobustDate(w.start);
+                                const end = w.end ? parseRobustDate(w.end) : new Date();
+                                if (!start || !end) return acc;
                                 return acc + Math.max(0, end.getTime() - start.getTime());
                             } catch (e) {
                                 return acc;
@@ -1281,8 +1279,8 @@ export async function getOperatorDashboardData(
                             let globalSessionStart = null;
                             if (firstWpForOp && firstWpForOp.start) {
                                 try {
-                                    const stDate = firstWpForOp.start.toDate ? firstWpForOp.start.toDate() : new Date(firstWpForOp.start);
-                                    if (!isNaN(stDate.getTime())) {
+                                    const stDate = parseRobustDate(firstWpForOp.start);
+                                    if (stDate) {
                                         globalSessionStart = stDate.toISOString();
                                     }
                                 } catch (e) {}

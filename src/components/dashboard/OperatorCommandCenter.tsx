@@ -672,18 +672,16 @@ export default function OperatorCommandCenter({ children }: { children: React.Re
                           >
                             Totale Chiuso:{' '}
                             {(() => {
-                              const totalMin = timelineData[op.id].reduce((acc: number, log: any) => {
+                              const totalMs = timelineData[op.id].reduce((acc: number, log: any) => {
                                 if (log.start && log.end) {
                                   return (
                                     acc +
-                                    Math.max(
-                                      0,
-                                      Math.round((new Date(log.end).getTime() - new Date(log.start).getTime()) / 60000)
-                                    )
+                                    Math.max(0, new Date(log.end).getTime() - new Date(log.start).getTime())
                                   );
                                 }
                                 return acc;
                               }, 0);
+                              const totalMin = Math.round(totalMs / 60000);
                               return `${Math.floor(totalMin / 60)
                                 .toString()
                                 .padStart(2, '0')}:${(totalMin % 60).toString().padStart(2, '0')}`;
@@ -768,18 +766,22 @@ export default function OperatorCommandCenter({ children }: { children: React.Re
                                         {format(parseISO(log.start), 'HH:mm')} -{' '}
                                         {log.end ? format(parseISO(log.end), 'HH:mm') : 'In Corso...'}
                                       </span>
-                                      {log.end && (
-                                        <span className="text-slate-500 font-medium">
-                                          •{' '}
-                                          {Math.max(
-                                            0,
-                                            Math.round(
-                                              (new Date(log.end).getTime() - new Date(log.start).getTime()) / 60000
-                                            )
-                                          )}{' '}
-                                          min
-                                        </span>
-                                      )}
+                                      {log.end && (() => {
+                                        const diffMs = Math.max(
+                                          0,
+                                          new Date(log.end).getTime() - new Date(log.start).getTime()
+                                        );
+                                        const diffSec = Math.round(diffMs / 1000);
+                                        const durationLabel =
+                                          diffMs > 0 && diffSec < 60
+                                            ? `< 1 min (${Math.max(1, diffSec)}s)`
+                                            : `${Math.round(diffMs / 60000)} min`;
+                                        return (
+                                          <span className="text-slate-500 font-medium">
+                                            • {durationLabel}
+                                          </span>
+                                        );
+                                      })()}
                                     </div>
                                     <div className="flex items-center gap-1">
                                       {!log.end ? (

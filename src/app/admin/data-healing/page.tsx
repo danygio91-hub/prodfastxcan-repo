@@ -27,6 +27,9 @@ import {
     runMassiveStockRecalculation,
     healCorruptedInventoryBatches,
     migrateAllArticleHistoricalTimes,
+    previewCorruptedTimestampsRepair,
+    applyCorruptedTimestampsRepair,
+    type CorruptedTimestampsPreviewResult,
     type GhostCommitmentAnomaly
 } from './actions';
 import { Button } from '@/components/ui/button';
@@ -149,6 +152,11 @@ export default function AdministrationDataHealingPage() {
     const [reportMigrateExecuting, setReportMigrateExecuting] = useState(false);
     const [isReportModalOpen, setIsReportModalOpen] = useState(false);
     const [reportConfirmText, setReportConfirmText] = useState("");
+
+    // FASE 137-BIS: Corrupted workPeriods Timestamp Repair State
+    const [tsRepairPreview, setTsRepairPreview] = useState<CorruptedTimestampsPreviewResult | null>(null);
+    const [tsRepairLoading, setTsRepairLoading] = useState(false);
+    const [tsRepairExecuting, setTsRepairExecuting] = useState(false);
 
     // --- INVENTORY LOGIC ---
     async function handleAudit() {
@@ -596,6 +604,63 @@ export default function AdministrationDataHealingPage() {
         }
     }
 
+    async function handlePreviewTimestampRepair() {
+        setTsRepairLoading(true);
+        try {
+            const res = await previewCorruptedTimestampsRepair();
+            setTsRepairPreview(res);
+            if (!res.success) {
+                toast({
+                    title: "Errore Analisi Timestamp",
+                    description: res.message || "Impossibile analizzare i documenti.",
+                    variant: "destructive",
+                });
+            } else {
+                toast({
+                    title: "Analisi Timestamp Completata",
+                    description:
+                        res.corruptedDocsCount > 0
+                            ? `Trovati ${res.corruptedDocsCount} documenti (${res.corruptedWorkPeriodsCount} workPeriods) con timestamp degradati.`
+                            : "Tutti i timestamp in phases/workPeriods sono integri.",
+                });
+            }
+        } catch (e: any) {
+            toast({
+                title: "Errore di Sistema",
+                description: e?.message || "Impossibile eseguire il Dry-Run dei timestamp.",
+                variant: "destructive",
+            });
+        } finally {
+            setTsRepairLoading(false);
+        }
+    }
+
+    async function handleApplyTimestampRepair() {
+        setTsRepairExecuting(true);
+        try {
+            const res = await applyCorruptedTimestampsRepair();
+            if (res.success) {
+                toast({ title: "Bonifica Timestamp Completata", description: res.message });
+                const refreshedPreview = await previewCorruptedTimestampsRepair();
+                setTsRepairPreview(refreshedPreview);
+            } else {
+                toast({
+                    title: "Errore Bonifica Timestamp",
+                    description: res.message,
+                    variant: "destructive",
+                });
+            }
+        } catch (e: any) {
+            toast({
+                title: "Errore di Sistema",
+                description: e?.message || "Impossibile applicare la bonifica dei timestamp.",
+                variant: "destructive",
+            });
+        } finally {
+            setTsRepairExecuting(false);
+        }
+    }
+
     return (
         <AdminAuthGuard allowedRoles={['admin']}>
             <AppShell>
@@ -629,7 +694,7 @@ export default function AdministrationDataHealingPage() {
                                 <Zap className="h-4 w-4 text-yellow-500" /> Sync Impegni
                             </TabsTrigger>
                             <TabsTrigger value="reporting" className="flex items-center gap-2 py-3 data-[state=active]:bg-white data-[state=active]:shadow-sm">
-                                <BarChart className="h-4 w-4 text-green-600" /> Reporting
+                                <BarChart className="h-4 w-4 text-green-600" /> Reporting & Tempi
                             </TabsTrigger>
                         </TabsList>
 
@@ -1678,6 +1743,112 @@ export default function AdministrationDataHealingPage() {
                             </div>
                         </TabsContent>
                         <TabsContent value="reporting" className="space-y-6">
+                            {/* FASE 137-BIS: Bonifica Timestamp workPeriods Corrotti */}
+                            <Card className="border-l-4 border-l-amber-600 shadow-lg">
+                                <CardHeader>
+                                    <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+                                        <div className="space-y-1">
+                                            <CardTitle className="text-xl font-bold flex items-center gap-2">
+                                                <Clock className="text-amber-600 h-5 w-5" /> Bonifica Timestamp workPeriods Corrotti (FASE 137-BIS)
+                                            </CardTitle>
+                                            <CardDescription>
+                                                Ripristina in transazione i Timestamp Firestore degradati a plain object (causa di NaN:NaN:NaN e timbrature nascoste) senza alterare status o updatedAt.
+                                            </CardDescription>
+                                        </div>
+                                        <div className="flex flex-wrap gap-2">
+                                            <Button
+                                                variant="outline"
+                                                onClick={handlePreviewTimestampRepair}
+                                                disabled={tsRepairLoading || tsRepairExecuting}
+                                            >
+                                                {tsRepairLoading ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Search className="mr-2 h-4 w-4" />}
+                                                Analizza Timestamp (Dry-Run)
+                                            </Button>
+                                            <Button
+                                                variant="default"
+                                                className="bg-amber-600 hover:bg-amber-700 text-white"
+                                                onClick={handleApplyTimestampRepair}
+                                                disabled={!tsRepairPreview || tsRepairPreview.corruptedDocsCount === 0 || tsRepairLoading || tsRepairExecuting}
+                                            >
+                                                {tsRepairExecuting ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Hammer className="mr-2 h-4 w-4" />}
+                                                Ripara Timestamp in Transazione
+                                            </Button>
+                                        </div>
+                                    </div>
+                                </CardHeader>
+                                {tsRepairPreview && (
+                                    <CardContent className="space-y-4">
+                                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                                            <div className="p-3 rounded-lg border bg-slate-50">
+                                                <div className="text-xs text-muted-foreground">Documenti Corrotti ({tsRepairPreview.totalDocsScanned} scansionati)</div>
+                                                <div className="text-2xl font-bold text-amber-700">{tsRepairPreview.corruptedDocsCount}</div>
+                                            </div>
+                                            <div className="p-3 rounded-lg border bg-slate-50">
+                                                <div className="text-xs text-muted-foreground">workPeriods Corrotti</div>
+                                                <div className="text-2xl font-bold text-amber-700">{tsRepairPreview.corruptedWorkPeriodsCount}</div>
+                                            </div>
+                                            <div className="p-3 rounded-lg border bg-slate-50">
+                                                <div className="text-xs text-muted-foreground">Campi Timestamp Totali</div>
+                                                <div className="text-2xl font-bold text-amber-700">{tsRepairPreview.corruptedPhaseFieldsCount}</div>
+                                            </div>
+                                        </div>
+
+                                        {tsRepairPreview.sampleOrders.length > 0 ? (
+                                            <div className="border rounded-md overflow-x-auto max-h-72">
+                                                <Table>
+                                                    <TableHeader>
+                                                        <TableRow>
+                                                            <TableHead>Ordine PF</TableHead>
+                                                            <TableHead>Collezione</TableHead>
+                                                            <TableHead>Reparto</TableHead>
+                                                            <TableHead>Stato</TableHead>
+                                                            <TableHead className="text-right">WP Corrotti</TableHead>
+                                                            <TableHead>Dettaglio</TableHead>
+                                                        </TableRow>
+                                                    </TableHeader>
+                                                    <TableBody>
+                                                        {tsRepairPreview.sampleOrders.map((item) => (
+                                                            <TableRow key={`${item.collection}-${item.docId}`}>
+                                                                <TableCell className="font-mono font-semibold">{item.ordinePF}</TableCell>
+                                                                <TableCell className="text-xs text-muted-foreground">{item.collection}</TableCell>
+                                                                <TableCell>{item.department}</TableCell>
+                                                                <TableCell><Badge variant="outline">{item.status}</Badge></TableCell>
+                                                                <TableCell className="text-right font-bold">{item.corruptedWorkPeriodsCount}</TableCell>
+                                                                <TableCell className="text-xs text-muted-foreground">{item.sampleDetails.join(' · ')}</TableCell>
+                                                            </TableRow>
+                                                        ))}
+                                                    </TableBody>
+                                                </Table>
+                                            </div>
+                                        ) : (
+                                            <Alert className="bg-green-50 border-green-200">
+                                                <CheckCircle2 className="h-4 w-4 text-green-600" />
+                                                <AlertTitle className="text-green-800">Nessuna corruzione Timestamp rilevata</AlertTitle>
+                                                <AlertDescription className="text-green-700">
+                                                    Tutti i periodi di lavoro su Firestore sono già nel formato Timestamp nativo.
+                                                </AlertDescription>
+                                            </Alert>
+                                        )}
+
+                                        {tsRepairPreview.historicalAnomalies.length > 0 && (
+                                            <Alert className="bg-amber-50 border-amber-200">
+                                                <AlertTriangle className="h-4 w-4 text-amber-600" />
+                                                <AlertTitle className="text-amber-900">
+                                                    Anomalie storiche rilevate ({tsRepairPreview.historicalAnomalies.length}) — non modificate automaticamente
+                                                </AlertTitle>
+                                                <AlertDescription className="text-amber-800 text-xs space-y-1 mt-1">
+                                                    {tsRepairPreview.historicalAnomalies.slice(0, 10).map((a, idx) => (
+                                                        <div key={`${a.docId}-${a.wpIndex}-${idx}`}>
+                                                            <span className="font-mono font-semibold">{a.ordinePF}</span> ({a.phaseName} [wp#{a.wpIndex}]): {a.kind} — {a.details}
+                                                        </div>
+                                                    ))}
+                                                </AlertDescription>
+                                            </Alert>
+                                        )}
+                                    </CardContent>
+                                )}
+                            </Card>
+
                             <Card className="border-l-4 border-l-green-600 shadow-lg">
                                 <CardHeader>
                                     <div className="flex items-center justify-between">
