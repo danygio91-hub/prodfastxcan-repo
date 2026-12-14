@@ -1423,8 +1423,16 @@ function ODLPrintTemplate({
     [config, activeSectionsData]
   );
 
+  const measureTargetKey = React.useMemo(
+    () =>
+      `${job.id || ''}::${job.ordinePF || ''}::${job.numeroODLInterno || ''}::${job.qta || 0}::${activeSectionsData
+        .map((s) => `${s.sectionType}:${s.items.length}`)
+        .join('|')}`,
+    [job.id, job.ordinePF, job.numeroODLInterno, job.qta, activeSectionsData]
+  );
+
   const [measuredPlan, setMeasuredPlan] = React.useState<{ key: string; pages: OdlPaginatedPage[] } | null>(null);
-  const [isMeasureReady, setIsMeasureReady] = React.useState<boolean>(false);
+  const [readyTargetKey, setReadyTargetKey] = React.useState<string | null>(null);
   const lastPlanKeyRef = React.useRef<string>('');
   const measureRootRef = React.useRef<HTMLDivElement | null>(null);
   const rulerRef = React.useRef<HTMLDivElement | null>(null);
@@ -1442,7 +1450,7 @@ function ODLPrintTemplate({
       if (!isMounted) return;
       const rootEl = measureRootRef.current;
       if (!rootEl) {
-        setIsMeasureReady(true);
+        setReadyTargetKey(measureTargetKey);
         return;
       }
 
@@ -1520,7 +1528,7 @@ function ODLPrintTemplate({
         lastPlanKeyRef.current = nextKey;
         setMeasuredPlan({ key: nextKey, pages: nextPages });
       }
-      setIsMeasureReady(true);
+      setReadyTargetKey(measureTargetKey);
     };
 
     runMeasurement();
@@ -1555,15 +1563,17 @@ function ODLPrintTemplate({
     hasForcedBlockingPrep,
     forcedBlockingPrepNames,
     resolvedCycleName,
+    measureTargetKey,
   ]);
 
   const pages = measuredPlan?.pages ?? initialPages;
+  const isReady = readyTargetKey === measureTargetKey;
 
   return (
     <div
       id={omitRootId ? undefined : "odl-pdf-pages"}
       data-odl-template-root="true"
-      data-odl-ready={isMeasureReady ? "true" : "false"}
+      data-odl-ready={isReady ? "true" : "false"}
       style={ODL_ROOT_WRAPPER_STYLE}
     >
       {/* Sonda off-screen a larghezza utile reale 284mm (= 297mm - 2 * 6.5mm) per misurare ingombri DOM reali */}

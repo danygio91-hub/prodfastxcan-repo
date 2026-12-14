@@ -1,4 +1,9 @@
 import { format } from 'date-fns';
+import {
+  computeOdlImageDecodeTimeoutMs,
+  computeOdlMountTimeoutMs,
+  isOdlBatchContainerReady,
+} from './odl-bulk-print-utils';
 
 export interface OdlDomNodeLike {
   id?: string;
@@ -101,8 +106,8 @@ export function buildOdlIframePrintCss(): string {
     '}',
     '.odl-page {',
     '  width: 297mm !important;',
-    '  height: 210mm !important;',
-    '  max-height: 210mm !important;',
+    '  height: 209.5mm !important;',
+    '  max-height: 209.5mm !important;',
     '  break-after: page;',
     '  page-break-after: always;',
     '  break-inside: avoid;',
@@ -230,17 +235,20 @@ async function waitForImagesInRoot(root: ParentNode, timeoutMs: number): Promise
 
 /**
  * Attende in modo reattivo (loop `requestAnimationFrame`) che:
- * 1) `#odl-pdf-pages` sia montato e contenga almeno `expectedMinPages` pagine `.odl-page` fuori dalla sonda;
+ * 1) `#odl-pdf-pages` sia montato e TUTTI i template attesi abbiano completato `useLayoutEffect` (`data-odl-ready="true"`);
  * 2) nessuna sonda `[data-odl-ready="false"]` stia ancora completando `useLayoutEffect`;
- * 3) tutte le immagini reali siano decodificate.
+ * 3) tutte le immagini reali siano decodificate con timeout proporzionato al batch.
  */
 export async function waitForOdlContainerReady(
   containerId: string = 'odl-pdf-pages',
   imageTimeoutMs: number = 600,
-  options?: { expectedMinPages?: number; mountTimeoutMs?: number }
+  options?: { expectedTemplateCount?: number; expectedMinPages?: number; mountTimeoutMs?: number }
 ): Promise<HTMLElement | null> {
-  const expectedMinPages = Math.max(1, options?.expectedMinPages ?? 1);
-  const mountTimeoutMs = options?.mountTimeoutMs ?? 3000;
+  const expectedTemplateCount = Math.max(
+    1,
+    options?.expectedTemplateCount ?? options?.expectedMinPages ?? 1
+  );
+  const mountTimeoutMs = computeOdlMountTimeoutMs(expectedTemplateCount, options?.mountTimeoutMs);
   const startedAt = Date.now();
   let container: HTMLElement | null = null;
 
@@ -252,8 +260,20 @@ export async function waitForOdlContainerReady(
     container = document.getElementById(containerId);
     if (container) {
       const livePages = getLiveOdlPageElements(container);
+      const totalTemplateRootCount = container.querySelectorAll('[data-odl-template-root="true"]').length;
+      const readyTemplateRootCount = container.querySelectorAll(
+        '[data-odl-template-root="true"][data-odl-ready="true"]'
+      ).length;
       const pendingMeasures = container.querySelectorAll('[data-odl-ready="false"]').length;
-      if (livePages.length >= expectedMinPages && pendingMeasures === 0) {
+      if (
+        isOdlBatchContainerReady({
+          expectedTemplateCount,
+          totalTemplateRootCount,
+          readyTemplateRootCount,
+          pendingMeasureCount: pendingMeasures,
+          livePageCount: livePages.length,
+        })
+      ) {
         break;
       }
     }
@@ -266,7 +286,13 @@ export async function waitForOdlContainerReady(
   if (!container) return null;
 
   await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-  await waitForImagesInRoot(container, imageTimeoutMs);
+  const imageCount = Array.from(container.querySelectorAll('img')).filter(
+    (img) => !img.closest('[data-odl-measure="true"]')
+  ).length;
+  await waitForImagesInRoot(
+    container,
+    computeOdlImageDecodeTimeoutMs(imageCount, imageTimeoutMs)
+  );
   return container;
 }
 
@@ -312,8 +338,9 @@ export async function printOdlContainerViaIframe(
   iframeDoc.close();
   iframeDoc.title = cleanTitle;
 
-  // Copia stylesheet e font attivi del documento principale
+  // Copia stylesheet e font attivi del documento principale, tracciando il caricamento dei <link rel="stylesheet">
   const headNodes = document.head.querySelectorAll('link[rel="stylesheet"], style');
+  const stylesheetPromises: Promise<void>[] = [];
   headNodes.forEach((node) => {
     const tag = node.tagName.toUpperCase();
     if (tag === 'LINK') {
@@ -321,9 +348,16 @@ export async function printOdlContainerViaIframe(
       if (!origLink.href) return;
       const linkClone = iframeDoc.createElement('link');
       linkClone.rel = 'stylesheet';
-      linkClone.href = origLink.href;
       if (origLink.media) linkClone.media = origLink.media;
+      const loadPromise = new Promise<void>((resolve) => {
+        linkClone.addEventListener('load', () => resolve(), { once: true });
+        linkClone.addEventListener('error', () => resolve(), { once: true });
+      });
+      linkClone.href = origLink.href;
       iframeDoc.head.appendChild(linkClone);
+      if (!linkClone.sheet) {
+        stylesheetPromises.push(loadPromise);
+      }
     } else if (tag === 'STYLE') {
       const styleClone = iframeDoc.createElement('style');
       styleClone.textContent = node.textContent;
@@ -352,6 +386,13 @@ export async function printOdlContainerViaIframe(
     printRoot.appendChild(clonedPage);
   });
 
+  if (stylesheetPromises.length > 0) {
+    await Promise.race([
+      Promise.all(stylesheetPromises),
+      new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+    ]);
+  }
+
   const fontsReady = (iframeDoc as Document & { fonts?: { ready?: Promise<unknown> } }).fonts?.ready;
   if (fontsReady) {
     await Promise.race([
@@ -359,7 +400,11 @@ export async function printOdlContainerViaIframe(
       new Promise<void>((resolve) => setTimeout(resolve, 800)),
     ]);
   }
-  await waitForImagesInRoot(printRoot, options.imageTimeoutMs ?? 1500);
+  const iframeImgCount = printRoot.querySelectorAll('img').length;
+  await waitForImagesInRoot(
+    printRoot,
+    computeOdlImageDecodeTimeoutMs(iframeImgCount, options.imageTimeoutMs)
+  );
   await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
 
   const previousDocTitle = document.title;

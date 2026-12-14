@@ -152,6 +152,10 @@ import {
   buildSingleOdlDocumentTitle,
   buildBulkOdlDocumentTitle,
 } from '@/lib/odl-print-engine';
+import {
+  resolveBulkPrintSelection,
+  toggleSelectedJobId,
+} from '@/lib/odl-bulk-print-utils';
 import ODLPrintTemplate from '@/components/production-console/ODLPrintTemplate';
 import ODLPreviewModal, { type OdlPreviewPayload } from '@/components/admin/ODLPreviewModal';
 import { LocalDrawingToolbarIndicator } from '@/components/admin/LocalDrawingFolderCard';
@@ -3079,6 +3083,7 @@ export default function ProgrammazioneClientPage({
   const [isBulkProcessing, setIsBulkProcessing] = useState(false);
   const [isBulkPrinting, setIsBulkPrinting] = useState(false);
   const [bulkPrintMode, setBulkPrintMode] = useState<'print' | 'pdf' | null>(null);
+  const printExecutionLockRef = useRef<boolean>(false);
   const [isBulkDateOpen, setIsBulkDateOpen] = useState(false);
   const [bulkDateValue, setBulkDateValue] = useState<Date | null>(null);
   const [bulkDateRawInput, setBulkDateRawInput] = useState('');
@@ -3275,6 +3280,17 @@ export default function ProgrammazioneClientPage({
   const selectedYear = useMemo(() => {
     return getISOWeekYear(currentDateReference);
   }, [currentDateReference]);
+
+  // FASE 140: Reset automatico di selectedJobIds al cambio di vista/reparto/tab/settimana
+  // (preserva la selezione solo durante searchQuery / statusFilter nello stesso tab per trasparenza)
+  const selectionContextKey = `${viewMode}::${selectedDept}::${globalTab}::${magSubView}::${showAllWeeks ? 'ALLW' : `${selectedYear}-W${selectedWeekNumber}`}`;
+  const prevSelectionContextKeyRef = useRef<string>(selectionContextKey);
+  useEffect(() => {
+    if (prevSelectionContextKeyRef.current !== selectionContextKey) {
+      prevSelectionContextKeyRef.current = selectionContextKey;
+      setSelectedJobIds((prev) => (prev.length === 0 ? prev : []));
+    }
+  }, [selectionContextKey]);
 
   const reportCurrentIsoWeek = selectedWeekNumber;
   const reportNextIsoWeek = useMemo(() => {
@@ -4182,13 +4198,18 @@ export default function ProgrammazioneClientPage({
     magWeeklyLoadBreakdown.totalHours,
   ]);
 
-  // FASE 102 — Specchietto 2: Contatore Dinamico di Consultazione / Selezione (Secondario)
-  // Reagisce in tempo reale a ricerca, filtro stato, righe visibili e checkbox selezionate.
-  const selectedJobsList = useMemo(() => {
-    if (selectedJobIds.length === 0) return [];
-    const selectedSet = new Set(selectedJobIds);
-    return jobs.filter((j) => selectedSet.has(j.id));
-  }, [jobs, selectedJobIds]);
+  // FASE 102 & FASE 140: Specchietto Selezione deduplicata nell'ordine esatto di tabella + conteggio fuori filtro
+  const bulkPrintSelectionSummary = useMemo(
+    () =>
+      resolveBulkPrintSelection({
+        selectedJobIds,
+        visibleSortedJobs: sortedAndFilteredJobs,
+        allJobs: jobs,
+      }),
+    [selectedJobIds, sortedAndFilteredJobs, jobs]
+  );
+
+  const selectedJobsList = bulkPrintSelectionSummary.orderedSelectedJobs;
 
   const magVisibleGlobalHours = useMemo(() => {
     if (selectedDept !== 'MAG' || viewMode !== 'globale') return 0;
@@ -5828,11 +5849,7 @@ export default function ProgrammazioneClientPage({
   };
 
   const handleToggleSelect = useCallback((jobId: string, checked: boolean) => {
-    if (checked) {
-      setSelectedJobIds((prev) => [...prev, jobId]);
-    } else {
-      setSelectedJobIds((prev) => prev.filter((id) => id !== jobId));
-    }
+    setSelectedJobIds((prev) => toggleSelectedJobId(prev, jobId, checked));
   }, []);
 
   // FASE 88: Bulk Pre-fetcher Parallelo e Costruzione Dizionari O(1) in memoria per Stampa ODL
@@ -6059,11 +6076,10 @@ export default function ProgrammazioneClientPage({
     });
   }, [articleMap, workCycles, phaseTemplates, departments, globalSettings]);
 
-  // FASE 96, FASE 107-BIS & FASE 107-QUINQUIES: Helper reattivo per attendere commit React, sonde layout e immagini nel container ODL
-  const waitForOdlDomAndImagesReady = useCallback((expectedMinPages: number = 1) => {
-    return waitForOdlContainerReady('odl-pdf-pages', 600, {
-      expectedMinPages,
-      mountTimeoutMs: 3000,
+  // FASE 96, FASE 107-BIS, FASE 107-QUINQUIES & FASE 140: Attende tutti i template montati/misurati + immagini
+  const waitForOdlDomAndImagesReady = useCallback((expectedTemplateCount: number = 1) => {
+    return waitForOdlContainerReady('odl-pdf-pages', 2000, {
+      expectedTemplateCount,
     });
   }, []);
 
@@ -6096,11 +6112,13 @@ export default function ProgrammazioneClientPage({
     };
   }, [prepareJobForPrint]);
 
-  // 1. FASE 107-BIS: Pipeline Ibrida Stampa Massiva ODL (Modalità 2A Vettoriale Istantanea | Modalità 1 Scarica PDF Ottimizzato)
+  // 1. FASE 107-BIS & FASE 140: Pipeline Ibrida Stampa Massiva ODL con lock sincrono, ordine fedele e reset selezione
   const executeBulkOdl = async (mode: 'print' | 'pdf') => {
-    if (selectedJobIds.length === 0 || isBulkProcessing || isDownloadingPdf) return;
+    if (printExecutionLockRef.current || selectedJobIds.length === 0 || isBulkProcessing || isDownloadingPdf) {
+      return;
+    }
 
-    const selectedJobs = jobs.filter((j) => selectedJobIds.includes(j.id));
+    const selectedJobs = bulkPrintSelectionSummary.orderedSelectedJobs;
     if (selectedJobs.length === 0) return;
 
     // Validazione N° ODL obbligatorio su TUTTE le commesse selezionate
@@ -6114,6 +6132,7 @@ export default function ProgrammazioneClientPage({
       return;
     }
 
+    printExecutionLockRef.current = true;
     setIsBulkProcessing(true);
     setIsBulkPrinting(true);
     setBulkPrintMode(mode);
@@ -6186,6 +6205,9 @@ export default function ProgrammazioneClientPage({
         )
       );
 
+      // FASE 140: Svuota sempre la selezione al termine della stampa/PDF per evitare ristampe accidentali 3-4x
+      setSelectedJobIds([]);
+
       toast({
         title: mode === 'print' ? "Stampa ODL Avviata" : "PDF Massivo Scaricato",
         description:
@@ -6205,6 +6227,7 @@ export default function ProgrammazioneClientPage({
         description: error?.message || "Impossibile completare la stampa o generare il file PDF.",
       });
     } finally {
+      printExecutionLockRef.current = false;
       setPdfData(null);
       setPdfProgress(null);
       setIsBulkPrinting(false);
@@ -6855,8 +6878,9 @@ export default function ProgrammazioneClientPage({
       return;
     }
 
-    if (isDownloadingPdf || isBulkPrinting) return;
+    if (printExecutionLockRef.current || isDownloadingPdf || isBulkPrinting || isBulkProcessing) return;
 
+    printExecutionLockRef.current = true;
     setIsDownloadingPdf(job.id);
     setPdfProgress(null);
 
@@ -6943,11 +6967,12 @@ export default function ProgrammazioneClientPage({
         description: error?.message || "Impossibile stampare o generare il file PDF.",
       });
     } finally {
+      printExecutionLockRef.current = false;
       setPdfData(null);
       setPdfProgress(null);
       setIsDownloadingPdf(null);
     }
-  }, [prepareJobForPrint, waitForOdlDomAndImagesReady, toast, isDownloadingPdf, isBulkPrinting]);
+  }, [prepareJobForPrint, waitForOdlDomAndImagesReady, toast, isDownloadingPdf, isBulkPrinting, isBulkProcessing]);
 
   const handleTogglePrintODL = useCallback((job: JobOrder) => {
     return executeSingleOdl(job, 'print');
@@ -8785,11 +8810,20 @@ export default function ProgrammazioneClientPage({
           <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 bg-slate-900/95 dark:bg-slate-900/95 backdrop-blur-md text-white border border-slate-700/80 shadow-2xl rounded-2xl px-4 py-2.5 flex items-center gap-3 animate-in fade-in slide-in-from-bottom-5 duration-200">
             <div className="flex items-center gap-2 pr-3 border-r border-slate-700">
               <Badge className="bg-primary hover:bg-primary text-white font-mono font-bold text-xs px-2 py-0.5">
-                {selectedJobIds.length}
+                {bulkPrintSelectionSummary.deduplicatedIds.length}
               </Badge>
               <span className="text-xs font-semibold text-slate-200 hidden sm:inline">
-                {selectedJobIds.length === 1 ? 'selezionata' : 'selezionate'}
+                {bulkPrintSelectionSummary.deduplicatedIds.length === 1 ? 'selezionata' : 'selezionate'}
               </span>
+              {bulkPrintSelectionSummary.hiddenByFilterCount > 0 && (
+                <Badge
+                  variant="outline"
+                  className="bg-amber-500/15 text-amber-300 border-amber-400/50 font-semibold text-[11px] px-2 py-0.5"
+                  title="Alcune commesse selezionate sono attualmente nascoste dalla ricerca o dal filtro stato attivo in questa scheda e verranno comunque incluse nella stampa"
+                >
+                  di cui {bulkPrintSelectionSummary.hiddenByFilterCount} fuori filtro
+                </Badge>
+              )}
               <Badge
                 variant="outline"
                 className="bg-blue-500/15 text-blue-300 border-blue-400/40 font-mono font-bold text-xs px-2 py-0.5"
@@ -8807,7 +8841,7 @@ export default function ProgrammazioneClientPage({
                 className="text-[11px] text-slate-400 hover:text-white underline ml-1 cursor-pointer"
                 title="Deseleziona tutte"
               >
-                Annulla
+                {bulkPrintSelectionSummary.hiddenByFilterCount > 0 ? 'Deseleziona tutto' : 'Annulla'}
               </button>
             </div>
 
@@ -8815,7 +8849,7 @@ export default function ProgrammazioneClientPage({
             <div className="flex items-center gap-1.5 shrink-0">
               <Button
                 size="sm"
-                disabled={isBulkProcessing}
+                disabled={isBulkProcessing || Boolean(isDownloadingPdf)}
                 onClick={handleBulkPrintODL}
                 className="h-8 gap-1.5 bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs shadow-md cursor-pointer shrink-0"
                 title="Stampa vettoriale istantanea per le commesse selezionate (richiede N° ODL compilato)"
@@ -8831,7 +8865,7 @@ export default function ProgrammazioneClientPage({
               <Button
                 size="sm"
                 variant="outline"
-                disabled={isBulkProcessing}
+                disabled={isBulkProcessing || Boolean(isDownloadingPdf)}
                 onClick={handleBulkDownloadODLPdf}
                 className="h-8 gap-1.5 bg-slate-800 hover:bg-slate-700 text-blue-300 border-blue-500/40 font-semibold text-xs shadow-md cursor-pointer shrink-0"
                 title="Genera e scarica 1 PDF unico multipagina ottimizzato (richiede N° ODL compilato)"
