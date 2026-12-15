@@ -170,6 +170,8 @@ import { ContoLavoroModal } from '@/components/mrp/ContoLavoroModal';
 import { QuickArticleEditDrawer } from '@/components/mrp/QuickArticleEditDrawer';
 import { WeeklyCapacityDrawer } from '@/components/admin/WeeklyCapacityDrawer';
 import { WorkloadReportDrawer } from '@/components/admin/WorkloadReportDrawer';
+import JobQuickDetailDialog from '@/components/programmazione/JobQuickDetailDialog';
+import { isJobLive } from '@/lib/job-quick-detail-utils';
 import type { CompanyClosure } from '@/lib/company-calendar-utils';
 import { MagProgrammingHeader, type MagWeeklyCapacitySummary } from '@/components/admin/MagProgrammingHeader';
 import { useAuth } from '@/components/auth/AuthProvider';
@@ -1410,6 +1412,7 @@ interface JobTableRowProps {
   onOpenContoLavoroModal: (job: JobOrder) => void;
   onOpenArticleQuickEdit: (articleCode: string) => void;
   onOpenNoteModal: (job: JobOrder) => void;
+  onOpenQuickDetail: (job: JobOrder) => void;
   article?: Article;
   selectedDept?: MacroDepartmentCode;
   isMagTab?: boolean;
@@ -1446,6 +1449,7 @@ const JobTableRow = React.memo(function JobTableRow({
   onOpenContoLavoroModal,
   onOpenArticleQuickEdit,
   onOpenNoteModal,
+  onOpenQuickDetail,
   article,
   selectedDept = 'ALL',
   isMagTab = false,
@@ -1592,17 +1596,19 @@ const JobTableRow = React.memo(function JobTableRow({
           if (!hasJobNote) {
             return (
               <div className="inline-flex items-center gap-1.5 flex-wrap">
-                <span
+                <button
+                  type="button"
+                  onClick={() => onOpenQuickDetail(job)}
                   onContextMenu={(e) => {
                     e.preventDefault();
                     e.stopPropagation();
                     onOpenNoteModal(job);
                   }}
-                  className="font-mono font-bold text-foreground tracking-tight inline-block cursor-context-menu"
-                  title="Tasto destro per inserire nota rapida"
+                  className="font-mono font-bold text-blue-600 hover:text-blue-700 dark:text-blue-400 dark:hover:text-blue-300 hover:underline cursor-pointer tracking-tight transition-colors inline-block text-left bg-transparent border-0 p-0"
+                  title={`Apri scheda rapida commessa ${job.ordinePF || ''} (Tasto destro per nota rapida)`}
                 >
                   {job.ordinePF || 'N/A'}
-                </span>
+                </button>
                 {ncBadge}
               </div>
             );
@@ -1612,16 +1618,18 @@ const JobTableRow = React.memo(function JobTableRow({
             <div className="inline-flex items-center gap-1.5 flex-wrap">
               <Tooltip delayDuration={100}>
                 <TooltipTrigger asChild>
-                  <span
+                  <button
+                    type="button"
+                    onClick={() => onOpenQuickDetail(job)}
                     onContextMenu={(e) => {
                       e.preventDefault();
                       e.stopPropagation();
                       onOpenNoteModal(job);
                     }}
-                    className="font-mono font-extrabold bg-amber-500/20 text-amber-600 dark:text-amber-300 border border-amber-500/50 hover:bg-amber-500/30 px-1.5 py-0.5 rounded shadow-2xs cursor-context-menu tracking-tight transition-colors inline-flex items-center gap-1"
+                    className="font-mono font-extrabold bg-amber-500/20 text-amber-600 dark:text-amber-300 border border-amber-500/50 hover:bg-amber-500/30 px-1.5 py-0.5 rounded shadow-2xs hover:underline cursor-pointer tracking-tight transition-colors inline-flex items-center gap-1"
                   >
                     <span>{job.ordinePF || 'N/A'}</span>
-                  </span>
+                  </button>
                 </TooltipTrigger>
                 <TooltipContent
                   side="top"
@@ -2415,6 +2423,12 @@ export default function ProgrammazioneClientPage({
   // FASE 17: Modale di Modifica Completa (Edit Job)
   const [isEditStandardModalOpen, setIsEditStandardModalOpen] = useState(false);
   const [jobToEdit, setJobToEdit] = useState<JobOrder | null>(null);
+
+  // FASE 142-B: Scheda Rapida Commessa (0 letture Firestore extra all'apertura)
+  const [quickDetailJobId, setQuickDetailJobId] = useState<string | null>(null);
+  const handleOpenQuickDetail = useCallback((job: JobOrder) => {
+    setQuickDetailJobId(job.id);
+  }, []);
 
   const handleOpenEditModal = useCallback((job: JobOrder) => {
     setJobToEdit(job);
@@ -3235,6 +3249,9 @@ export default function ProgrammazioneClientPage({
   // FASE 34: Filtro Stato Commessa (Default: 'ALL' / Tutti gli stati)
   const [statusFilter, setStatusFilter] = useState<StatusFilterOption>('ALL');
 
+  // FASE 142-B: Filtro rapido Solo LIVE (commesse con fasi/timbrature attualmente in corso)
+  const [onlyLive, setOnlyLive] = useState<boolean>(false);
+
   // Ordinamento Colonne (Default: null -> FASE 71 Ordinamento Gerarchico Automatico Stato Commessa)
   const [sortField, setSortField] = useState<SortField | null>(null);
   const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>('asc');
@@ -3862,7 +3879,7 @@ export default function ProgrammazioneClientPage({
   ]);
 
   // Filtraggio Commesse Lato Client (Supporto Vista Settimana, Vista Globale e Vista Coordinata MAG)
-  const filteredJobs = useMemo(() => {
+  const filteredJobsBeforeLive = useMemo(() => {
     const phaseTypes = globalSettings?.phaseTypes;
 
     if (selectedDept === 'MAG') {
@@ -3922,6 +3939,17 @@ export default function ProgrammazioneClientPage({
     selectedWeekNumber,
     selectedYear,
   ]);
+
+  // FASE 142-B: Contatore LIVE nel tab/reparto corrente + filtro rapido Solo LIVE
+  const liveCountInCurrentView = useMemo(
+    () => filteredJobsBeforeLive.filter((job) => isJobLive(job)).length,
+    [filteredJobsBeforeLive]
+  );
+
+  const filteredJobs = useMemo(
+    () => (onlyLive ? filteredJobsBeforeLive.filter((job) => isJobLive(job)) : filteredJobsBeforeLive),
+    [filteredJobsBeforeLive, onlyLive]
+  );
 
   // Ordinamento Risultati (FASE 71 + FASE 126: Ordinamento prioritario dedicato in MAG)
   const sortedAndFilteredJobs = useMemo(() => {
@@ -4208,7 +4236,7 @@ export default function ProgrammazioneClientPage({
     return selectedJobsList.reduce((acc, j) => acc + (Number(j.qta) || 0), 0);
   }, [selectedJobsList]);
 
-  const hasActiveUiFilter = searchQuery.trim() !== '' || statusFilter !== 'ALL';
+  const hasActiveUiFilter = searchQuery.trim() !== '' || statusFilter !== 'ALL' || onlyLive;
 
   const dynamicIncidence = useMemo(() => {
     const avail = primaryCapacity.availableHours;
@@ -7839,7 +7867,45 @@ export default function ProgrammazioneClientPage({
               </div>
 
               {/* Ricerca Rapida e Filtro Stato */}
-              <div className="flex items-center gap-2 w-full md:w-auto">
+              <div className="flex items-center gap-2 w-full md:w-auto flex-wrap md:flex-nowrap">
+                <Button
+                  type="button"
+                  variant={onlyLive ? 'default' : 'outline'}
+                  size="sm"
+                  onClick={() => setOnlyLive((prev) => !prev)}
+                  title="Filtra solo le commesse con fasi attualmente LIVE in officina"
+                  className={cn(
+                    'h-7 text-xs px-2.5 gap-1.5 shrink-0 cursor-pointer transition-colors',
+                    onlyLive
+                      ? 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-600'
+                      : 'bg-background hover:bg-emerald-500/10 hover:text-emerald-700 dark:hover:text-emerald-300'
+                  )}
+                >
+                  <span
+                    className={cn(
+                      'h-2 w-2 rounded-full shrink-0',
+                      onlyLive
+                        ? 'bg-white animate-pulse'
+                        : liveCountInCurrentView > 0
+                          ? 'bg-emerald-500 animate-pulse'
+                          : 'bg-muted-foreground/40'
+                    )}
+                  />
+                  <span className="font-semibold">LIVE</span>
+                  <span
+                    className={cn(
+                      'text-[10px] px-1.5 py-0 rounded-full font-mono font-bold',
+                      onlyLive
+                        ? 'bg-white/20 text-white'
+                        : liveCountInCurrentView > 0
+                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                          : 'bg-muted text-muted-foreground'
+                    )}
+                  >
+                    {liveCountInCurrentView}
+                  </span>
+                </Button>
+
                 <Select value={statusFilter} onValueChange={(val: StatusFilterOption) => setStatusFilter(val)}>
                   <SelectTrigger className="h-7 text-xs w-[145px] shrink-0 bg-background" title="Filtra le commesse per stato">
                     <SelectValue placeholder="Filtra per Stato" />
@@ -8052,7 +8118,45 @@ export default function ProgrammazioneClientPage({
                 </Button>
               </div>
 
-              <div className="flex items-center gap-2 w-full md:w-auto">
+              <div className="flex items-center gap-2 w-full md:w-auto flex-wrap md:flex-nowrap">
+                <Button
+                  type="button"
+                  variant={onlyLive ? 'default' : 'outline'}
+                  size="sm"
+                  onClick={() => setOnlyLive((prev) => !prev)}
+                  title="Filtra solo le commesse con fasi attualmente LIVE in officina"
+                  className={cn(
+                    'h-7 text-xs px-2.5 gap-1.5 shrink-0 cursor-pointer transition-colors',
+                    onlyLive
+                      ? 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-600'
+                      : 'bg-background hover:bg-emerald-500/10 hover:text-emerald-700 dark:hover:text-emerald-300'
+                  )}
+                >
+                  <span
+                    className={cn(
+                      'h-2 w-2 rounded-full shrink-0',
+                      onlyLive
+                        ? 'bg-white animate-pulse'
+                        : liveCountInCurrentView > 0
+                          ? 'bg-emerald-500 animate-pulse'
+                          : 'bg-muted-foreground/40'
+                    )}
+                  />
+                  <span className="font-semibold">LIVE</span>
+                  <span
+                    className={cn(
+                      'text-[10px] px-1.5 py-0 rounded-full font-mono font-bold',
+                      onlyLive
+                        ? 'bg-white/20 text-white'
+                        : liveCountInCurrentView > 0
+                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                          : 'bg-muted text-muted-foreground'
+                    )}
+                  >
+                    {liveCountInCurrentView}
+                  </span>
+                </Button>
+
                 <Select value={statusFilter} onValueChange={(val: StatusFilterOption) => setStatusFilter(val)}>
                   <SelectTrigger className="h-7 text-xs w-[145px] shrink-0 bg-background" title="Filtra le commesse per stato">
                     <SelectValue placeholder="Filtra per Stato" />
@@ -8638,6 +8742,7 @@ export default function ProgrammazioneClientPage({
                                 }
                                 setSearchQuery('');
                                 setStatusFilter('ALL');
+                                setOnlyLive(false);
                               }}
                               className="mt-1 text-xs h-7 cursor-pointer"
                             >
@@ -8687,6 +8792,7 @@ export default function ProgrammazioneClientPage({
                         onOpenContoLavoroModal={handleOpenContoLavoroModal}
                         onOpenArticleQuickEdit={handleOpenArticleQuickEdit}
                         onOpenNoteModal={handleOpenNoteModal}
+                        onOpenQuickDetail={handleOpenQuickDetail}
                       />
                     );
                   })
@@ -9139,6 +9245,52 @@ export default function ProgrammazioneClientPage({
           articles={articles}
           onJobUpdated={handleJobUpdated}
         />
+
+        {/* =========================================================================
+            5-BIS. SCHEDA RAPIDA COMMESSA IN SOVRAIMPRESSIONE (FASE 142-B)
+        ========================================================================== */}
+        {(() => {
+          const quickDetailJob = quickDetailJobId
+            ? jobs.find((j) => j.id === quickDetailJobId) || null
+            : null;
+          const quickDetailArt = quickDetailJob ? getArticleForJob(quickDetailJob) || null : null;
+          const quickDetailMrp = quickDetailJob ? getJobMRPStatus(quickDetailJob) : null;
+          return (
+            <JobQuickDetailDialog
+              open={Boolean(quickDetailJob)}
+              onOpenChange={(isOpen) => {
+                if (!isOpen) setQuickDetailJobId(null);
+              }}
+              job={quickDetailJob}
+              article={quickDetailArt}
+              mrpSummary={quickDetailMrp}
+              materialsMap={materialsCacheRef.current}
+              poMap={poCacheRef.current}
+              mrpTimelines={mrpTimelines}
+              withdrawalIndex={withdrawalIndex}
+              activeSessions={activeSessions}
+              phaseTemplates={phaseTemplates}
+              globalSettings={globalSettingsRef.current || globalSettings}
+              onJobPatched={(jobId, patch, serverUpdatedAt) => {
+                const prevJob = jobsRef.current.find((j) => j.id === jobId);
+                mutateJobs(
+                  (currentJobs) =>
+                    currentJobs.map((j) => (j.id === jobId ? { ...j, ...patch } : j)),
+                  {
+                    revalidate: false,
+                    patchedJobId: jobId,
+                    patch,
+                    prevJob,
+                    serverUpdatedAt,
+                  }
+                );
+                acknowledgeLocalMutation('jobsBom', 'local:quickDetailPatch');
+              }}
+              onPreviewODL={handlePreviewODL}
+              onOpenEditModal={handleOpenEditModal}
+            />
+          );
+        })()}
 
         {/* =========================================================================
             6. MODALE GESTIONE CONTO LAVORO (FASE 45)

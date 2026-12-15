@@ -4,18 +4,26 @@ import { revalidatePath } from 'next/cache';
 import { adminDb } from '@/lib/firebase-admin';
 import admin from 'firebase-admin';
 import { ensureAdmin } from '@/lib/server-auth';
-import type { JobOrder, JobPhase, Operator, WorkGroup } from '@/types';
+import type { Department, JobOrder, JobPhase, Operator, OverallStatus, WorkGroup } from '@/types';
 import { pulseOperatorsForJob } from '@/lib/job-sync-server';
-import { areJobIdsEquivalent, getStartOfDayRome, parseRobustDate } from '@/lib/utils';
+import { areJobIdsEquivalent, getStartOfDayRome, parseRobustDate, serializeForClient } from '@/lib/utils';
 import { bumpMrpSyncVersion } from '@/lib/mrp-sync';
 import { getOverallStatus } from '@/lib/types';
 import { getGlobalSettings } from '@/lib/settings-actions';
 import { DEFAULT_GLOBAL_SETTINGS } from '@/lib/settings-types';
-import type { PhaseTypeConfig } from '@/lib/phase-utils';
+import {
+  resolveDepartmentDependsOnPreparation,
+  updatePhasesMaterialReadiness,
+  type PhaseTypeConfig,
+} from '@/lib/phase-utils';
 import { getItemRefAndSnap } from '@/lib/firestore-utils';
 import { updateArticleHistoricalTimes } from '@/lib/production-time-server-utils';
 import { computeEarlyCompletionSchedulePatch } from '@/lib/early-completion-utils';
 import { normalizePhasesForFirestore } from '@/lib/firestore-timestamp-server-utils';
+import {
+  checkPhaseReopenEligibility,
+  computeJobStatusAfterPhaseReopen,
+} from '@/lib/job-quick-detail-utils';
 
 async function loadFleetPhaseRuntimeContext(): Promise<{
   phaseTypes: PhaseTypeConfig[];
@@ -419,8 +427,13 @@ export async function editOperatorWorkPeriodTime(
   workPeriodIndex: number,
   newStartIso: string,
   newEndIso: string,
-  uid: string
-): Promise<{ success: boolean; message: string }> {
+  uid?: string | null
+): Promise<{
+  success: boolean;
+  message: string;
+  updatedPhases?: JobPhase[];
+  updatedAt?: string;
+}> {
   await ensureAdmin(uid);
   const isGroup = jobId.startsWith('group-');
   try {
@@ -440,6 +453,8 @@ export async function editOperatorWorkPeriodTime(
     }
 
     let articleCodeToUpdate = '';
+    let savedPhases: JobPhase[] | null = null;
+    const savedAtIso = new Date().toISOString();
 
     await adminDb.runTransaction(async (t) => {
       const { itemRef, itemSnap: snap } = await getItemRefAndSnap(adminDb, jobId, t);
@@ -473,6 +488,7 @@ export async function editOperatorWorkPeriodTime(
       }
 
       const normalizedPhases = normalizePhasesForFirestore(phases);
+      savedPhases = normalizedPhases;
 
       t.update(itemRef, { phases: normalizedPhases, updatedAt: admin.firestore.FieldValue.serverTimestamp() });
 
@@ -487,9 +503,150 @@ export async function editOperatorWorkPeriodTime(
 
     revalidatePath('/admin/programmazione');
     revalidatePath('/admin/reports');
-    return { success: true, message: 'Tempo aggiornato correttamente.' };
+    revalidatePath(`/admin/reports/${encodeURIComponent(jobId)}`);
+    revalidatePath(`/admin/reports/${jobId}`);
+    return {
+      success: true,
+      message: 'Tempo aggiornato correttamente.',
+      ...(savedPhases ? { updatedPhases: serializeForClient(savedPhases) } : {}),
+      updatedAt: savedAtIso,
+    };
   } catch (e) {
     return { success: false, message: e instanceof Error ? e.message : "Errore durante l'aggiornamento del tempo." };
+  }
+}
+
+/**
+ * FASE 142-B: Riapertura sicura e transazionale di una singola fase `completed` → `paused`
+ * da parte dell'Admin (Scheda Rapida Commessa in Programmazione).
+ * Non altera né cancella alcun `workPeriod` storico, normalizza tutti i Timestamp Firestore
+ * e calcola lo stato globale canonico tramite `computeJobStatusAfterPhaseReopen`.
+ */
+export async function reopenJobPhaseForAdmin(
+  jobId: string,
+  phaseId: string,
+  uid?: string | null
+): Promise<{
+  success: boolean;
+  message: string;
+  updatedStatus?: OverallStatus;
+  updatedPhases?: JobPhase[];
+  updatedAt?: string;
+}> {
+  try {
+    await ensureAdmin(uid);
+    if (!jobId || !phaseId) {
+      return { success: false, message: 'Parametri commessa o fase mancanti.' };
+    }
+    if (jobId.startsWith('group-')) {
+      return {
+        success: false,
+        message: 'La riapertura singola fase è supportata solo su commesse individuali (non gruppi).',
+      };
+    }
+
+    const [globalSettings, deptSnap] = await Promise.all([
+      getGlobalSettings(),
+      adminDb.collection('departments').get(),
+    ]);
+    const phaseTypes = globalSettings?.phaseTypes || DEFAULT_GLOBAL_SETTINGS.phaseTypes;
+    const departments = deptSnap.docs.map((d) => ({ id: d.id, ...(d.data() as any) } as Department));
+
+    const pulseTargets = new Set<string>([jobId]);
+    const savedAtIso = new Date().toISOString();
+    let txOutcome: {
+      status: OverallStatus;
+      phases: JobPhase[];
+      phaseName: string;
+    } | null = null;
+
+    await adminDb.runTransaction(async (t) => {
+      const { itemRef, itemSnap } = await getItemRefAndSnap(adminDb, jobId, t);
+      if (!itemSnap.exists) {
+        throw new Error('Commessa non trovata.');
+      }
+
+      const jobData = itemSnap.data() as JobOrder;
+      pulseTargets.add(itemRef.id);
+      if (jobData.ordinePF) {
+        pulseTargets.add(jobData.ordinePF);
+      }
+
+      const existingPhases = Array.isArray(jobData.phases) ? [...jobData.phases] : [];
+      const pIdx = existingPhases.findIndex((p) => p.id === phaseId);
+      if (pIdx === -1) {
+        throw new Error('Fase non trovata nella commessa.');
+      }
+
+      const targetPhase = existingPhases[pIdx];
+      const eligibility = checkPhaseReopenEligibility(jobData, targetPhase);
+      if (!eligibility.allowed) {
+        throw new Error(eligibility.reason || 'Fase non riapribile.');
+      }
+
+      const reopenedPhase: JobPhase = {
+        ...targetPhase,
+        status: 'paused',
+        forced: false,
+        qualityResult: null,
+      };
+      existingPhases[pIdx] = reopenedPhase;
+
+      const dependsOnPreparation = resolveDepartmentDependsOnPreparation(jobData.department, departments);
+      const readinessPhases = updatePhasesMaterialReadiness(existingPhases, {
+        dependsOnPreparation,
+        phaseTypes,
+      });
+      const normalizedPhases = normalizePhasesForFirestore(readinessPhases);
+      const newStatus = computeJobStatusAfterPhaseReopen(normalizedPhases, jobData.status, phaseTypes);
+
+      const updates: Record<string, any> = {
+        phases: normalizedPhases,
+        status: newStatus,
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      };
+      if (jobData.forcedCompletion) {
+        updates.forcedCompletion = admin.firestore.FieldValue.delete();
+      }
+      if (jobData.overallEndTime) {
+        updates.overallEndTime = admin.firestore.FieldValue.delete();
+      }
+
+      t.update(itemRef, updates);
+
+      txOutcome = {
+        status: newStatus,
+        phases: normalizedPhases,
+        phaseName: targetPhase.name || phaseId,
+      };
+    });
+
+    await bumpMrpSyncVersion('jobsBom', 'programmazione:reopenJobPhaseForAdmin').catch(() => {});
+    revalidatePath('/admin/programmazione');
+    revalidatePath('/admin/reports');
+    revalidatePath(`/admin/reports/${encodeURIComponent(jobId)}`);
+    revalidatePath(`/admin/reports/${jobId}`);
+    await pulseOperatorsForJob(Array.from(pulseTargets));
+
+    const outcome = txOutcome as { status: OverallStatus; phases: JobPhase[]; phaseName: string } | null;
+    return {
+      success: true,
+      message: outcome
+        ? `Fase "${outcome.phaseName}" riaperta in pausa.`
+        : 'Fase riaperta in pausa.',
+      ...(outcome
+        ? {
+            updatedStatus: outcome.status,
+            updatedPhases: serializeForClient(outcome.phases),
+          }
+        : {}),
+      updatedAt: savedAtIso,
+    };
+  } catch (e) {
+    return {
+      success: false,
+      message: e instanceof Error ? e.message : 'Errore durante la riapertura della fase.',
+    };
   }
 }
 
