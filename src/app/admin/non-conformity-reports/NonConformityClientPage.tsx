@@ -919,9 +919,17 @@ export default function NonConformityClientPage({
                             </Badge>
                             {nc.linkedOrderPF && (
                               <Link
-                                href={`/admin/production-console?search=${encodeURIComponent(nc.linkedOrderPF)}`}
+                                href={
+                                  nc.linkedJobId
+                                    ? `/admin/reports/${encodeURIComponent(nc.linkedJobId)}`
+                                    : '/admin/programmazione'
+                                }
                                 className="inline-flex items-center gap-1 text-[11px] font-mono text-primary hover:underline"
-                                title="Apri commessa collegata"
+                                title={
+                                  nc.linkedJobId
+                                    ? 'Apri report commessa collegata'
+                                    : 'Apri Programmazione Commesse'
+                                }
                               >
                                 <span>{nc.linkedOrderPF}</span>
                                 <ExternalLink className="h-3 w-3" />

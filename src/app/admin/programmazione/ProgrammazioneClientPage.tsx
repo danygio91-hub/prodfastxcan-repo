@@ -156,7 +156,7 @@ import {
   resolveBulkPrintSelection,
   toggleSelectedJobId,
 } from '@/lib/odl-bulk-print-utils';
-import ODLPrintTemplate from '@/components/production-console/ODLPrintTemplate';
+import ODLPrintTemplate from '@/components/odl/ODLPrintTemplate';
 import ODLPreviewModal, { type OdlPreviewPayload } from '@/components/admin/ODLPreviewModal';
 import { LocalDrawingToolbarIndicator } from '@/components/admin/LocalDrawingFolderCard';
 import { resolveLocalDrawingsBatch } from '@/lib/local-drawing-store';
@@ -174,7 +174,6 @@ import type { CompanyClosure } from '@/lib/company-calendar-utils';
 import { MagProgrammingHeader, type MagWeeklyCapacitySummary } from '@/components/admin/MagProgrammingHeader';
 import { useAuth } from '@/components/auth/AuthProvider';
 import { syncJobOrderDates } from '@/app/admin/data-management/actions';
-import { forceFinishProduction } from '@/app/admin/production-console/actions';
 import {
   computeMagDashboardSummary,
   countActiveMagJobs,
@@ -1419,7 +1418,6 @@ interface JobTableRowProps {
   phaseTypes?: ReadonlyArray<PhaseTypeConfig> | null;
   todayRefDate?: Date;
   onSavePrepDate?: (job: JobOrder, isoFormatted: string, parsedDate?: Date) => Promise<void> | void;
-  onForceFinishFromMag?: (job: JobOrder) => Promise<void> | void;
 }
 
 const JobTableRow = React.memo(function JobTableRow({
@@ -1456,7 +1454,6 @@ const JobTableRow = React.memo(function JobTableRow({
   phaseTypes = null,
   todayRefDate,
   onSavePrepDate,
-  onForceFinishFromMag,
 }: JobTableRowProps) {
   const hours = calculateJobHours(job, article);
   const timeReliability = getTimeReliabilityStatus(job, article);
@@ -1595,19 +1592,17 @@ const JobTableRow = React.memo(function JobTableRow({
           if (!hasJobNote) {
             return (
               <div className="inline-flex items-center gap-1.5 flex-wrap">
-                <Link
-                  href={`/admin/production-console?search=${encodeURIComponent(job.ordinePF || '')}`}
+                <span
                   onContextMenu={(e) => {
                     e.preventDefault();
                     e.stopPropagation();
                     onOpenNoteModal(job);
                   }}
-                  className="font-mono font-bold text-blue-500 hover:text-blue-600 dark:text-blue-400 dark:hover:text-blue-300 hover:underline cursor-pointer tracking-tight transition-colors inline-block"
-                  title={`Apri console di produzione per commessa ${job.ordinePF} (Tasto destro per inserire nota rapida)`}
-                  prefetch={false}
+                  className="font-mono font-bold text-foreground tracking-tight inline-block cursor-context-menu"
+                  title="Tasto destro per inserire nota rapida"
                 >
                   {job.ordinePF || 'N/A'}
-                </Link>
+                </span>
                 {ncBadge}
               </div>
             );
@@ -1617,18 +1612,16 @@ const JobTableRow = React.memo(function JobTableRow({
             <div className="inline-flex items-center gap-1.5 flex-wrap">
               <Tooltip delayDuration={100}>
                 <TooltipTrigger asChild>
-                  <Link
-                    href={`/admin/production-console?search=${encodeURIComponent(job.ordinePF || '')}`}
+                  <span
                     onContextMenu={(e) => {
                       e.preventDefault();
                       e.stopPropagation();
                       onOpenNoteModal(job);
                     }}
-                    className="font-mono font-extrabold bg-amber-500/20 text-amber-600 dark:text-amber-300 border border-amber-500/50 hover:bg-amber-500/30 px-1.5 py-0.5 rounded shadow-2xs hover:underline cursor-pointer tracking-tight transition-colors inline-flex items-center gap-1"
-                    prefetch={false}
+                    className="font-mono font-extrabold bg-amber-500/20 text-amber-600 dark:text-amber-300 border border-amber-500/50 hover:bg-amber-500/30 px-1.5 py-0.5 rounded shadow-2xs cursor-context-menu tracking-tight transition-colors inline-flex items-center gap-1"
                   >
                     <span>{job.ordinePF || 'N/A'}</span>
-                  </Link>
+                  </span>
                 </TooltipTrigger>
                 <TooltipContent
                   side="top"
@@ -2215,30 +2208,6 @@ const JobTableRow = React.memo(function JobTableRow({
           )}
 
           {/* FASE 126: Azioni rapide Finitura & Imballo in tab MAG */}
-          {isMagTab && magSubView === 'FINISHING' && magFinishingInfo?.finishingStatus === 'IN_ATTESA_PROD' && onForceFinishFromMag && (
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  disabled={Boolean(job.workGroupId)}
-                  onClick={() => onForceFinishFromMag(job)}
-                  className={cn(
-                    "h-7 w-7 text-indigo-600 hover:text-indigo-700 hover:bg-indigo-500/15 cursor-pointer transition-colors",
-                    job.workGroupId && "opacity-30 cursor-not-allowed"
-                  )}
-                >
-                  <FastForward className="h-3.5 w-3.5" />
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent>
-                {job.workGroupId
-                  ? `Commessa nel gruppo ${job.workGroupId}: forza dalla Console Produzione`
-                  : "Forza a Finitura (completa fasi produzione e passa a Qualità/Imballo MAG)"}
-              </TooltipContent>
-            </Tooltip>
-          )}
-
           {isMagTab && magSubView === 'FINISHING' && magFinishingInfo?.finishingStatus !== 'COMPLETATA_SPEDITA' && (
             <Tooltip>
               <TooltipTrigger asChild>
@@ -5239,81 +5208,6 @@ export default function ProgrammazioneClientPage({
       });
     }
   }, [toast, mutateJobs, acknowledgeLocalMutation, user?.uid]);
-
-  // FASE 126: Forza a Finitura rapido dal tab MAG -> Finitura & Imballo
-  const handleForceFinishFromMag = useCallback(async (job: JobOrder) => {
-    const prevJob = { ...job };
-    const phaseTypes = globalSettings?.phaseTypes;
-    const optimisticPhases = (job.phases || []).map((p) => {
-      if (isProductionPhase(p.type, phaseTypes) && p.status !== 'completed' && p.status !== 'skipped') {
-        return {
-          ...p,
-          status: 'skipped' as const,
-          forced: true,
-          paper_tracked: true,
-          completedAt: new Date().toISOString() as any,
-        };
-      }
-      return p;
-    });
-    const optimisticPatch: Partial<JobOrder> = {
-      status: 'FINE_PRODUZIONE',
-      phases: optimisticPhases,
-    };
-
-    mutateJobs(
-      (currentJobs) => currentJobs.map((j) => (j.id === job.id ? { ...j, ...optimisticPatch } : j)),
-      { revalidate: false, patchedJobId: job.id, patch: optimisticPatch }
-    );
-
-    try {
-      const res = await forceFinishProduction(job.id, user?.uid);
-      if (res.success) {
-        const confirmedFinishPatch: Partial<JobOrder> = {
-          status: (res.updatedStatus as any) || optimisticPatch.status || 'FINE_PRODUZIONE',
-          phases: res.updatedPhases || optimisticPatch.phases,
-          ...(res.schedulePatch ? toClientJobSchedulePatch(res.schedulePatch as any) : {}),
-          ...(res.updatedAt ? { updatedAt: res.updatedAt as any } : {}),
-        };
-        mutateJobs(
-          (currentJobs) =>
-            currentJobs.map((j) => (j.id === job.id ? { ...j, ...confirmedFinishPatch } : j)),
-          {
-            revalidate: false,
-            patchedJobId: job.id,
-            patch: confirmedFinishPatch,
-            prevJob,
-            serverUpdatedAt: res.updatedAt,
-          }
-        );
-        acknowledgeLocalMutation('jobsBom', 'local:forceFinishFromMag');
-        toast({
-          title: "Commessa Portata a Finitura",
-          description: res.message || `${job.ordinePF} ora pronta per Finitura & Imballo MAG.`,
-        });
-      } else {
-        mutateJobs(
-          (currentJobs) => currentJobs.map((j) => (j.id === job.id ? prevJob : j)),
-          { revalidate: false, clearPatchId: job.id }
-        );
-        toast({
-          variant: "destructive",
-          title: "Impossibile Forzare a Finitura",
-          description: res.message || "Operazione non riuscita.",
-        });
-      }
-    } catch (e: any) {
-      mutateJobs(
-        (currentJobs) => currentJobs.map((j) => (j.id === job.id ? prevJob : j)),
-        { revalidate: false, clearPatchId: job.id }
-      );
-      toast({
-        variant: "destructive",
-        title: "Errore Forza a Finitura",
-        description: e?.message || "Impossibile completare l'operazione.",
-      });
-    }
-  }, [toast, mutateJobs, acknowledgeLocalMutation, user?.uid, globalSettings?.phaseTypes]);
 
   // Aggiornamento N° ODL (on blur / Enter differito con validazione unicità anti-doppione e Optimistic Mutate FASE 85)
   const handleSaveOdl = useCallback(async (job: JobOrder, draftVal: string): Promise<boolean> => {
@@ -8775,7 +8669,6 @@ export default function ProgrammazioneClientPage({
                         phaseTypes={globalSettings?.phaseTypes}
                         todayRefDate={todayRefDate}
                         onSavePrepDate={handleSavePrepDate}
-                        onForceFinishFromMag={handleForceFinishFromMag}
                         getJobMRPStatus={getJobMRPStatus}
                         onToggleSelect={handleToggleSelect}
                         onSaveDeliveryDate={handleSaveDeliveryDate}

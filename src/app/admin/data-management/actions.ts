@@ -383,7 +383,7 @@ export async function saveManualJobOrder(data: any) {
         await bumpMrpSyncVersion('jobsBom', 'data-management:saveManualJobOrder');
         revalidatePath('/admin/data-management');
         revalidatePath('/admin/resource-planning');
-        revalidatePath('/admin/production-console');
+        revalidatePath('/admin/programmazione');
         return { success: true, message: 'Commessa creata con successo.', job: JSON.parse(JSON.stringify(newJob)) };
     } catch (error) {
         return { success: false, message: "Errore durante il salvataggio della commessa." };
@@ -718,7 +718,6 @@ export async function commitImportedJobOrders(data: { newJobs: JobOrder[], jobsT
     await batch.commit();
     await bumpMrpSyncVersion('jobsBom', 'data-management:commitImportedJobOrders');
     revalidatePath('/admin/data-management');
-    revalidatePath('/admin/production-console');
     revalidatePath('/admin/resource-planning');
     revalidatePath('/admin/programmazione');
     return {
@@ -774,7 +773,6 @@ export async function syncJobOrderDates(itemId: string, newDate: string, field: 
         await bumpMrpSyncVersion('jobsBom', 'data-management:syncJobOrderDates');
         revalidatePath('/admin/data-management');
         revalidatePath('/admin/resource-planning');
-        revalidatePath('/admin/production-console');
         revalidatePath('/admin/programmazione');
 
         return { success: true, message: 'Data sincronizzata con successo.' };
@@ -1102,7 +1100,6 @@ export async function createODL(jobId: string, manualOdlNumberStr?: string): Pro
         await bumpMrpSyncVersion('jobsBom', 'data-management:createODL');
         revalidatePath('/admin/data-management');
         revalidatePath('/admin/programmazione');
-        revalidatePath('/admin/production-console');
         revalidatePath('/admin/resource-planning');
 
         return {
@@ -1199,7 +1196,6 @@ export async function cancelODL(jobId: string) {
         await bumpMrpSyncVersion('jobsBom', 'data-management:cancelODL');
         revalidatePath('/admin/data-management');
         revalidatePath('/admin/programmazione');
-        revalidatePath('/admin/production-console');
         revalidatePath('/admin/resource-planning');
         return { success: true, message: `Commessa ${job.ordinePF || jobId} riportata in pianificazione.` };
     } catch (e: any) {
@@ -1270,7 +1266,6 @@ export async function updateJobOrderOdlNumber(jobId: string, newOdl: string) {
             updatedAt: admin.firestore.Timestamp.now()
         });
         revalidatePath('/admin/data-management');
-        revalidatePath('/admin/production-console');
         revalidatePath('/admin/resource-planning');
         revalidatePath('/admin/programmazione');
         return { success: true, message: 'N° ODL aggiornato.' };
@@ -1403,7 +1398,6 @@ export async function updateJobOrder(jobId: string, data: {
             await bumpMrpSyncVersion('jobsBom', 'data-management:updateJobOrder:inProductionDates');
             revalidatePath('/admin/data-management');
             revalidatePath('/admin/programmazione');
-            revalidatePath('/admin/production-console');
 
             return {
                 success: true,
@@ -1666,7 +1660,6 @@ export async function updateJobOrder(jobId: string, data: {
         await bumpMrpSyncVersion('jobsBom', 'data-management:updateJobOrder');
         revalidatePath('/admin/data-management');
         revalidatePath('/admin/programmazione');
-        revalidatePath('/admin/production-console');
 
         // FASE 59 & FASE 123-BIS: Serializzazione rigorosa al 100% + azzeramento assignedDate client
         const safeUpdatedFields = serializeForClient({
@@ -1863,7 +1856,7 @@ export async function saveSmartJobOrder(data: {
         await bumpMrpSyncVersion('jobsBom', 'data-management:saveSmartJobOrder');
         revalidatePath('/admin/data-management');
         revalidatePath('/admin/resource-planning');
-        revalidatePath('/admin/production-console');
+        revalidatePath('/admin/programmazione');
 
         return { success: true, message: 'Commessa Rapida creata con successo.', job: finalJobData };
     } catch (error) {
@@ -2057,7 +2050,7 @@ export async function healGhostJobOrders(): Promise<{ success: boolean; message:
         }
 
         revalidatePath('/admin/data-management');
-        revalidatePath('/admin/production-console');
+        revalidatePath('/admin/programmazione');
 
         return { success: true, message: `Sanificazione completata: ${healedCount} commesse orfane corrette.`, healedCount };
     } catch (error) {
@@ -2220,7 +2213,7 @@ export async function healJobOrdersSanitization(): Promise<{ success: boolean; m
         }
 
         revalidatePath('/admin/data-management');
-        revalidatePath('/admin/production-console');
+        revalidatePath('/admin/programmazione');
         revalidatePath('/admin/resource-planning');
 
         return {
@@ -2378,7 +2371,6 @@ export async function saveSmartPastedJobOrders(data: {
         await bumpMrpSyncVersion('jobsBom', 'data-management:saveSmartPastedJobOrders');
         revalidatePath('/admin/data-management');
         revalidatePath('/admin/resource-planning');
-        revalidatePath('/admin/production-console');
         revalidatePath('/admin/programmazione');
         return { success: true, message: `${newJobs.length} commesse create con successo.`, jobs: JSON.parse(JSON.stringify(newJobs)) };
     } catch (error) {

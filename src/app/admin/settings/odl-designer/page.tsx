@@ -16,7 +16,7 @@ import {
   AlignVerticalJustifyStart, AlignVerticalJustifyEnd, ArrowLeft
 } from 'lucide-react';
 import { useRouter } from 'next/navigation';
-import ODLPrintTemplate from '@/components/production-console/ODLPrintTemplate';
+import ODLPrintTemplate from '@/components/odl/ODLPrintTemplate';
 import { ODLConfig, DEFAULT_ODL_CONFIG, ColumnConfig, HeaderColumnConfig, resolveOdlSectionPageBreakMode, resolveOdlRepeatFooterOnDedicatedPages, type OdlSectionPageBreakMode } from '@/lib/odl-config';
 import { getODLConfig, saveODLConfig } from '../odl-actions';
 import { getGlobalSettings } from '@/lib/settings-actions';

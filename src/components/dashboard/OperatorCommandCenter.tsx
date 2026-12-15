@@ -16,7 +16,7 @@ import {
   getOperatorDashboardData,
   editOperatorWorkPeriodTime,
   reopenOperatorPhase,
-} from "@/app/admin/production-console/actions";
+} from "@/app/actions/operator-fleet-actions";
 import {
   Loader2,
   Pause,

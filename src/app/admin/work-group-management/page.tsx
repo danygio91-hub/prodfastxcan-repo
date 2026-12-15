@@ -4,7 +4,6 @@
 
 import React, { useState, useEffect, useMemo, Suspense, useCallback } from 'react';
 
-import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
 import * as z from 'zod';
 import { useForm } from 'react-hook-form';
@@ -29,7 +28,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Input } from '@/components/ui/input';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from "@/components/ui/alert-dialog";
 import { Badge } from '@/components/ui/badge';
-import { Combine, Trash2, Loader2, Unlink, Search, Link as LinkIcon } from 'lucide-react';
+import { Combine, Trash2, Loader2, Unlink, Search } from 'lucide-react';
 import AdminAuthGuard from '@/components/AdminAuthGuard';
 import AppShell from '@/components/layout/AppShell';
 import { useRouter } from 'next/navigation';
@@ -133,10 +132,7 @@ function WorkGroupManagementContent() {
             {isLoading ? renderLoading() : groupList.length > 0 ? (
               groupList.map((group) => (
                 <TableRow key={group.id}>
-                  <TableCell className="font-mono text-xs flex items-center gap-2">
-                     <Link href={`/admin/production-console?groupId=${group.id}`} title="Vedi commesse nella console">
-                         <LinkIcon className="h-4 w-4 text-primary hover:text-primary/80"/>
-                     </Link>
+                  <TableCell className="font-mono text-xs">
                     {group.id}
                   </TableCell>
                   <TableCell>

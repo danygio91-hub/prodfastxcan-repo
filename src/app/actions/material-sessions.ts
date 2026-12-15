@@ -115,7 +115,7 @@ export async function startIndependentSession(data: Omit<IndependentMaterialSess
         await bumpMrpSyncVersion('stock', 'material-sessions:startIndependentSession');
         revalidatePath('/scan-job');
         revalidatePath('/manual-withdrawal');
-        revalidatePath('/admin/production-console');
+        revalidatePath('/admin/programmazione');
         return { success: true, sessionId };
     } catch (e) {
         console.error("Error starting independent session:", e);
@@ -164,7 +164,7 @@ export async function addJobsToSession(sessionId: string, jobIdsOrPFs: string[])
         });
         await bumpMrpSyncVersion('stock', 'material-sessions:addJobsToSession');
         revalidatePath('/scan-job');
-        revalidatePath('/admin/production-console');
+        revalidatePath('/admin/programmazione');
         return { success: true };
     } catch (e) {
         console.error("Error adding jobs to session:", e);
@@ -312,7 +312,7 @@ export async function closeIndependentSession(sessionId: string, closingGrossWei
 
         await bumpMrpSyncVersion('stock', 'material-sessions:closeIndependentSession');
         revalidatePath('/scan-job');
-        revalidatePath('/admin/production-console');
+        revalidatePath('/admin/programmazione');
         revalidatePath('/admin/reports'); // Revalidate reports as per requirement 3
         return { success: true, message: "Sessione chiusa e magazzino aggiornato correttamente." };
     } catch (e) {
@@ -363,7 +363,7 @@ export async function abortMaterialSession(sessionId: string, materialId: string
         
         await bumpMrpSyncVersion('stock', 'material-sessions:abortMaterialSession');
         revalidatePath('/scan-job');
-        revalidatePath('/admin/production-console');
+        revalidatePath('/admin/programmazione');
         return { success: true, message: "Sessione annullata e lotto sbloccato con successo." };
     } catch (e) {
         console.error("Abort session error:", e);

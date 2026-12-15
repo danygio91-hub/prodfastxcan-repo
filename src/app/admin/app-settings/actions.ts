@@ -37,7 +37,7 @@ export async function resetAllJobOrders(uid: string): Promise<{ success: boolean
     }
 
     revalidatePath('/admin/data-management');
-    revalidatePath('/admin/production-console');
+    revalidatePath('/admin/programmazione');
     
     return { success: true, message: `Reset completato. ${jobsCount} commesse e ${withdrawalsCount} prelievi eliminati.` };
   } catch (error) {
@@ -127,7 +127,7 @@ export async function resetAllWorkInProgress(uid: string): Promise<{ success: bo
       }
     });
     await batch.commit();
-    revalidatePath('/admin/production-console');
+    revalidatePath('/admin/programmazione');
     return { success: true, message: 'Reset lavorazioni completato.' };
   } catch (error) {
     return { success: false, message: "Errore reset lavorazioni." };

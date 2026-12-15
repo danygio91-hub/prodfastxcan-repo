@@ -9,7 +9,7 @@ import { Button } from '@/components/ui/button';
 import AdminAuthGuard from '@/components/AdminAuthGuard';
 import type { JobOrder, RawMaterial, Article, WorkCycle, WorkPhaseTemplate } from '@/types';
 import type { GlobalSettings } from '@/lib/settings-types';
-import ODLPrintTemplate from '@/components/production-console/ODLPrintTemplate';
+import ODLPrintTemplate from '@/components/odl/ODLPrintTemplate';
 import { getODLConfig } from '@/app/admin/settings/odl-actions';
 import { getGlobalSettings } from '@/lib/settings-actions';
 import { getDepartments } from '@/app/admin/department-management/actions';

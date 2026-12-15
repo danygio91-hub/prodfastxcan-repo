@@ -593,7 +593,6 @@ export async function applyDepartmentConsolidationToMag(): Promise<{
     revalidatePath('/admin/work-phase-management');
     revalidatePath('/admin/article-management');
     revalidatePath('/admin/programmazione');
-    revalidatePath('/admin/production-console');
 
     return {
       success: true,

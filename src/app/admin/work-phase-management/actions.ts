@@ -422,7 +422,6 @@ export async function applyOpenJobsPhaseTemplateSync(): Promise<OpenJobsPhaseTem
     await bumpMrpSyncVersion('jobsBom', 'work-phase-management:applyOpenJobsPhaseTemplateSync');
     revalidatePath('/admin/work-phase-management');
     revalidatePath('/admin/programmazione');
-    revalidatePath('/admin/production-console');
     revalidatePath('/admin/data-management');
     revalidatePath('/scan-job');
 

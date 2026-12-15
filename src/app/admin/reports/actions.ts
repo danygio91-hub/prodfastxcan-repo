@@ -359,7 +359,7 @@ export async function updateWorkPeriodsForPhase(jobId: string, phaseId: string, 
 
     revalidatePath(`/admin/reports/${jobId}`);
     revalidatePath('/admin/reports');
-    revalidatePath('/admin/production-console');
+    revalidatePath('/admin/programmazione');
     return { success: true, message: "Aggiornato." };
 }
 

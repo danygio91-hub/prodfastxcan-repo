@@ -343,7 +343,7 @@ export async function dissolveWorkGroup(groupId: string, forceComplete: boolean 
     });
 
     revalidatePath('/admin/work-group-management');
-    revalidatePath('/admin/production-console');
+    revalidatePath('/admin/programmazione');
     revalidatePath('/scan-job');
     
     await pulseOperatorsForJob([groupId, ...jobOrderIds]);
@@ -472,7 +472,7 @@ export async function removeSingleJobFromGroup(groupId: string, jobId: string): 
     });
 
     revalidatePath('/admin/work-group-management');
-    revalidatePath('/admin/production-console');
+    revalidatePath('/admin/programmazione');
     revalidatePath('/scan-job');
     
     await pulseOperatorsForJob([groupId, tid]);

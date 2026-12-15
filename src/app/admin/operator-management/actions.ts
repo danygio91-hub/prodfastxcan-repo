@@ -214,7 +214,7 @@ export async function setOperatorArchivedStatus(
       revalidatePath('/admin/operator-management');
       revalidatePath('/admin/reports');
       revalidatePath('/admin/privacy-management');
-      revalidatePath('/admin/production-console');
+      revalidatePath('/admin/programmazione');
       return {
         success: true,
         message: 'Operatore dismesso. Accesso bloccato e dati storici conservati integralmente.',
@@ -231,7 +231,7 @@ export async function setOperatorArchivedStatus(
     revalidatePath('/admin/operator-management');
     revalidatePath('/admin/reports');
     revalidatePath('/admin/privacy-management');
-    revalidatePath('/admin/production-console');
+    revalidatePath('/admin/programmazione');
     return { success: true, message: 'Operatore riattivato con successo.' };
   } catch (error: any) {
     console.error('Error updating operator archive status:', error);

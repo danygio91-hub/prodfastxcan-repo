@@ -722,7 +722,6 @@ export async function commitUnifiedArticlesImport(
         revalidatePath('/admin/article-management');
         revalidatePath('/admin/raw-material-management');
         revalidatePath('/admin/resource-planning');
-        revalidatePath('/admin/production-console');
         revalidatePath('/admin/programmazione');
         revalidatePath('/admin/data-management');
 

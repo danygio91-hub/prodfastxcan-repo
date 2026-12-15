@@ -320,7 +320,7 @@ export async function resolveProductionProblemReport(
         }
 
         revalidatePath('/admin/non-conformity-reports');
-        revalidatePath('/admin/production-console');
+        revalidatePath('/admin/programmazione');
         return {
             success: true,
             unlockedJob,
@@ -1049,7 +1049,6 @@ export async function createProductionJobFromNc(
         await bumpMrpSyncVersion('jobsBom', 'nc:createResolutionJob');
         revalidatePath('/admin/non-conformity-reports');
         revalidatePath('/admin/programmazione');
-        revalidatePath('/admin/production-console');
 
         return {
             success: true,

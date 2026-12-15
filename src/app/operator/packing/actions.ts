@@ -142,7 +142,7 @@ export async function createPackingList(
         });
 
         revalidatePath('/operator/packing');
-        revalidatePath('/admin/production-console');
+        revalidatePath('/admin/programmazione');
         revalidatePath('/admin/resource-planning');
         
         return { 
@@ -214,7 +214,7 @@ export async function cancelPackingList(packingListId: string): Promise<{ succes
         });
         
         revalidatePath('/operator/packing');
-        revalidatePath('/admin/production-console');
+        revalidatePath('/admin/programmazione');
         
         return { success: true, message: "Packing List annullata e stati ripristinati." };
     } catch (error: any) {

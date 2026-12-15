@@ -38,7 +38,7 @@ export async function updateGlobalSettings(settings: GlobalSettings, uid: string
     await bumpMrpSyncVersion(['stock', 'jobsBom'], 'settings:updateGlobalSettings');
     revalidatePath('/admin/settings/parameters');
     revalidatePath('/admin/raw-material-management');
-    revalidatePath('/admin/production-console');
+    revalidatePath('/admin/programmazione');
     revalidatePath('/', 'layout');
     return { success: true };
   } catch (error) {

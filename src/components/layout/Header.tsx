@@ -41,7 +41,6 @@ const adminNavItems = [
   { href: '/admin/material-import', label: 'Carico/Scarico da File', icon: Upload },
   { href: '/admin/batch-management', label: 'Gestione Lotti', icon: Package },
   { href: '/admin/article-management', label: 'Anagrafica Articoli', icon: ClipboardList },
-  { href: '/admin/production-console', label: 'Console Produzione', icon: Briefcase },
   // Feature Hiding: Moduli avanzati di pianificazione temporaneamente nascosti dalla UI
   // { href: '/admin/attendance-calendar', label: 'Calendario Presenze', icon: CalendarDays },
   // { href: '/admin/resource-planning', label: 'Pianificazione Risorse', icon: Activity },

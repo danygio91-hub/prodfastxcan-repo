@@ -58,8 +58,8 @@ import { DualModeScannerPanel } from '@/components/scanner/DualModeScannerPanel'
 import { parseJobOrderQr } from '@/lib/qr-scanner-utils';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Badge } from '@/components/ui/badge';
-import PauseReasonDialog, { PauseReason } from '@/components/production-console/PauseReasonDialog';
-import AttachmentViewerDialog from '@/components/production-console/AttachmentViewerDialog';
+import PauseReasonDialog, { PauseReason } from '@/components/shared/PauseReasonDialog';
+import AttachmentViewerDialog from '@/components/shared/AttachmentViewerDialog';
 
 function calculateTotalActiveTime(workPeriods: WorkPeriod[]): string {
   if (!workPeriods || !Array.isArray(workPeriods)) return "0s";

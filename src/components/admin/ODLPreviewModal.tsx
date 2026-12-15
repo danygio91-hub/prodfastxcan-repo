@@ -14,7 +14,7 @@ import { Eye, Printer } from 'lucide-react';
 import type { Article, Department, JobOrder, RawMaterial, WorkCycle, WorkPhaseTemplate } from '@/types';
 import type { ODLConfig } from '@/lib/odl-config';
 import type { GlobalSettings } from '@/lib/settings-types';
-import ODLPrintTemplate from '@/components/production-console/ODLPrintTemplate';
+import ODLPrintTemplate from '@/components/odl/ODLPrintTemplate';
 
 export interface OdlPreviewPayload {
   originalJob: JobOrder;

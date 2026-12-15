@@ -2020,7 +2020,7 @@ export async function applyCorruptedTimestampsRepair(): Promise<CorruptedTimesta
         });
 
         revalidatePath('/admin/reports');
-        revalidatePath('/admin/production-console');
+        revalidatePath('/admin/programmazione');
         revalidatePath('/admin/data-healing');
 
         return {

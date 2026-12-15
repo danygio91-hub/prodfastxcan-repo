@@ -4,7 +4,7 @@
 import React from 'react';
 import AdminAuthGuard from '@/components/AdminAuthGuard';
 import AppShell from '@/components/layout/AppShell';
-import { ListChecks, Briefcase, BarChart3, Settings, Building2, Boxes, ShieldAlert, Timer, Combine, ClipboardList, Warehouse, Package, Upload, Truck, CalendarDays, Bell, Activity, Calculator, FileSpreadsheet } from 'lucide-react';
+import { ListChecks, BarChart3, Settings, Building2, Boxes, ShieldAlert, Timer, Combine, ClipboardList, Warehouse, Package, Upload, Truck, CalendarDays, Bell, Activity, Calculator, FileSpreadsheet } from 'lucide-react';
 import DashboardItem from '@/components/dashboard/DashboardItem';
 import OperatorCommandCenter from '@/components/dashboard/OperatorCommandCenter';
 import { Button } from '@/components/ui/button';
@@ -19,7 +19,6 @@ const navItems = [
   { href: '/admin/material-import', label: 'Carico/Scarico da File', description: 'Importa massivamente carichi o scarichi di materiale da un file Excel.', icon: Upload },
   { href: '/admin/batch-management', label: 'Gestione Lotti', description: 'Visualizza e gestisci i lotti delle materie prime.', icon: Package },
   { href: '/admin/article-management', label: 'Anagrafica Articoli', description: 'Crea e gestisci la distinta base degli articoli.', icon: ClipboardList },
-  { href: '/admin/production-console', label: 'Console Produzione', description: 'Monitora le commesse in produzione.', icon: Briefcase },
   // Feature Hiding: Moduli avanzati di pianificazione temporaneamente nascosti dalla UI
   // { href: '/admin/attendance-calendar', label: 'Calendario Presenze', description: 'Gestisci ferie, permessi, mutua e fermi macchina.', icon: CalendarDays },
   // { href: '/admin/resource-planning', label: 'Foglio Pianificazione Risorse', description: 'Bilancia la capacità dei reparti e gestisci i prestiti operatori.', icon: Activity },

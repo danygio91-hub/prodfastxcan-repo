@@ -725,7 +725,6 @@ export async function startJobProduction(
 
         revalidatePath('/admin/data-management');
         revalidatePath('/admin/programmazione');
-        revalidatePath('/admin/production-console');
 
         return {
             success: true,
@@ -828,7 +827,6 @@ export async function updateJobExecutionStatus(
             await bumpMrpSyncVersion('jobsBom', 'programmazione:updateJobExecutionStatus:Pianificata');
             revalidatePath('/admin/data-management');
             revalidatePath('/admin/programmazione');
-            revalidatePath('/admin/production-console');
             return {
                 success: true,
                 message: `Commessa ${job.ordinePF || jobId} riportata in pianificazione.`,
@@ -896,7 +894,6 @@ export async function updateJobExecutionStatus(
                 await bumpMrpSyncVersion('jobsBom', 'programmazione:updateJobExecutionStatus:InProduzione');
                 revalidatePath('/admin/data-management');
                 revalidatePath('/admin/programmazione');
-                revalidatePath('/admin/production-console');
                 return {
                     success: true,
                     message: `Commessa ${job.ordinePF || jobId} riaperta in produzione.`,
@@ -956,7 +953,6 @@ export async function updateJobExecutionStatus(
             await batch.commit();
             await bumpMrpSyncVersion('jobsBom', 'programmazione:updateJobExecutionStatus:Completato');
             revalidatePath('/admin/programmazione');
-            revalidatePath('/admin/production-console');
             return {
                 success: true,
                 message: `Commessa ${job.ordinePF || jobId} completata con successo.`,
@@ -1021,7 +1017,6 @@ export async function updateJobExecutionStatus(
             await batch.commit();
             await bumpMrpSyncVersion('jobsBom', 'programmazione:updateJobExecutionStatus:Spedito');
             revalidatePath('/admin/programmazione');
-            revalidatePath('/admin/production-console');
             revalidatePath('/operator/packing');
             return {
                 success: true,
@@ -1647,7 +1642,6 @@ export async function saveManualMultiJobOrders(items: {
 
         revalidatePath('/admin/data-management');
         revalidatePath('/admin/programmazione');
-        revalidatePath('/admin/production-console');
 
         return {
             success: true,
@@ -1768,7 +1762,6 @@ export async function bulkShipJobs(
 
         await bumpMrpSyncVersion('jobsBom', 'programmazione:bulkShipJobs');
         revalidatePath('/admin/programmazione');
-        revalidatePath('/admin/production-console');
         revalidatePath('/operator/packing');
         return {
             success: true,
@@ -1905,7 +1898,6 @@ export async function bulkStartProductionAndPrint(
 
         revalidatePath('/admin/data-management');
         revalidatePath('/admin/programmazione');
-        revalidatePath('/admin/production-console');
 
         const nextOdl = await getNextOdlNumber().catch(() => undefined);
 
@@ -2037,7 +2029,6 @@ export async function bulkStartProduction(
 
         revalidatePath('/admin/data-management');
         revalidatePath('/admin/programmazione');
-        revalidatePath('/admin/production-console');
 
         const nextOdl = await getNextOdlNumber().catch(() => undefined);
 
@@ -2977,7 +2968,6 @@ export async function deleteJobOrder(
 
         revalidatePath('/admin/data-management');
         revalidatePath('/admin/programmazione');
-        revalidatePath('/admin/production-console');
 
         return {
             success: true,
@@ -3048,7 +3038,6 @@ export async function bulkDeleteJobOrders(
         await bumpMrpSyncVersion('jobsBom', 'programmazione:bulkDeleteJobOrders');
         revalidatePath('/admin/data-management');
         revalidatePath('/admin/programmazione');
-        revalidatePath('/admin/production-console');
 
         let msg = `${eligibleIds.length} commesse eliminate definitivamente.`;
         if (skippedNonPlanned.length > 0) {
@@ -3497,7 +3486,6 @@ export async function splitJobOrder(
             await bumpMrpSyncVersion('jobsBom', 'programmazione:splitJobOrder');
             revalidatePath('/admin/data-management');
             revalidatePath('/admin/programmazione');
-            revalidatePath('/admin/production-console');
         }
 
         return txResult;
@@ -4220,7 +4208,6 @@ export async function resyncJobsBomFromCatalog(
                 bumpMrpSyncVersion('jobsBom', 'programmazione:resyncJobsBomFromCatalog'),
             ]);
             revalidatePath('/admin/programmazione');
-            revalidatePath('/admin/production-console');
             revalidatePath('/admin/data-management');
         }
 
