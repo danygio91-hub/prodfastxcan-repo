@@ -171,7 +171,18 @@ import { QuickArticleEditDrawer } from '@/components/mrp/QuickArticleEditDrawer'
 import { WeeklyCapacityDrawer } from '@/components/admin/WeeklyCapacityDrawer';
 import { WorkloadReportDrawer } from '@/components/admin/WorkloadReportDrawer';
 import JobQuickDetailDialog from '@/components/programmazione/JobQuickDetailDialog';
-import { isJobLive } from '@/lib/job-quick-detail-utils';
+import JobTimeReportDialog from '@/components/programmazione/JobTimeReportDialog';
+import {
+  INITIAL_QUICK_DETAIL_NAV_STATE,
+  closeQuickDetailModal,
+  closeSubModalAndRestoreQuickDetail,
+  isJobLive,
+  openQuickDetailModal,
+  openSubModalFromQuickDetail,
+  openSubModalFromTable,
+  remapQuickDetailNavigationJobId,
+  type QuickDetailNavigationState,
+} from '@/lib/job-quick-detail-utils';
 import type { CompanyClosure } from '@/lib/company-calendar-utils';
 import { MagProgrammingHeader, type MagWeeklyCapacitySummary } from '@/components/admin/MagProgrammingHeader';
 import { useAuth } from '@/components/auth/AuthProvider';
@@ -2424,15 +2435,29 @@ export default function ProgrammazioneClientPage({
   const [isEditStandardModalOpen, setIsEditStandardModalOpen] = useState(false);
   const [jobToEdit, setJobToEdit] = useState<JobOrder | null>(null);
 
-  // FASE 142-B: Scheda Rapida Commessa (0 letture Firestore extra all'apertura)
-  const [quickDetailJobId, setQuickDetailJobId] = useState<string | null>(null);
+  // FASE 142-B & 142-C: Scheda Rapida Commessa + stack di ritorno automatico (senza doppi Dialog sovrapposti)
+  const [quickDetailNav, setQuickDetailNav] = useState<QuickDetailNavigationState>(
+    INITIAL_QUICK_DETAIL_NAV_STATE
+  );
+
   const handleOpenQuickDetail = useCallback((job: JobOrder) => {
-    setQuickDetailJobId(job.id);
+    setQuickDetailNav((prev) => openQuickDetailModal(prev, job.id));
   }, []);
 
   const handleOpenEditModal = useCallback((job: JobOrder) => {
+    setQuickDetailNav((prev) => openSubModalFromTable(prev, 'edit', job.id));
     setJobToEdit(job);
     setIsEditStandardModalOpen(true);
+  }, []);
+
+  const handleOpenEditFromQuickDetail = useCallback((job: JobOrder) => {
+    setQuickDetailNav((prev) => openSubModalFromQuickDetail(prev, 'edit', job.id));
+    setJobToEdit(job);
+    setIsEditStandardModalOpen(true);
+  }, []);
+
+  const handleOpenTimeReportFromQuickDetail = useCallback((job: JobOrder) => {
+    setQuickDetailNav((prev) => openSubModalFromQuickDetail(prev, 'time-report', job.id));
   }, []);
 
   // FASE 85 & FASE 135: Scudo anti-effetto elastico / anti-race basato su updatedAt e fetchSeqRef
@@ -2515,6 +2540,7 @@ export default function ProgrammazioneClientPage({
         setSelectedJobIds((prev) =>
           prev.includes(oldId) ? prev.map((id) => (id === oldId ? updatedJob.id : id)) : prev
         );
+        setQuickDetailNav((prev) => remapQuickDetailNavigationJobId(prev, oldId, updatedJob.id));
       }
 
       if (meta?.phase !== 'optimistic') {
@@ -6906,12 +6932,14 @@ export default function ProgrammazioneClientPage({
 
   const handlePreviewODL = useCallback(async (job: JobOrder) => {
     if (previewingJobId) return;
+    setQuickDetailNav((prev) => openSubModalFromTable(prev, 'odl-preview', job.id));
     setPreviewingJobId(job.id);
     try {
       const payload = await buildOdlPreviewData(job);
       setOdlPreviewData(payload);
     } catch (error: any) {
       console.error("Errore caricamento anteprima ODL:", error);
+      setQuickDetailNav((prev) => closeSubModalAndRestoreQuickDetail(prev));
       toast({
         variant: "destructive",
         title: `Errore Anteprima ODL ${job.ordinePF}`,
@@ -6922,8 +6950,34 @@ export default function ProgrammazioneClientPage({
     }
   }, [previewingJobId, buildOdlPreviewData, toast]);
 
+  const handlePreviewOdlFromQuickDetail = useCallback(async (job: JobOrder) => {
+    if (previewingJobId) return;
+    setQuickDetailNav((prev) => openSubModalFromQuickDetail(prev, 'odl-preview', job.id));
+    setPreviewingJobId(job.id);
+    try {
+      const payload = await buildOdlPreviewData(job);
+      setOdlPreviewData(payload);
+    } catch (error: any) {
+      console.error("Errore caricamento anteprima ODL:", error);
+      setQuickDetailNav((prev) => closeSubModalAndRestoreQuickDetail(prev));
+      toast({
+        variant: "destructive",
+        title: `Errore Anteprima ODL ${job.ordinePF}`,
+        description: error?.message || "Impossibile preparare l'anteprima in sola lettura.",
+      });
+    } finally {
+      setPreviewingJobId(null);
+    }
+  }, [previewingJobId, buildOdlPreviewData, toast]);
+
+  const handleCloseOdlPreview = useCallback(() => {
+    setOdlPreviewData(null);
+    setQuickDetailNav((prev) => closeSubModalAndRestoreQuickDetail(prev));
+  }, []);
+
   const handleConfirmPrintFromPreview = useCallback((originalJob: JobOrder) => {
     setOdlPreviewData(null);
+    setQuickDetailNav((prev) => closeSubModalAndRestoreQuickDetail(prev));
     setTimeout(() => {
       void handleTogglePrintODL(originalJob);
     }, 0);
@@ -9231,13 +9285,14 @@ export default function ProgrammazioneClientPage({
         </div>
 
         {/* =========================================================================
-            5. MODALE MODIFICA COMMESSA COMPLETA (FASE 17)
+            5. MODALE MODIFICA COMMESSA COMPLETA (FASE 17 & FASE 142-C)
         ========================================================================== */}
         <EditStandardJobModal
           isOpen={isEditStandardModalOpen}
           onClose={() => {
             setIsEditStandardModalOpen(false);
             setJobToEdit(null);
+            setQuickDetailNav((prev) => closeSubModalAndRestoreQuickDetail(prev));
           }}
           job={jobToEdit}
           workCycles={workCycles}
@@ -9247,48 +9302,84 @@ export default function ProgrammazioneClientPage({
         />
 
         {/* =========================================================================
-            5-BIS. SCHEDA RAPIDA COMMESSA IN SOVRAIMPRESSIONE (FASE 142-B)
+            5-BIS. SCHEDA RAPIDA COMMESSA & REPORT TEMPI IN SOVRAIMPRESSIONE (FASE 142-B / 142-C)
         ========================================================================== */}
         {(() => {
-          const quickDetailJob = quickDetailJobId
-            ? jobs.find((j) => j.id === quickDetailJobId) || null
+          const quickDetailJob = quickDetailNav.quickDetailJobId
+            ? jobs.find((j) => j.id === quickDetailNav.quickDetailJobId) || null
             : null;
           const quickDetailArt = quickDetailJob ? getArticleForJob(quickDetailJob) || null : null;
           const quickDetailMrp = quickDetailJob ? getJobMRPStatus(quickDetailJob) : null;
+
+          const timeReportJob =
+            quickDetailNav.activeSubModal === 'time-report' && quickDetailNav.activeSubModalJobId
+              ? jobs.find((j) => j.id === quickDetailNav.activeSubModalJobId) || null
+              : null;
+
+          const patchJobInMemory = (
+            jobId: string,
+            patch: Partial<JobOrder>,
+            serverUpdatedAt?: string
+          ) => {
+            const prevJob = jobsRef.current.find((j) => j.id === jobId);
+            mutateJobs(
+              (currentJobs) =>
+                currentJobs.map((j) => (j.id === jobId ? { ...j, ...patch } : j)),
+              {
+                revalidate: false,
+                patchedJobId: jobId,
+                patch,
+                prevJob,
+                serverUpdatedAt,
+              }
+            );
+            acknowledgeLocalMutation('jobsBom', 'local:quickDetailPatch');
+          };
+
           return (
-            <JobQuickDetailDialog
-              open={Boolean(quickDetailJob)}
-              onOpenChange={(isOpen) => {
-                if (!isOpen) setQuickDetailJobId(null);
-              }}
-              job={quickDetailJob}
-              article={quickDetailArt}
-              mrpSummary={quickDetailMrp}
-              materialsMap={materialsCacheRef.current}
-              poMap={poCacheRef.current}
-              mrpTimelines={mrpTimelines}
-              withdrawalIndex={withdrawalIndex}
-              activeSessions={activeSessions}
-              phaseTemplates={phaseTemplates}
-              globalSettings={globalSettingsRef.current || globalSettings}
-              onJobPatched={(jobId, patch, serverUpdatedAt) => {
-                const prevJob = jobsRef.current.find((j) => j.id === jobId);
-                mutateJobs(
-                  (currentJobs) =>
-                    currentJobs.map((j) => (j.id === jobId ? { ...j, ...patch } : j)),
-                  {
-                    revalidate: false,
-                    patchedJobId: jobId,
-                    patch,
-                    prevJob,
-                    serverUpdatedAt,
+            <>
+              <JobQuickDetailDialog
+                open={Boolean(quickDetailJob)}
+                onOpenChange={(isOpen) => {
+                  if (!isOpen) {
+                    setQuickDetailNav((prev) => closeQuickDetailModal(prev));
                   }
-                );
-                acknowledgeLocalMutation('jobsBom', 'local:quickDetailPatch');
-              }}
-              onPreviewODL={handlePreviewODL}
-              onOpenEditModal={handleOpenEditModal}
-            />
+                }}
+                job={quickDetailJob}
+                article={quickDetailArt}
+                mrpSummary={quickDetailMrp}
+                materialsMap={materialsCacheRef.current}
+                poMap={poCacheRef.current}
+                mrpTimelines={mrpTimelines}
+                withdrawalIndex={withdrawalIndex}
+                activeSessions={activeSessions}
+                phaseTemplates={phaseTemplates}
+                globalSettings={globalSettingsRef.current || globalSettings}
+                onJobPatched={patchJobInMemory}
+                onOpenTimeReport={handleOpenTimeReportFromQuickDetail}
+                onPreviewODL={handlePreviewOdlFromQuickDetail}
+                onOpenEditModal={handleOpenEditFromQuickDetail}
+              />
+
+              <JobTimeReportDialog
+                open={Boolean(timeReportJob)}
+                onClose={() => {
+                  setQuickDetailNav((prev) => closeSubModalAndRestoreQuickDetail(prev));
+                }}
+                job={timeReportJob}
+                showBackToQuickDetail={Boolean(quickDetailNav.returnToQuickDetailJobId)}
+                onPhasesUpdated={(jobId, updatedPhases, serverUpdatedAt) => {
+                  patchJobInMemory(
+                    jobId,
+                    {
+                      phases: updatedPhases,
+                      ...(serverUpdatedAt ? { updatedAt: serverUpdatedAt as any } : {}),
+                    },
+                    serverUpdatedAt
+                  );
+                }}
+              />
+            </>
           );
         })()}
 
@@ -9425,7 +9516,7 @@ export default function ProgrammazioneClientPage({
         ========================================================================== */}
         <ODLPreviewModal
           open={!!odlPreviewData}
-          onClose={() => setOdlPreviewData(null)}
+          onClose={handleCloseOdlPreview}
           previewData={odlPreviewData}
           odlConfig={odlConfig}
           qrRule={qrRule}

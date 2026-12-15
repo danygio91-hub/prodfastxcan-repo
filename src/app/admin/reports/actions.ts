@@ -15,7 +15,9 @@ import {
   getRomeMonthBounds,
   getRomeWeekBounds,
   parseRobustDate,
+  serializeForClient,
 } from '@/lib/utils';
+import { bumpMrpSyncVersion } from '@/lib/mrp-sync';
 import {
   normalizePhasesForFirestore,
   toFirestoreTimestampOrNull,
@@ -288,7 +290,17 @@ export async function getJobDetailReport(jobId: string) {
     return { ...jobDetail, phases: phasesWithDetails.map(p => ({ ...p.phase, timeElapsed: formatDuration(p.timeMs), operators: [...new Set((p.phase.workPeriods || []).map(wp => opMap.get(wp.operatorId) || 'Sconosciuto'))].join(', ') })), totalTimeElapsed: formatDuration(totalMs), operatorsMap: Object.fromEntries(opMap) };
 }
 
-export async function updateWorkPeriodsForPhase(jobId: string, phaseId: string, updatedPeriods: WorkPeriod[], uid: string) {
+export async function updateWorkPeriodsForPhase(
+    jobId: string,
+    phaseId: string,
+    updatedPeriods: WorkPeriod[],
+    uid?: string | null
+): Promise<{
+    success: boolean;
+    message: string;
+    updatedPhases?: JobPhase[];
+    updatedAt?: string;
+}> {
     await ensureAdmin(uid);
     const decodedId = decodeURIComponent(jobId);
 
@@ -314,6 +326,8 @@ export async function updateWorkPeriodsForPhase(jobId: string, phaseId: string, 
     }
 
     let articleCodeToUpdate = '';
+    let savedPhases: JobPhase[] | null = null;
+    const savedAtIso = new Date().toISOString();
     const isGroup = decodedId.startsWith('group-');
 
     await adminDb.runTransaction(async (t) => {
@@ -339,6 +353,7 @@ export async function updateWorkPeriodsForPhase(jobId: string, phaseId: string, 
             workPeriods: normalizedPeriods,
         };
         const cleanPhases = normalizePhasesForFirestore(phs);
+        savedPhases = cleanPhases;
 
         t.update(jobRef, {
             phases: cleanPhases,
@@ -357,10 +372,17 @@ export async function updateWorkPeriodsForPhase(jobId: string, phaseId: string, 
         await updateArticleHistoricalTimes(articleCodeToUpdate).catch(console.error);
     }
 
+    await bumpMrpSyncVersion('jobsBom', 'reports:updateWorkPeriodsForPhase').catch(() => {});
     revalidatePath(`/admin/reports/${jobId}`);
+    revalidatePath(`/admin/reports/${encodeURIComponent(jobId)}`);
     revalidatePath('/admin/reports');
     revalidatePath('/admin/programmazione');
-    return { success: true, message: "Aggiornato." };
+    return {
+        success: true,
+        message: "Aggiornato.",
+        ...(savedPhases ? { updatedPhases: serializeForClient(savedPhases) } : {}),
+        updatedAt: savedAtIso,
+    };
 }
 
 export type EnrichedMaterialWithdrawal = MaterialWithdrawal & { materialType?: RawMaterialType; materialUnitOfMeasure?: string; };

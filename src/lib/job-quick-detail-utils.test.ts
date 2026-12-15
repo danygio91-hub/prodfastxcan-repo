@@ -1,12 +1,20 @@
 import { describe, it, expect } from 'vitest';
 import type { JobPhase } from '@/types';
 import {
+  INITIAL_QUICK_DETAIL_NAV_STATE,
   checkPhaseReopenEligibility,
+  closeQuickDetailModal,
+  closeSubModalAndRestoreQuickDetail,
   computeJobStatusAfterPhaseReopen,
   computePhaseQuickSummary,
   computeWorkPeriodDurationMs,
+  formatDurationHmsSafe,
   formatQuickDurationMs,
   isJobLive,
+  openQuickDetailModal,
+  openSubModalFromQuickDetail,
+  openSubModalFromTable,
+  remapQuickDetailNavigationJobId,
 } from './job-quick-detail-utils';
 
 function makePhase(overrides: Partial<JobPhase> = {}): JobPhase {
@@ -258,6 +266,68 @@ describe('job-quick-detail-utils', () => {
       expect(
         checkPhaseReopenEligibility({ status: 'CHIUSO' }, { status: 'completed' }).allowed
       ).toBe(true);
+    });
+  });
+
+  describe('FASE 142-C: Mini-macchina a stati ritorno Scheda Rapida Commessa', () => {
+    it('apertura Modifica o Anteprima ODL da tabella -> returnToQuickDetailJobId resta null e alla chiusura torna alla tabella', () => {
+      let state = openSubModalFromTable(INITIAL_QUICK_DETAIL_NAV_STATE, 'edit', 'job-100');
+      expect(state.quickDetailJobId).toBeNull();
+      expect(state.returnToQuickDetailJobId).toBeNull();
+      expect(state.activeSubModal).toBe('edit');
+      expect(state.activeSubModalJobId).toBe('job-100');
+
+      state = closeSubModalAndRestoreQuickDetail(state);
+      expect(state).toEqual(INITIAL_QUICK_DETAIL_NAV_STATE);
+
+      let previewState = openSubModalFromTable(INITIAL_QUICK_DETAIL_NAV_STATE, 'odl-preview', 'job-200');
+      expect(previewState.returnToQuickDetailJobId).toBeNull();
+      previewState = closeSubModalAndRestoreQuickDetail(previewState);
+      expect(previewState.quickDetailJobId).toBeNull();
+    });
+
+    it('apertura Report Tempi / Modifica / Anteprima ODL da Scheda Commessa -> chiude temporaneamente la Scheda e la riapre alla chiusura (Salva o Annulla)', () => {
+      // 1. Apre Scheda Commessa
+      let state = openQuickDetailModal(INITIAL_QUICK_DETAIL_NAV_STATE, 'job-964');
+      expect(state.quickDetailJobId).toBe('job-964');
+      expect(state.returnToQuickDetailJobId).toBeNull();
+
+      // 2. Apre Report Tempi dalla Scheda -> nessun doppio dialog sovrapposto
+      state = openSubModalFromQuickDetail(state, 'time-report', 'job-964');
+      expect(state.quickDetailJobId).toBeNull();
+      expect(state.returnToQuickDetailJobId).toBe('job-964');
+      expect(state.activeSubModal).toBe('time-report');
+
+      // 3. Chiude Report Tempi (Torna alla Scheda / X / ESC) -> riapre Scheda Commessa e azzera returnToQuickDetailJobId
+      state = closeSubModalAndRestoreQuickDetail(state);
+      expect(state.quickDetailJobId).toBe('job-964');
+      expect(state.returnToQuickDetailJobId).toBeNull();
+      expect(state.activeSubModal).toBeNull();
+
+      // 4. Apre Modifica dalla Scheda, rinomina jobId durante salvataggio, poi chiude -> rientra sul nuovo jobId!
+      state = openSubModalFromQuickDetail(state, 'edit', 'job-964');
+      state = remapQuickDetailNavigationJobId(state, 'job-964', 'job-964-renamed');
+      expect(state.returnToQuickDetailJobId).toBe('job-964-renamed');
+      state = closeSubModalAndRestoreQuickDetail(state);
+      expect(state.quickDetailJobId).toBe('job-964-renamed');
+      expect(state.returnToQuickDetailJobId).toBeNull();
+
+      // 5. Apre Anteprima ODL dalla Scheda e poi chiude -> rientra sulla Scheda
+      state = openSubModalFromQuickDetail(state, 'odl-preview', 'job-964-renamed');
+      expect(state.quickDetailJobId).toBeNull();
+      state = closeSubModalAndRestoreQuickDetail(state);
+      expect(state.quickDetailJobId).toBe('job-964-renamed');
+
+      // 6. Chiusura finale della Scheda
+      state = closeQuickDetailModal(state);
+      expect(state.quickDetailJobId).toBeNull();
+    });
+
+    it('formatDurationHmsSafe formatta HH:mm:ss senza mai produrre NaN', () => {
+      expect(formatDurationHmsSafe(0)).toBe('00:00:00');
+      expect(formatDurationHmsSafe(NaN)).toBe('00:00:00');
+      expect(formatDurationHmsSafe(-5000)).toBe('00:00:00');
+      expect(formatDurationHmsSafe(3_661_000)).toBe('01:01:01');
     });
   });
 });

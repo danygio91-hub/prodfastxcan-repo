@@ -127,6 +127,7 @@ export interface JobQuickDetailDialogProps {
     patch: Partial<JobOrder>,
     serverUpdatedAt?: string
   ) => void;
+  onOpenTimeReport?: (job: JobOrder) => void;
   onPreviewODL?: (job: JobOrder) => void;
   onOpenEditModal?: (job: JobOrder) => void;
 }
@@ -258,6 +259,7 @@ export function JobQuickDetailDialog({
   globalSettings = null,
   operators: operatorsProp,
   onJobPatched,
+  onOpenTimeReport,
   onPreviewODL,
   onOpenEditModal,
 }: JobQuickDetailDialogProps) {
@@ -806,17 +808,18 @@ export function JobQuickDetailDialog({
 
               {/* AZIONI RAPIDE TESTATA */}
               <div className="flex flex-wrap items-center gap-2">
-                <Button asChild size="sm" variant="default" className="h-8 text-xs gap-1.5">
-                  <Link
-                    href={`/admin/reports/${encodeURIComponent(job.id)}`}
-                    target="_blank"
-                    rel="noopener noreferrer"
+                {onOpenTimeReport && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="default"
+                    className="h-8 text-xs gap-1.5"
+                    onClick={() => onOpenTimeReport(job)}
                   >
                     <BarChart3 className="h-3.5 w-3.5" />
-                    Apri Report Tempi
-                    <ExternalLink className="h-3 w-3 opacity-80" />
-                  </Link>
-                </Button>
+                    Report Tempi
+                  </Button>
+                )}
                 {onPreviewODL && (
                   <Button
                     type="button"
@@ -835,10 +838,7 @@ export function JobQuickDetailDialog({
                     size="sm"
                     variant="outline"
                     className="h-8 text-xs gap-1.5"
-                    onClick={() => {
-                      onOpenChange(false);
-                      onOpenEditModal(job);
-                    }}
+                    onClick={() => onOpenEditModal(job)}
                   >
                     <Pencil className="h-3.5 w-3.5" />
                     Modifica

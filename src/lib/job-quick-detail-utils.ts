@@ -319,3 +319,129 @@ export function computeJobStatusAfterPhaseReopen(
   return 'IN_PRODUZIONE';
 }
 
+/**
+ * FASE 142-C: Formatta millisecondi in formato `HH:mm:ss` senza produrre mai `NaN`.
+ */
+export function formatDurationHmsSafe(rawMs: number | null | undefined): string {
+  const safeMs = typeof rawMs === 'number' && Number.isFinite(rawMs) && rawMs > 0 ? rawMs : 0;
+  const totalSeconds = Math.floor(safeMs / 1000);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+}
+
+export type QuickDetailSubModalKind = 'edit' | 'time-report' | 'odl-preview';
+
+export interface QuickDetailNavigationState {
+  quickDetailJobId: string | null;
+  returnToQuickDetailJobId: string | null;
+  activeSubModal: QuickDetailSubModalKind | null;
+  activeSubModalJobId: string | null;
+}
+
+export const INITIAL_QUICK_DETAIL_NAV_STATE: QuickDetailNavigationState = {
+  quickDetailJobId: null,
+  returnToQuickDetailJobId: null,
+  activeSubModal: null,
+  activeSubModalJobId: null,
+};
+
+/**
+ * Apre la Scheda Rapida Commessa direttamente dalla tabella.
+ */
+export function openQuickDetailModal(
+  _state: QuickDetailNavigationState,
+  jobId: string
+): QuickDetailNavigationState {
+  return {
+    quickDetailJobId: jobId,
+    returnToQuickDetailJobId: null,
+    activeSubModal: null,
+    activeSubModalJobId: null,
+  };
+}
+
+/**
+ * Chiude la Scheda Rapida Commessa senza alcun sub-modale attivo.
+ */
+export function closeQuickDetailModal(
+  state: QuickDetailNavigationState
+): QuickDetailNavigationState {
+  return {
+    ...state,
+    quickDetailJobId: null,
+  };
+}
+
+/**
+ * Apre Modifica Commessa o Anteprima ODL direttamente dalla riga tabella:
+ * `returnToQuickDetailJobId` resta `null`, così alla chiusura si torna alla tabella.
+ */
+export function openSubModalFromTable(
+  _state: QuickDetailNavigationState,
+  kind: QuickDetailSubModalKind,
+  jobId: string
+): QuickDetailNavigationState {
+  return {
+    quickDetailJobId: null,
+    returnToQuickDetailJobId: null,
+    activeSubModal: kind,
+    activeSubModalJobId: jobId,
+  };
+}
+
+/**
+ * Apre Report Tempi / Modifica Commessa / Anteprima ODL partendo dalla Scheda Commessa:
+ * chiude temporaneamente la Scheda Commessa (evitando doppi Radix Dialog sovrapposti)
+ * e registra `returnToQuickDetailJobId` per il rientro automatico alla chiusura.
+ */
+export function openSubModalFromQuickDetail(
+  _state: QuickDetailNavigationState,
+  kind: QuickDetailSubModalKind,
+  jobId: string
+): QuickDetailNavigationState {
+  return {
+    quickDetailJobId: null,
+    returnToQuickDetailJobId: jobId,
+    activeSubModal: kind,
+    activeSubModalJobId: jobId,
+  };
+}
+
+/**
+ * Chiude il sub-modale attivo (su Salva, Annulla, Torna alla Scheda, X o ESC):
+ * se proveniva dalla Scheda Commessa, la riapre automaticamente sul medesimo jobId;
+ * se proveniva dalla tabella, torna semplicemente alla tabella.
+ */
+export function closeSubModalAndRestoreQuickDetail(
+  state: QuickDetailNavigationState
+): QuickDetailNavigationState {
+  return {
+    quickDetailJobId: state.returnToQuickDetailJobId,
+    returnToQuickDetailJobId: null,
+    activeSubModal: null,
+    activeSubModalJobId: null,
+  };
+}
+
+/**
+ * Se un'operazione di Modifica Commessa rinomina il Document ID della commessa,
+ * mantiene allineati tutti i puntatori dello stack di navigazione.
+ */
+export function remapQuickDetailNavigationJobId(
+  state: QuickDetailNavigationState,
+  oldJobId: string,
+  newJobId: string
+): QuickDetailNavigationState {
+  if (!oldJobId || !newJobId || oldJobId === newJobId) return state;
+  return {
+    quickDetailJobId: state.quickDetailJobId === oldJobId ? newJobId : state.quickDetailJobId,
+    returnToQuickDetailJobId:
+      state.returnToQuickDetailJobId === oldJobId ? newJobId : state.returnToQuickDetailJobId,
+    activeSubModal: state.activeSubModal,
+    activeSubModalJobId:
+      state.activeSubModalJobId === oldJobId ? newJobId : state.activeSubModalJobId,
+  };
+}
+
