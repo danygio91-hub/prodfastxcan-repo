@@ -750,55 +750,59 @@ export function evaluateLotsForInventorySession<
   const sessionOpenedMs = session.openedAt ? (parseRobustDate(session.openedAt)?.getTime() ?? null) : null;
   const sessionClosedMs = session.closedAt ? (parseRobustDate(session.closedAt)?.getTime() ?? null) : null;
 
-  const allActiveLots: EvaluatedSessionLotItem<TRecord>[] = baseLots.map((lot) => {
-    const idKey = `${lot.materialId}::${lot.normLotto}`;
-    const codeKey = `${String(lot.materialCode || '').trim().toUpperCase()}::${lot.normLotto}`;
-    const latestRec =
-      latestSessionRecordByMatIdKey.get(idKey) ||
-      latestSessionRecordByMatCodeKey.get(codeKey) ||
-      null;
+  const allActiveLots: EvaluatedSessionLotItem<TRecord>[] = baseLots
+    .map((lot) => {
+      const idKey = `${lot.materialId}::${lot.normLotto}`;
+      const codeKey = `${String(lot.materialCode || '').trim().toUpperCase()}::${lot.normLotto}`;
+      const latestRec =
+        latestSessionRecordByMatIdKey.get(idKey) ||
+        latestSessionRecordByMatCodeKey.get(codeKey) ||
+        null;
 
-    const lotDateMs = lot.lotLoadDate ? (parseRobustDate(lot.lotLoadDate)?.getTime() ?? null) : null;
-    const lotYear = lot.lotLoadYear || (lotDateMs ? new Date(lotDateMs).getFullYear() : 2025);
+      const lotDateMs = lot.lotLoadDate ? (parseRobustDate(lot.lotLoadDate)?.getTime() ?? null) : null;
+      const lotYear = lot.lotLoadYear || (lotDateMs ? new Date(lotDateMs).getFullYear() : 2025);
 
-    let lotTemporalStatus: LotTemporalStatus = 'PRE_EXISTING';
+      let lotTemporalStatus: LotTemporalStatus = 'PRE_EXISTING';
 
-    const normalizedSessionStatus = String(session.status ?? '').trim().toUpperCase();
-    if (normalizedSessionStatus === 'CLOSED') {
-      const isAfterSessionYear = lotYear > session.year;
-      const isAfterClosedTimestamp =
-        lotDateMs !== null && sessionClosedMs !== null && lotDateMs > sessionClosedMs;
-      if (isAfterSessionYear || isAfterClosedTimestamp) {
-        lotTemporalStatus = 'POST_SESSION_CLOSED';
+      const normalizedSessionStatus = String(session.status ?? '').trim().toUpperCase();
+      if (normalizedSessionStatus === 'CLOSED') {
+        const isAfterSessionYear = lotYear > session.year;
+        const isAfterClosedTimestamp =
+          lotDateMs !== null && sessionClosedMs !== null && lotDateMs > sessionClosedMs;
+        if (isAfterSessionYear || isAfterClosedTimestamp) {
+          lotTemporalStatus = 'POST_SESSION_CLOSED';
+        }
+      } else {
+        // Open session
+        const isAfterOpenedTimestamp =
+          !session.isVirtual &&
+          lotDateMs !== null &&
+          sessionOpenedMs !== null &&
+          lotDateMs > sessionOpenedMs;
+        const isAfterSessionYear = lotYear > session.year;
+        if (isAfterOpenedTimestamp || isAfterSessionYear) {
+          lotTemporalStatus = 'POST_SESSION_OPENED';
+        }
       }
-    } else {
-      // Open session
-      const isAfterOpenedTimestamp =
-        !session.isVirtual &&
-        lotDateMs !== null &&
-        sessionOpenedMs !== null &&
-        lotDateMs > sessionOpenedMs;
-      const isAfterSessionYear = lotYear > session.year;
-      if (isAfterOpenedTimestamp || isAfterSessionYear) {
-        lotTemporalStatus = 'POST_SESSION_OPENED';
+
+      let scanStatus: LotSessionScanStatus = 'UNSCANNED';
+      if (latestRec) {
+        scanStatus = latestRec.status === 'approved' ? 'SCANNED_APPROVED' : 'SCANNED_PENDING';
+      } else if (lotTemporalStatus === 'POST_SESSION_CLOSED') {
+        // Lot was loaded AFTER this closed inventory session ended -> NOT a ghost of that session!
+        scanStatus = 'POST_INVENTORY';
       }
-    }
 
-    let scanStatus: LotSessionScanStatus = 'UNSCANNED';
-    if (latestRec) {
-      scanStatus = latestRec.status === 'approved' ? 'SCANNED_APPROVED' : 'SCANNED_PENDING';
-    } else if (lotTemporalStatus === 'POST_SESSION_CLOSED') {
-      // Lot was loaded AFTER this closed inventory session ended -> NOT a ghost of that session!
-      scanStatus = 'POST_INVENTORY';
-    }
-
-    return {
-      ...lot,
-      scanStatus,
-      lotTemporalStatus,
-      latestRecord: latestRec,
-    };
-  });
+      return {
+        ...lot,
+        scanStatus,
+        lotTemporalStatus,
+        latestRecord: latestRec,
+      };
+    })
+    // Isolamento per campagna: esclude lotti a giacenza 0 presenti solo in rilevazioni di campagne precedenti,
+    // mantenendo tutti i lotti con giacenza positiva (> 0.001) e quelli a giacenza 0 battuti nella campagna corrente.
+    .filter((item) => item.theoreticalUnits > 0.001 || item.latestRecord !== null);
 
   // Tab 3 ("Caccia ai Fantasmi"): only lots with theoreticalUnits > 0.001 AND scanStatus === 'UNSCANNED'
   // (Automatically excludes 'POST_INVENTORY' lots loaded after a closed session!)

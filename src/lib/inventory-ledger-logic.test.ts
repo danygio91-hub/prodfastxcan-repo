@@ -970,5 +970,124 @@ describe('FASE 74 & FASE 106-BIS: SSoT Inventory Ledger & Universal Metrics', ()
       expect(check.netWeight).toBe(0);
     });
   });
+
+  describe('Isolamento Contatore Totale Lotti Attivi per Campagna (evaluateLotsForInventorySession)', () => {
+    const newOpenSession = {
+      id: 'sess-2026-dic',
+      name: 'Inventario Dicembre 2026',
+      year: 2026,
+      status: 'OPEN' as const,
+      scope: 'FULL' as const,
+      openedAt: '2026-12-16T08:00:00.000Z',
+      closedAt: null,
+    };
+
+    const baseLotsFixture = [
+      {
+        materialId: 'm-1',
+        materialCode: 'CU-10',
+        materialDescription: 'Rame 10',
+        materialType: 'TRECCIA',
+        uom: 'kg' as const,
+        lotto: 'L-ATTIVO-1',
+        normLotto: 'L-ATTIVO-1',
+        initialUnits: 50,
+        theoreticalUnits: 32.5,
+        theoreticalWeightKg: 32.5,
+        tareWeight: 2,
+        latestDate: '2026-06-01T08:00:00.000Z',
+        lotLoadDate: '2026-06-01T08:00:00.000Z',
+        lotLoadYear: 2026,
+        isExhausted: false,
+        batchCount: 1,
+      },
+      {
+        materialId: 'm-2',
+        materialCode: 'CU-20',
+        materialDescription: 'Rame 20',
+        materialType: 'TRECCIA',
+        uom: 'kg' as const,
+        lotto: 'L-ESAURITO-OLD',
+        normLotto: 'L-ESAURITO-OLD',
+        initialUnits: 40,
+        theoreticalUnits: 0,
+        theoreticalWeightKg: 0,
+        tareWeight: 0,
+        latestDate: '2025-12-10T08:00:00.000Z',
+        lotLoadDate: '2025-12-10T08:00:00.000Z',
+        lotLoadYear: 2025,
+        isExhausted: true,
+        batchCount: 1,
+      },
+    ];
+
+    it('esclude da allActiveLots i lotti a giacenza 0 battuti solo in campagne precedenti (totalLots === unscannedCount a 0 rilevazioni) e preserva includePreviousPending', () => {
+      const oldRecords = [
+        {
+          id: 'rec-old-approved',
+          materialId: 'm-2',
+          materialCode: 'CU-20',
+          lotto: 'L-ESAURITO-OLD',
+          sessionId: 'sess-2025',
+          status: 'approved' as const,
+          recordedAt: '2025-12-15T10:00:00.000Z',
+        },
+        {
+          id: 'rec-old-pending',
+          materialId: 'm-2',
+          materialCode: 'CU-20',
+          lotto: 'L-ESAURITO-OLD',
+          sessionId: 'sess-2025',
+          status: 'pending' as const,
+          recordedAt: '2025-12-16T10:00:00.000Z',
+        },
+      ];
+
+      const evaluated = evaluateLotsForInventorySession({
+        baseLots: baseLotsFixture,
+        records: oldRecords,
+        session: newOpenSession,
+        includePreviousPending: true,
+      });
+
+      // Solo il lotto realmente attivo (> 0.001) entra in allActiveLots -> allineato 1:1 con unscannedLots
+      expect(evaluated.allActiveLots).toHaveLength(1);
+      expect(evaluated.allActiveLots[0].lotto).toBe('L-ATTIVO-1');
+      expect(evaluated.unscannedLots).toHaveLength(1);
+      expect(evaluated.allActiveLots.length).toBe(evaluated.unscannedLots.length);
+
+      // L'opzione includePreviousPending continua a mostrare in Tab 2 il record pendente della campagna precedente
+      expect(evaluated.sessionRecords).toHaveLength(0);
+      expect(evaluated.recordsForTab2.map((r) => r.id)).toEqual(['rec-old-pending']);
+    });
+
+    it('include in allActiveLots un lotto a giacenza 0 non appena riceve una rilevazione nella campagna corrente (latestRecord !== null)', () => {
+      const currentSessionRecords = [
+        {
+          id: 'rec-curr-reintegro',
+          materialId: 'm-2',
+          materialCode: 'CU-20',
+          lotto: 'L-ESAURITO-OLD',
+          sessionId: 'sess-2026-dic',
+          status: 'pending' as const,
+          recordedAt: '2026-12-16T09:10:00.000Z',
+        },
+      ];
+
+      const evaluated = evaluateLotsForInventorySession({
+        baseLots: baseLotsFixture,
+        records: currentSessionRecords,
+        session: newOpenSession,
+      });
+
+      expect(evaluated.allActiveLots).toHaveLength(2);
+      const scannedZeroLot = evaluated.allActiveLots.find((l) => l.lotto === 'L-ESAURITO-OLD');
+      expect(scannedZeroLot).toBeDefined();
+      expect(scannedZeroLot?.latestRecord?.id).toBe('rec-curr-reintegro');
+      expect(scannedZeroLot?.scanStatus).toBe('SCANNED_PENDING');
+      // Il lotto attivo non ancora battuto resta l'unico in Tab 3 (unscannedLots)
+      expect(evaluated.unscannedLots.map((l) => l.lotto)).toEqual(['L-ATTIVO-1']);
+    });
+  });
 });
 
