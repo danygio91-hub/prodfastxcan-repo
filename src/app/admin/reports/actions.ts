@@ -24,6 +24,9 @@ import {
 } from '@/lib/firestore-timestamp-server-utils';
 import { updateArticleHistoricalTimes } from '@/lib/production-time-server-utils';
 import { getItemRefAndSnap } from '@/lib/firestore-utils';
+import { getGlobalSettings } from '@/lib/settings-actions';
+import { recalculateMaterialStock } from '@/lib/stock-sync';
+import { stripDerivedBatchFields } from '@/lib/stock-logic';
 
 function calculateTimeForPeriods(periods: WorkPeriod[]): number {
   return periods.reduce((acc, period) => {
@@ -415,28 +418,81 @@ export async function getMaterialWithdrawals(range?: { from?: Date; to?: Date })
 
 export async function deleteSelectedWithdrawals(ids: string[]) {
     await ensureAdmin();
+    if (!ids || ids.length === 0) {
+        return { success: true, message: 'Nessun prelievo da eliminare.' };
+    }
+
+    const uniqueIds = Array.from(new Set(ids.filter(Boolean)));
+    const globalSettings = await getGlobalSettings();
+
     await adminDb.runTransaction(async (t) => {
-        const snaps = await Promise.all(ids.map(id => t.get(adminDb.collection("materialWithdrawals").doc(id))));
-        for (const snap of snaps) {
+        const withdrawalRefs = uniqueIds.map(id => adminDb.collection("materialWithdrawals").doc(id));
+        const withdrawalSnaps = await Promise.all(withdrawalRefs.map(r => t.get(r)));
+
+        const deletedIdsByMaterial = new Map<string, Set<string>>();
+        for (const snap of withdrawalSnaps) {
             if (!snap.exists) continue;
             const w = snap.data() as MaterialWithdrawal;
-            const mRef = adminDb.collection('rawMaterials').doc(w.materialId);
-            const mSnap = await t.get(mRef);
-            if (mSnap.exists) {
-                const m = mSnap.data() as RawMaterial;
-                t.update(mRef, { currentWeightKg: (m.currentWeightKg || 0) + w.consumedWeight, currentStockUnits: (m.currentStockUnits || 0) + (w.consumedUnits || 0) });
+            if (!w.materialId) continue;
+            if (!deletedIdsByMaterial.has(w.materialId)) {
+                deletedIdsByMaterial.set(w.materialId, new Set());
             }
-            t.delete(snap.ref);
+            deletedIdsByMaterial.get(w.materialId)!.add(snap.id);
+        }
+
+        const affectedMaterialIds = Array.from(deletedIdsByMaterial.keys());
+        const materialStates = await Promise.all(
+            affectedMaterialIds.map(async (mId) => {
+                const mRef = adminDb.collection('rawMaterials').doc(mId);
+                const [mSnap, mWithdrawalsSnap] = await Promise.all([
+                    t.get(mRef),
+                    t.get(adminDb.collection('materialWithdrawals').where('materialId', '==', mId)),
+                ]);
+                return { mId, mSnap, mWithdrawalsSnap };
+            })
+        );
+
+        for (const { mId, mSnap, mWithdrawalsSnap } of materialStates) {
+            if (!mSnap.exists) continue;
+            const material = { ...(mSnap.data() as RawMaterial), id: mSnap.id };
+            const deletedSet = deletedIdsByMaterial.get(mId)!;
+            const remainingWithdrawals = mWithdrawalsSnap.docs
+                .filter(d => !deletedSet.has(d.id))
+                .map(d => ({ ...(d.data() as MaterialWithdrawal), id: d.id }));
+
+            await recalculateMaterialStock(mId, t, {
+                material: {
+                    ...material,
+                    batches: stripDerivedBatchFields(material.batches),
+                },
+                withdrawals: remainingWithdrawals,
+                globalSettings,
+            });
+        }
+
+        for (const snap of withdrawalSnaps) {
+            if (snap.exists) {
+                t.delete(snap.ref);
+            }
         }
     });
+
+    await bumpMrpSyncVersion('stock', 'reports:deleteSelectedWithdrawals');
     revalidatePath('/admin/reports');
+    revalidatePath('/admin/raw-material-management');
+    revalidatePath('/admin/batch-management');
     return { success: true, message: 'Eliminati.' };
 }
 
 export async function deleteAllWithdrawals() {
     await ensureAdmin();
     const snap = await adminDb.collection("materialWithdrawals").get();
-    return await deleteSelectedWithdrawals(snap.docs.map(d => d.id));
+    const allIds = snap.docs.map(d => d.id);
+    if (allIds.length === 0) return { success: true, message: 'Nessun prelievo da eliminare.' };
+    for (let i = 0; i < allIds.length; i += 200) {
+        await deleteSelectedWithdrawals(allIds.slice(i, i + 200));
+    }
+    return { success: true, message: 'Eliminati.' };
 }
 
 export async function declareWithdrawals(ids: string[], uid: string) {

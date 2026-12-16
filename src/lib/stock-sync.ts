@@ -1,5 +1,7 @@
+import * as admin from 'firebase-admin';
 import { adminDb } from './firebase-admin';
-import { RawMaterial, RawMaterialBatch, MaterialWithdrawal } from '@/types';
+import { RawMaterial, MaterialWithdrawal } from '@/types';
+import type { GlobalSettings } from './settings-types';
 import { hydrateMaterialWithWithdrawals, stripDerivedBatchFields } from './stock-logic';
 
 /**
@@ -16,7 +18,11 @@ import { hydrateMaterialWithWithdrawals, stripDerivedBatchFields } from './stock
 export async function recalculateMaterialStock(
     materialId: string, 
     transaction?: FirebaseFirestore.Transaction,
-    prefetchedData?: { material: RawMaterial, withdrawals: MaterialWithdrawal[] }
+    prefetchedData?: {
+        material: RawMaterial;
+        withdrawals: MaterialWithdrawal[];
+        globalSettings?: Partial<GlobalSettings> | null;
+    }
 ) {
     const materialRef = adminDb.collection('rawMaterials').doc(materialId);
     
@@ -27,9 +33,10 @@ export async function recalculateMaterialStock(
         material = prefetchedData.material;
         withdrawals = prefetchedData.withdrawals;
     } else {
+        const withdrawalsQuery = adminDb.collection('materialWithdrawals').where('materialId', '==', materialId);
         const [docSnap, withdrawalsSnap] = await Promise.all([
             transaction ? transaction.get(materialRef) : materialRef.get(),
-            adminDb.collection('materialWithdrawals').where('materialId', '==', materialId).get()
+            transaction ? transaction.get(withdrawalsQuery) : withdrawalsQuery.get()
         ]);
 
         if (!docSnap.exists) {
@@ -42,7 +49,7 @@ export async function recalculateMaterialStock(
     }
 
     // 1. Use the shared logic to hydrate and calculate the live stock
-    const hydrated = hydrateMaterialWithWithdrawals(material, withdrawals);
+    const hydrated = hydrateMaterialWithWithdrawals(material, withdrawals, prefetchedData?.globalSettings);
 
     // 2. Sync isExhausted flags on persisted batches from hydrated SSoT
     const hydratedById = new Map((hydrated.batches || []).map((b) => [b.id, b]));
@@ -63,11 +70,15 @@ export async function recalculateMaterialStock(
         currentWeightKg: hydrated.currentWeightKg,
         stock: hydrated.currentStockUnits // Legacy field sync
     };
+    const firestorePayload = {
+        ...updateData,
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    };
     
     if (transaction) {
-        transaction.update(materialRef, updateData);
+        transaction.update(materialRef, firestorePayload);
     } else {
-        await materialRef.update(updateData);
+        await materialRef.update(firestorePayload);
     }
     
     console.log(`[StockSync] SSoT Sync ${material.code}: Units=${updateData.currentStockUnits}, Weight=${updateData.currentWeightKg}`);

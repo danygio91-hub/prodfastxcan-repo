@@ -69,7 +69,7 @@ export async function logManualWithdrawal(
         
         // FASE 99: Calcolo SSoT diretto in transazione; se isFinished = true, scarica esattamente residual.availableUnits / availableWeightKg ignorando arrotondamenti client.
         const targetLottoStr = lotto ? String(lotto).trim() : '';
-        const hydratedPre = hydrateMaterialWithWithdrawals(material, withdrawals as any);
+        const hydratedPre = hydrateMaterialWithWithdrawals(material, withdrawals as any, globalSettings);
         const residual = targetLottoStr ? getLotResidualSummary(hydratedPre, targetLottoStr) : null;
         const canonicalLotto = residual?.matchingBatches[0]?.lotto || (targetLottoStr || undefined);
 
@@ -112,7 +112,8 @@ export async function logManualWithdrawal(
             material,
             updatedBatches,
             withdrawals,
-            { id: withdrawalRef.id, ...newWithdrawalDoc }
+            { id: withdrawalRef.id, ...newWithdrawalDoc },
+            globalSettings
         );
         hydratedAfter = postState.hydratedAfter;
 
@@ -121,6 +122,7 @@ export async function logManualWithdrawal(
             stock: postState.currentStockUnits,
             currentStockUnits: postState.currentStockUnits,
             currentWeightKg: postState.currentWeightKg,
+            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
         });
         transaction.set(withdrawalRef, newWithdrawalDoc);
     });

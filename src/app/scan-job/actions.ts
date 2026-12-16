@@ -1299,36 +1299,39 @@ export async function handlePhasePause(
                 }
             }
 
-            const dummyJob = { ...data, phases: phs };
-            const updateData: any = {
-                phases: normalizePhasesForFirestore(phs),
-                status: getOverallStatus(dummyJob, phaseTypes),
-                updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-            };
             const operatorName = (opSnap.data() as any)?.nome || 'Operatore';
+            const pauseSideEffects: Record<string, any> = {};
 
             if (reason === 'Manca Materiale') {
                 phs[idx].materialStatus = 'missing';
                 phs[idx].materialReady = false;
 
-                updateData.hasMaterialShortage = true;
-                updateData.isSuspended = true;
-                updateData.isProblemReported = true;
-                updateData.problemType = 'MANCA_MATERIALE';
-                updateData.problemReportedBy = operatorName;
-                updateData.problemNotes = notes || 'Segnalato automaticamente dalla pausa.';
+                pauseSideEffects.hasMaterialShortage = true;
+                pauseSideEffects.isSuspended = true;
+                pauseSideEffects.isProblemReported = true;
+                pauseSideEffects.problemType = 'MANCA_MATERIALE';
+                pauseSideEffects.problemReportedBy = operatorName;
+                pauseSideEffects.problemNotes = notes || 'Segnalato automaticamente dalla pausa.';
             } else if (reason === 'Altro' && notes) {
-                updateData.isSuspended = true;
-                updateData.isProblemReported = true;
-                updateData.problemType = 'ALTRO';
-                updateData.problemReportedBy = operatorName;
-                updateData.problemNotes = notes;
+                pauseSideEffects.isSuspended = true;
+                pauseSideEffects.isProblemReported = true;
+                pauseSideEffects.problemType = 'ALTRO';
+                pauseSideEffects.problemReportedBy = operatorName;
+                pauseSideEffects.problemNotes = notes;
             } else {
                 const isAnyPhaseInProgress = phs.some((p: any) => p.status === 'in-progress');
                 if (!isAnyPhaseInProgress) {
-                    updateData.isSuspended = true;
+                    pauseSideEffects.isSuspended = true;
                 }
             }
+
+            const dummyJob = { ...data, phases: phs };
+            const updateData: any = {
+                phases: normalizePhasesForFirestore(phs),
+                status: getOverallStatus(dummyJob, phaseTypes),
+                updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                ...pauseSideEffects,
+            };
 
             if (updateData.isProblemReported === true) {
                 pauseProblemPayload = {
@@ -1403,6 +1406,7 @@ export async function markPhaseMaterialReady(jobId: string, phaseId: string, mat
             if (!snap.exists) throw new Error('Elemento non trovato.');
             const data = snap.data() as any;
 
+            const nowTs = admin.firestore.Timestamp.now();
             const phs = (data.phases || []).map((p: any) =>
                 p.id === phaseId
                     ? {
@@ -1412,17 +1416,23 @@ export async function markPhaseMaterialReady(jobId: string, phaseId: string, mat
                         materialConsumptions: [...(p.materialConsumptions || []), {
                             materialCode: materialInfo.materialCode,
                             lottoBobina: materialInfo.lotto || '',
-                            timestamp: new Date()
+                            timestamp: nowTs
                         }]
                     }
                     : p
             );
 
-            transaction.update(itemRef, { phases: phs });
+            const normalizedPhases = normalizePhasesForFirestore(phs);
+            const readyUpdate = {
+                phases: normalizedPhases,
+                updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            };
+
+            transaction.update(itemRef, readyUpdate);
 
             if (isGroup && data.jobOrderIds) {
                 data.jobOrderIds.forEach((id: string) => {
-                    transaction.update(adminDb.collection('jobOrders').doc(id), { phases: phs });
+                    transaction.update(adminDb.collection('jobOrders').doc(id), readyUpdate);
                 });
             }
         });
@@ -1460,6 +1470,7 @@ export async function logTubiGuainaWithdrawal(
     try {
         const verifiedOp = await requireAuthenticatedOperator();
         const operatorId = verifiedOp.id;
+        const globalSettings = await getGlobalSettings();
         let hydratedAfter: RawMaterial | undefined;
 
         await adminDb.runTransaction(async (t) => {
@@ -1477,7 +1488,6 @@ export async function logTubiGuainaWithdrawal(
             const material = { id: mSnap.id, ...convertTimestampsToDates(mSnap.data()) } as RawMaterial;
             const withdrawals = wSnap.docs.map((d: any) => ({ id: d.id, ...convertTimestampsToDates(d.data()) }));
 
-            const globalSettings = await getGlobalSettings();
             const config = globalSettings.rawMaterialTypes.find(t => t.id === material.type) || {
                 id: material.type,
                 label: material.type,
@@ -1485,7 +1495,7 @@ export async function logTubiGuainaWithdrawal(
                 hasConversion: false
             } as any;
 
-            const hydratedPre = hydrateMaterialWithWithdrawals(material, withdrawals);
+            const hydratedPre = hydrateMaterialWithWithdrawals(material, withdrawals, globalSettings);
             const targetLottoStr = lotto ? String(lotto).trim() : '';
             const residual = targetLottoStr ? getLotResidualSummary(hydratedPre, targetLottoStr) : null;
             const canonicalLotto = residual?.matchingBatches[0]?.lotto || (targetLottoStr || undefined);
@@ -1529,7 +1539,8 @@ export async function logTubiGuainaWithdrawal(
                 material,
                 updatedBatches,
                 withdrawals,
-                { id: wRef.id, ...newWithdrawalDoc }
+                { id: wRef.id, ...newWithdrawalDoc },
+                globalSettings
             );
             hydratedAfter = postState.hydratedAfter;
 
@@ -1547,6 +1558,7 @@ export async function logTubiGuainaWithdrawal(
                 stock: postState.currentStockUnits,
                 currentStockUnits: postState.currentStockUnits,
                 currentWeightKg: postState.currentWeightKg,
+                updatedAt: admin.firestore.FieldValue.serverTimestamp(),
             });
             t.set(wRef, newWithdrawalDoc);
             applyJobBOMResolutionWrites(bomWrites, t);

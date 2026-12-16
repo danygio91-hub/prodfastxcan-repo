@@ -187,4 +187,73 @@ describe('job-split-logic (FASE 83 & FASE 83-BIS)', () => {
     expect((mapped[1] as any).endDate).toBeUndefined();
     expect((mapped[1] as any).metrics).toBeUndefined();
   });
+
+  it('conserva i Timestamp (nessuna degradazione a {_seconds,_nanoseconds}) in computeSplitJobPayloads e mapPhasesForSplitChild', () => {
+    class FakeTimestamp {
+      constructor(public seconds: number, public nanoseconds: number) {}
+      toDate() {
+        return new Date(this.seconds * 1000 + Math.floor(this.nanoseconds / 1_000_000));
+      }
+    }
+
+    const startTs = new FakeTimestamp(1796884341, 584000000);
+    const endTs = new FakeTimestamp(1796901698, 293000000);
+    const overallTs = new FakeTimestamp(1796884000, 0);
+
+    const originalJobWithTs: any = {
+      id: '900-PF.1_2026',
+      ordinePF: '900/PF.1',
+      details: 'ART-TS',
+      cliente: 'CLIENTE',
+      qta: 100,
+      department: 'CP',
+      status: 'IN_PRODUZIONE',
+      overallStartTime: overallTs,
+      createdAt: overallTs,
+      phases: [
+        {
+          id: 'p1',
+          name: 'Taglio Treccia',
+          type: 'preparation',
+          status: 'completed',
+          materialReady: true,
+          sequence: 1,
+          departmentCodes: ['MAG'],
+          workPeriods: [{ operatorId: 'op1', start: startTs, end: endTs }],
+          materialConsumptions: [{ materialCode: 'MAT1', timestamp: startTs }],
+        },
+        {
+          id: 'p2',
+          name: 'Cablaggio',
+          type: 'production',
+          status: 'in-progress',
+          materialReady: true,
+          sequence: 2,
+          departmentCodes: ['CP'],
+          workPeriods: [{ operatorId: 'op2', start: startTs, end: null }],
+          materialConsumptions: [],
+        },
+      ],
+      billOfMaterials: [],
+    };
+
+    const res = computeSplitJobPayloads({
+      originalJob: originalJobWithTs,
+      newQuantityOriginal: 60,
+      newQuantityChild: 40,
+      childId: '900-PF.1_1',
+      childOrdinePF: '900/PF.1_1',
+      dependsOnPreparation: true,
+    });
+
+    expect(res.valid).toBe(true);
+    const child = res.childJobPayload!;
+    const completedPhaseWp = child.phases[0].workPeriods[0] as any;
+    const completedMc = child.phases[0].materialConsumptions[0] as any;
+
+    expect(completedPhaseWp.start).toBe(startTs);
+    expect(completedPhaseWp.end).toBe(endTs);
+    expect(typeof completedPhaseWp.start.toDate).toBe('function');
+    expect(completedMc.timestamp).toBe(startTs);
+  });
 });

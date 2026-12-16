@@ -8,6 +8,9 @@ import { ensureAdmin } from '@/lib/server-auth';
 import { getGlobalSettings } from '@/lib/settings-actions';
 import { calculateInventoryMovement } from '@/lib/inventory-utils';
 import { bumpMrpSyncVersion } from '@/lib/mrp-sync';
+import { recalculateMaterialStock } from '@/lib/stock-sync';
+import { stripDerivedBatchFields } from '@/lib/stock-logic';
+import type { MaterialWithdrawal } from '@/types';
 
 export async function getPackagingItems(): Promise<Packaging[]> {
   const snapshot = await adminDb.collection('packaging').orderBy("name").get();
@@ -98,9 +101,14 @@ export async function importCaricoFromFile(
 
     try {
       await adminDb.runTransaction(async (transaction) => {
-        const freshMaterialDoc = await transaction.get(materialRef);
+        const withdrawalsQuery = adminDb.collection('materialWithdrawals').where('materialId', '==', material.id);
+        const [freshMaterialDoc, withdrawalsSnap] = await Promise.all([
+          transaction.get(materialRef),
+          transaction.get(withdrawalsQuery),
+        ]);
         if (!freshMaterialDoc.exists) throw new Error("Documento materiale sparito dal DB.");
-        const currentMaterial = freshMaterialDoc.data() as RawMaterial;
+        const currentMaterial = { ...freshMaterialDoc.data(), id: freshMaterialDoc.id } as RawMaterial;
+        const withdrawals = withdrawalsSnap.docs.map(d => ({ ...(d.data() as MaterialWithdrawal), id: d.id }));
         
         const config = globalSettings.rawMaterialTypes.find(t => t.id === currentMaterial.type) || {
             id: currentMaterial.type,
@@ -131,13 +139,15 @@ export async function importCaricoFromFile(
           netQuantity: unitsToChange,
           tareWeight,
           grossWeight: weightToChange + tareWeight,
-          packagingId: packagingId,
+          isExhausted: false,
+          ...(packagingId ? { packagingId } : {}),
         };
 
-        transaction.update(materialRef, {
-          batches: admin.firestore.FieldValue.arrayUnion(newBatch),
-          currentStockUnits: (currentMaterial.currentStockUnits || 0) + unitsToChange,
-          currentWeightKg: (currentMaterial.currentWeightKg || 0) + weightToChange
+        const updatedBatches = stripDerivedBatchFields([...(currentMaterial.batches || []), newBatch]);
+        await recalculateMaterialStock(material.id, transaction, {
+          material: { ...currentMaterial, batches: updatedBatches },
+          withdrawals,
+          globalSettings,
         });
       });
       successCount++;
@@ -195,14 +205,15 @@ export async function importScaricoFromFile(data: any[], uid: string): Promise<{
     try {
       await adminDb.runTransaction(async (transaction) => {
         const materialRef = adminDb.collection("rawMaterials").doc(materialLookup.id);
+        const withdrawalsQuery = adminDb.collection("materialWithdrawals").where("materialId", "==", materialLookup.id);
         const [materialDoc, withdrawalsSnap] = await Promise.all([
           transaction.get(materialRef),
-          adminDb.collection("materialWithdrawals").where("materialId", "==", materialLookup.id).get()
+          transaction.get(withdrawalsQuery),
         ]);
 
         if (!materialDoc.exists) throw new Error(`Documento ID ${materialLookup.id} non trovato.`);
-        const currentMaterial = materialDoc.data() as RawMaterial;
-        const currentWithdrawals = withdrawalsSnap.docs.map(d => d.data());
+        const currentMaterial = { ...materialDoc.data(), id: materialDoc.id } as RawMaterial;
+        const currentWithdrawals = withdrawalsSnap.docs.map(d => ({ ...(d.data() as MaterialWithdrawal), id: d.id }));
 
         const config = globalSettings.rawMaterialTypes.find(t => t.id === currentMaterial.type) || {
             id: currentMaterial.type,
@@ -221,14 +232,8 @@ export async function importScaricoFromFile(data: any[], uid: string): Promise<{
             currentWithdrawals
         );
 
-        transaction.update(materialRef, {
-          currentStockUnits: (currentMaterial.currentStockUnits || 0) - unitsToChange,
-          currentWeightKg: (currentMaterial.currentWeightKg || 0) - weightToChange,
-          batches: updatedBatches
-        });
-
         const withdrawalRef = adminDb.collection("materialWithdrawals").doc();
-        transaction.set(withdrawalRef, {
+        const newWithdrawalDoc = {
           jobIds: [],
           jobOrderPFs: row['Commessa Associata'] ? [row['Commessa Associata'].toString()] : ['SCARICO_DA_FILE'],
           materialId: materialLookup.id,
@@ -240,7 +245,17 @@ export async function importScaricoFromFile(data: any[], uid: string): Promise<{
           withdrawalDate: admin.firestore.Timestamp.now(),
           notes: row['Note'] || 'Scarico da file',
           lotto: usedLotto,
+          status: 'completed' as const,
+        };
+
+        const cleanedBatches = stripDerivedBatchFields(updatedBatches);
+        await recalculateMaterialStock(materialLookup.id, transaction, {
+          material: { ...currentMaterial, batches: cleanedBatches },
+          withdrawals: [...currentWithdrawals, { id: withdrawalRef.id, ...newWithdrawalDoc }],
+          globalSettings,
         });
+
+        transaction.set(withdrawalRef, newWithdrawalDoc);
       });
       successCount++;
     } catch (e: any) {

@@ -12,6 +12,10 @@ import { buildJobBOMItemsFromArticle, calculateBOMRequirement, syncJobBOMItems }
 import { GlobalSettings } from '@/lib/settings-types';
 import { getJobDisplayStatus, evaluateJobStartEligibility } from '@/lib/job-status';
 import { ensureAdmin } from '@/lib/server-auth';
+import {
+    normalizePhasesForFirestore,
+    sanitizeForFirestorePreservingTimestamps,
+} from '@/lib/firestore-timestamp-server-utils';
 import { computeWeekFieldsFromDeliveryDate } from '@/lib/job-week-utils';
 import { formatBulkStartFeedback } from '@/lib/bulk-start-feedback';
 import { bumpMrpSyncVersion } from '@/lib/mrp-sync';
@@ -381,12 +385,16 @@ export async function saveManualJobOrder(data: any) {
     };
 
     try {
-        await docRef.set(JSON.parse(JSON.stringify(newJob)));
+        const sanitizedJob = sanitizeForFirestorePreservingTimestamps({
+            ...newJob,
+            phases: normalizePhasesForFirestore(newJob.phases),
+        });
+        await docRef.set(sanitizedJob);
         await bumpMrpSyncVersion('jobsBom', 'data-management:saveManualJobOrder');
         revalidatePath('/admin/data-management');
         revalidatePath('/admin/resource-planning');
         revalidatePath('/admin/programmazione');
-        return { success: true, message: 'Commessa creata con successo.', job: JSON.parse(JSON.stringify(newJob)) };
+        return { success: true, message: 'Commessa creata con successo.', job: serializeForClient(sanitizedJob) };
     } catch (error) {
         return { success: false, message: "Errore durante il salvataggio della commessa." };
     }
@@ -1593,7 +1601,11 @@ export async function updateJobOrder(jobId: string, data: {
                 migratedJob.isManualWeekOverride = false;
             }
 
-            batch.set(newDocRef, JSON.parse(JSON.stringify(migratedJob)));
+            const migratedJobSafe = sanitizeForFirestorePreservingTimestamps({
+                ...migratedJob,
+                ...(Array.isArray(migratedJob.phases) ? { phases: normalizePhasesForFirestore(migratedJob.phases) } : {}),
+            });
+            batch.set(newDocRef, migratedJobSafe);
             batch.delete(jobRef);
 
             // Cascade updates to other collections referencing the old ID or old ordinePF
@@ -1863,7 +1875,10 @@ export async function saveSmartJobOrder(data: {
             updatedAt: admin.firestore.Timestamp.now()
         };
 
-        const finalJobData = JSON.parse(JSON.stringify(newJob));
+        const finalJobData = sanitizeForFirestorePreservingTimestamps({
+            ...newJob,
+            phases: normalizePhasesForFirestore(newJob.phases),
+        });
         await jobRef.set(finalJobData);
         console.log(`[SAVE_SMART] Saved Job ${ordinePF}. Phase[0] expectedMins/pc: ${finalJobData.phases?.[0]?.expectedMinutesPerPiece}`);
 
@@ -1872,7 +1887,7 @@ export async function saveSmartJobOrder(data: {
         revalidatePath('/admin/resource-planning');
         revalidatePath('/admin/programmazione');
 
-        return { success: true, message: 'Commessa Rapida creata con successo.', job: finalJobData };
+        return { success: true, message: 'Commessa Rapida creata con successo.', job: serializeForClient(finalJobData) };
     } catch (error) {
         console.error("Error saving smart job order:", error);
         return { success: false, message: "Errore durante il salvataggio: " + (error instanceof Error ? error.message : "Errore sconosciuto") };
@@ -1981,7 +1996,13 @@ export async function healGhostJobOrders(): Promise<{ success: boolean; message:
                         ...job,
                         id: correctId
                     };
-                    batch.set(correctDocRef, JSON.parse(JSON.stringify(migratedJob)));
+                    batch.set(
+                        correctDocRef,
+                        sanitizeForFirestorePreservingTimestamps({
+                            ...migratedJob,
+                            ...(Array.isArray(migratedJob.phases) ? { phases: normalizePhasesForFirestore(migratedJob.phases) } : {}),
+                        })
+                    );
                     ops++;
                 }
 
@@ -2383,7 +2404,15 @@ export async function saveSmartPastedJobOrders(data: {
         }
 
         const batch = adminDb.batch();
-        newJobs.forEach(j => batch.set(adminDb.collection("jobOrders").doc(j.id), JSON.parse(JSON.stringify(j))));
+        newJobs.forEach(j =>
+            batch.set(
+                adminDb.collection("jobOrders").doc(j.id),
+                sanitizeForFirestorePreservingTimestamps({
+                    ...j,
+                    phases: normalizePhasesForFirestore(j.phases),
+                })
+            )
+        );
         await batch.commit();
 
         await bumpMrpSyncVersion('jobsBom', 'data-management:saveSmartPastedJobOrders');

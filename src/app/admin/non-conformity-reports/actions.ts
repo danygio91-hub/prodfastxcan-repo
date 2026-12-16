@@ -8,6 +8,10 @@ import { getISOWeek, getISOWeekYear } from 'date-fns';
 import { ensureAdmin } from '@/lib/server-auth';
 import { recalculateMaterialStock } from '@/lib/stock-sync';
 import { resolveStrictWeightFactor, stripDerivedBatchFields } from '@/lib/stock-logic';
+import {
+    normalizePhasesForFirestore,
+    sanitizeForFirestorePreservingTimestamps,
+} from '@/lib/firestore-timestamp-server-utils';
 import { bumpMrpSyncVersion } from '@/lib/mrp-sync';
 import { buildJobBOMItemsFromArticle } from '@/lib/inventory-utils';
 import { resolveDepartmentForNewJob } from '@/lib/department-utils';
@@ -1004,7 +1008,13 @@ export async function createProductionJobFromNc(
         const ncRef = adminDb.collection('ncCases').doc(resolvedNcId);
         const writeBatch = adminDb.batch();
 
-        writeBatch.set(jobRef, JSON.parse(JSON.stringify(newJobDoc)));
+        writeBatch.set(
+            jobRef,
+            sanitizeForFirestorePreservingTimestamps({
+                ...newJobDoc,
+                phases: normalizePhasesForFirestore(newJobDoc.phases),
+            })
+        );
         writeBatch.update(ncRef, {
             status: 'in_production',
             resolutionType: 'production_order',

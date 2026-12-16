@@ -10,6 +10,10 @@ import { fetchInChunks } from '@/lib/firestore-utils';
 import { getGlobalSettings } from '@/lib/settings-actions';
 import { ensureAdmin } from '@/lib/server-auth';
 import { createPhasesFromCycle } from '@/app/admin/data-management/actions';
+import {
+    normalizePhasesForFirestore,
+    sanitizeForFirestorePreservingTimestamps,
+} from '@/lib/firestore-timestamp-server-utils';
 import type { PhaseTypeConfig } from '@/lib/phase-utils';
 
 function sanitizeDocumentId(id: string): string {
@@ -26,7 +30,7 @@ export async function saveDraft(draftData: Omit<DraftJobOrder, 'id' | 'createdAt
             status: 'draft',
             createdAt: admin.firestore.Timestamp.now()
         };
-        await adminDb.collection("draftOrders").doc(id).set(JSON.parse(JSON.stringify(draft)));
+        await adminDb.collection("draftOrders").doc(id).set(sanitizeForFirestorePreservingTimestamps(draft));
         revalidatePath('/admin/mrp-simulation');
         return { success: true, message: 'Bozza salvata con successo.' };
     } catch (error) {
@@ -136,7 +140,13 @@ export async function convertDraftToJobOrder(draftId: string, customJobId?: stri
         };
 
         const batch = adminDb.batch();
-        batch.set(adminDb.collection("jobOrders").doc(compositeId), JSON.parse(JSON.stringify(newJob)));
+        batch.set(
+            adminDb.collection("jobOrders").doc(compositeId),
+            sanitizeForFirestorePreservingTimestamps({
+                ...newJob,
+                phases: normalizePhasesForFirestore(newJob.phases),
+            })
+        );
         batch.delete(draftRef);
         await batch.commit();
 

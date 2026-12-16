@@ -5,6 +5,10 @@ import { revalidatePath } from 'next/cache';
 import { adminDb } from '@/lib/firebase-admin';
 import * as admin from 'firebase-admin';
 import { ensureStrictAdmin } from '@/lib/server-auth';
+import { getGlobalSettings } from '@/lib/settings-actions';
+import { recalculateMaterialStock } from '@/lib/stock-sync';
+import { stripDerivedBatchFields } from '@/lib/stock-logic';
+import { bumpMrpSyncVersion } from '@/lib/mrp-sync';
 import type { JobOrder, MaterialWithdrawal, RawMaterial } from '@/types';
 
 async function deleteAllFromCollection(collectionName: string) {
@@ -154,27 +158,58 @@ export async function resetRawMaterialHistory(uid: string): Promise<{ success: b
 export async function resetAllWithdrawals(uid: string): Promise<{ success: boolean; message: string }> {
   try {
     await ensureStrictAdmin(uid);
-    const withdrawalsSnapshot = await adminDb.collection("materialWithdrawals").get();
-    const withdrawals = withdrawalsSnapshot.docs.map(doc => ({ ...doc.data(), id: doc.id }) as any);
-    if (withdrawals.length === 0) return { success: true, message: 'Nessun prelievo da resettare.' };
+    const [withdrawalsSnapshot, globalSettings] = await Promise.all([
+      adminDb.collection("materialWithdrawals").get(),
+      getGlobalSettings(),
+    ]);
+    if (withdrawalsSnapshot.empty) return { success: true, message: 'Nessun prelievo da resettare.' };
 
-    await adminDb.runTransaction(async (transaction) => {
-      for (const w of withdrawals) {
-          const mRef = adminDb.collection('rawMaterials').doc(w.materialId);
-          const mSnap = await transaction.get(mRef);
-          if (mSnap.exists) {
-            const mData = mSnap.data() as any;
-            transaction.update(mRef, {
-              currentWeightKg: (mData.currentWeightKg || 0) + w.consumedWeight,
-              currentStockUnits: (mData.currentStockUnits || 0) + (w.consumedUnits || 0)
-            });
-          }
-          transaction.delete(adminDb.collection("materialWithdrawals").doc(w.id));
-      }
-    });
+    const affectedMaterialIds = Array.from(
+      new Set(
+        withdrawalsSnapshot.docs
+          .map(d => String((d.data() as any)?.materialId || '').trim())
+          .filter(Boolean)
+      )
+    );
+
+    const CHUNK_SIZE = 400;
+    for (let i = 0; i < withdrawalsSnapshot.docs.length; i += CHUNK_SIZE) {
+      const chunk = withdrawalsSnapshot.docs.slice(i, i + CHUNK_SIZE);
+      const batch = adminDb.batch();
+      chunk.forEach(docSnap => batch.delete(docSnap.ref));
+      await batch.commit();
+    }
+
+    for (const mId of affectedMaterialIds) {
+      await adminDb.runTransaction(async (transaction) => {
+        const mRef = adminDb.collection('rawMaterials').doc(mId);
+        const [mSnap, remWithdrawalsSnap] = await Promise.all([
+          transaction.get(mRef),
+          transaction.get(adminDb.collection('materialWithdrawals').where('materialId', '==', mId)),
+        ]);
+        if (!mSnap.exists) return;
+        const material = { ...(mSnap.data() as RawMaterial), id: mSnap.id };
+        const remainingWithdrawals = remWithdrawalsSnap.docs.map(
+          d => ({ ...(d.data() as MaterialWithdrawal), id: d.id })
+        );
+        await recalculateMaterialStock(mId, transaction, {
+          material: {
+            ...material,
+            batches: stripDerivedBatchFields(material.batches),
+          },
+          withdrawals: remainingWithdrawals,
+          globalSettings,
+        });
+      });
+    }
+
+    await bumpMrpSyncVersion('stock', 'app-settings:resetAllWithdrawals');
     revalidatePath('/admin/reports');
+    revalidatePath('/admin/raw-material-management');
+    revalidatePath('/admin/batch-management');
     return { success: true, message: 'Prelievi eliminati e stock ripristinato.' };
   } catch (error) {
+    console.error("Error in resetAllWithdrawals:", error);
     return { success: false, message: "Errore reset prelievi." };
   }
 }

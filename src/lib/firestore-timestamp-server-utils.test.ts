@@ -167,5 +167,38 @@ describe('FASE 137-BIS: SSoT Timestamp & Europe/Rome Helpers', () => {
     expect(summerBounds.start.toISOString()).toBe('2026-07-14T22:00:00.000Z');
     expect(summerBounds.end.toISOString()).toBe('2026-07-15T21:59:59.999Z');
   });
+
+  it('preserva materialStatus="missing" e materialReady=false applicati prima di normalizePhasesForFirestore', () => {
+    const phases: any[] = [
+      {
+        id: 'phase-prod',
+        name: 'Cablaggio',
+        type: 'production',
+        status: 'paused',
+        sequence: 1,
+        materialReady: true,
+        departmentCodes: ['CP'],
+        workPeriods: [
+          {
+            operatorId: 'op-1',
+            start: new Date('2026-12-16T08:00:00.000Z'),
+            end: new Date('2026-12-16T08:30:00.000Z'),
+            reason: 'Manca Materiale',
+          },
+        ],
+        materialConsumptions: [],
+      },
+    ];
+
+    // Ordine corretto come in handlePhasePause fixato (FASE 144-B1)
+    phases[0].materialStatus = 'missing';
+    phases[0].materialReady = false;
+
+    const normalized = normalizePhasesForFirestore(phases);
+    expect((normalized[0] as any).materialStatus).toBe('missing');
+    expect(normalized[0].materialReady).toBe(false);
+    expect((normalized[0].workPeriods?.[0] as any)?.start).toBeInstanceOf(admin.firestore.Timestamp);
+    expect((normalized[0].workPeriods?.[0] as any)?.end).toBeInstanceOf(admin.firestore.Timestamp);
+  });
 });
 

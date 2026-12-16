@@ -3,7 +3,7 @@
 import { revalidatePath } from 'next/cache';
 import { adminDb } from '@/lib/firebase-admin';
 import * as admin from 'firebase-admin';
-import { hydrateMaterialWithWithdrawals } from '@/lib/stock-logic';
+import { hydrateMaterialWithWithdrawals, stripDerivedBatchFields } from '@/lib/stock-logic';
 import type {
     RawMaterial,
     RawMaterialBatch,
@@ -1021,6 +1021,7 @@ export async function deleteSingleWithdrawalAndRestoreStock(withdrawalId: string
     const ref = adminDb.collection("materialWithdrawals").doc(withdrawalId);
     try {
         await ensureAdmin();
+        const globalSettings = await getGlobalSettings();
         await adminDb.runTransaction(async (t) => {
             const wSnap = await t.get(ref);
             if (!wSnap.exists) throw new Error("Non trovato.");
@@ -1029,24 +1030,30 @@ export async function deleteSingleWithdrawalAndRestoreStock(withdrawalId: string
             const mRef = adminDb.collection("rawMaterials").doc(w.materialId);
             const [mSnap, withdrawalsSnap] = await Promise.all([
                 t.get(mRef),
-                adminDb.collection("materialWithdrawals").where("materialId", "==", w.materialId).get()
+                t.get(adminDb.collection("materialWithdrawals").where("materialId", "==", w.materialId))
             ]);
 
             if (mSnap.exists) {
-                const m = mSnap.data() as RawMaterial;
-                const withdrawals = withdrawalsSnap.docs.map((d: any) => d.data());
-                
-                // ATOMIC STOCK RESTORE
-                t.update(mRef, {
-                    stock: admin.firestore.FieldValue.increment(w.consumedUnits || 0),
-                    currentStockUnits: admin.firestore.FieldValue.increment(w.consumedUnits || 0),
-                    currentWeightKg: admin.firestore.FieldValue.increment(w.consumedWeight || 0)
+                const m = { ...mSnap.data(), id: mSnap.id } as RawMaterial;
+                const remainingWithdrawals = withdrawalsSnap.docs
+                    .filter((d) => d.id !== wSnap.id)
+                    .map((d) => ({ ...d.data(), id: d.id } as MaterialWithdrawal));
+
+                await recalculateMaterialStock(w.materialId, t, {
+                    material: {
+                        ...m,
+                        batches: stripDerivedBatchFields(m.batches),
+                    },
+                    withdrawals: remainingWithdrawals,
+                    globalSettings,
                 });
             }
             t.delete(ref);
         });
         await bumpMrpSyncVersion('stock', 'raw-material-management:deleteSingleWithdrawalAndRestoreStock');
         revalidatePath('/admin/raw-material-management');
+        revalidatePath('/admin/batch-management');
+        revalidatePath('/admin/reports');
         return { success: true, message: 'Stornato.' };
     } catch (e) { return { success: false, message: "Errore." }; }
 }

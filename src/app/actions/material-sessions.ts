@@ -15,6 +15,7 @@ import {
     hydrateMaterialWithWithdrawals,
     getLotResidualSummary,
     normStockLot,
+    stripDerivedBatchFields,
 } from '@/lib/stock-logic';
 import { requireAuthenticatedOperator } from '@/lib/server-auth';
 import { assertCanManageMaterialSession } from '@/lib/server-auth-guards';
@@ -22,6 +23,7 @@ import { assertCanManageMaterialSession } from '@/lib/server-auth-guards';
 export async function startIndependentSession(data: Omit<IndependentMaterialSession, 'id' | 'startedAt' | 'status'>) {
     try {
         const verifiedOp = await requireAuthenticatedOperator();
+        const globalSettings = await getGlobalSettings();
         const sessionId = `ms-${Date.now()}`;
         
         // Resolve IDs if PFs are provided in the input list
@@ -63,7 +65,7 @@ export async function startIndependentSession(data: Omit<IndependentMaterialSess
             const materialRef = adminDb.collection('rawMaterials').doc(data.materialId);
             const [matSnap, withdrawalsSnap] = await Promise.all([
                 transaction.get(materialRef),
-                adminDb.collection('materialWithdrawals').where('materialId', '==', data.materialId).get()
+                transaction.get(adminDb.collection('materialWithdrawals').where('materialId', '==', data.materialId))
             ]);
             
             if (!matSnap.exists) throw new Error("Materiale non trovato.");
@@ -71,7 +73,7 @@ export async function startIndependentSession(data: Omit<IndependentMaterialSess
             const withdrawals = withdrawalsSnap.docs.map(d => ({ id: d.id, ...d.data() } as any));
             
             // Idratazione SSoT del materiale per calcolare la disponibilità reale aggregata del lotto padre
-            const hydratedMaterial = hydrateMaterialWithWithdrawals(material, withdrawals);
+            const hydratedMaterial = hydrateMaterialWithWithdrawals(material, withdrawals, globalSettings);
 
             if (data.lotto) {
                 const targetNorm = normStockLot(data.lotto);
@@ -96,7 +98,7 @@ export async function startIndependentSession(data: Omit<IndependentMaterialSess
                 // Imposta activeSessionId = sessionId su TUTTI i sub-batch appartenenti al lotto normalizzato
                 // e riallinea il flag isExhausted sul singolo sub-batch in base al suo residuo idratato
                 const hydratedById = new Map((hydratedMaterial.batches || []).map(b => [b.id, b]));
-                const updatedBatches = (material.batches || []).map(b => {
+                const updatedBatches = stripDerivedBatchFields(material.batches).map(b => {
                     if (normStockLot(b.lotto) !== targetNorm) return b;
                     const hb = hydratedById.get(b.id);
                     return {
@@ -106,7 +108,10 @@ export async function startIndependentSession(data: Omit<IndependentMaterialSess
                     };
                 });
 
-                transaction.update(materialRef, { batches: updatedBatches });
+                transaction.update(materialRef, {
+                    batches: updatedBatches,
+                    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                });
             }
             
             transaction.set(adminDb.collection('materialSessions').doc(sessionId), session);
@@ -139,7 +144,9 @@ export async function addJobsToSession(sessionId: string, jobIdsOrPFs: string[])
             const resolvedIds: string[] = [];
             for (const input of jobIdsOrPFs) {
                 if (input.includes('/PF')) {
-                    const jobSnap = await adminDb.collection('jobOrders').where('ordinePF', '==', input).limit(1).get();
+                    const jobSnap = await transaction.get(
+                        adminDb.collection('jobOrders').where('ordinePF', '==', input).limit(1)
+                    );
                     if (!jobSnap.empty) {
                         resolvedIds.push(jobSnap.docs[0].id);
                     } else {
@@ -190,7 +197,7 @@ export async function closeIndependentSession(sessionId: string, closingGrossWei
             const jobIds = session.linkedJobOrderIds || [];
             const [matSnap, withdrawalsSnap, ...jobSnaps] = await Promise.all([
                 transaction.get(materialRef),
-                adminDb.collection('materialWithdrawals').where('materialId', '==', session.materialId).get(),
+                transaction.get(adminDb.collection('materialWithdrawals').where('materialId', '==', session.materialId)),
                 ...jobIds.map(id => {
                     const sanitizedId = id.replace(/\//g, '-');
                     return transaction.get(adminDb.collection('jobOrders').doc(sanitizedId));
@@ -202,7 +209,7 @@ export async function closeIndependentSession(sessionId: string, closingGrossWei
             const withdrawals = withdrawalsSnap.docs.map(d => ({ id: d.id, ...d.data() } as any));
 
             // 2. CALCULATIONS (FASE 89: Idratazione SSoT e singola tara attiva, senza sommare tare storiche)
-            const hydratedMaterial = hydrateMaterialWithWithdrawals(material, withdrawals);
+            const hydratedMaterial = hydrateMaterialWithWithdrawals(material, withdrawals, globalSettings);
             const residual = session.lotto ? getLotResidualSummary(hydratedMaterial, session.lotto) : null;
 
             const currentRealNet = session.lotto
@@ -275,7 +282,8 @@ export async function closeIndependentSession(sessionId: string, closingGrossWei
                 material,
                 updatedBatches,
                 withdrawals,
-                { id: withdrawalRef.id, ...newWithdrawalDoc }
+                { id: withdrawalRef.id, ...newWithdrawalDoc },
+                globalSettings
             );
 
             // 3. START WRITES - NO READS ALLOWED AFTER THIS
@@ -284,6 +292,7 @@ export async function closeIndependentSession(sessionId: string, closingGrossWei
                 stock: postState.currentStockUnits,
                 currentStockUnits: postState.currentStockUnits,
                 currentWeightKg: postState.currentWeightKg,
+                updatedAt: admin.firestore.FieldValue.serverTimestamp(),
             });
 
             // Update Job Orders using pre-fetched snapshots
@@ -345,7 +354,7 @@ export async function abortMaterialSession(sessionId: string, materialId: string
                 const material = matSnap.data() as RawMaterial;
                 const targetNorm = normStockLot(lotto);
                 let modified = false;
-                const batches = (material.batches || []).map(b => {
+                const batches = stripDerivedBatchFields(material.batches).map(b => {
                     if (normStockLot(b.lotto) === targetNorm) {
                         modified = true;
                         return { ...b, activeSessionId: null };
@@ -353,7 +362,10 @@ export async function abortMaterialSession(sessionId: string, materialId: string
                     return b;
                 });
                 if (modified) {
-                    transaction.update(materialRef, { batches });
+                    transaction.update(materialRef, {
+                        batches,
+                        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                    });
                 }
             }
             

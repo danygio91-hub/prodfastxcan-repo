@@ -8,6 +8,37 @@ import {
 } from '@/lib/phase-utils';
 
 /**
+ * Clonazione profonda pura (client+server safe) che rimuove chiavi `undefined`
+ * ma preserva intatte istanze `Date`, `Timestamp` Firestore e oggetti con `.toDate()`.
+ */
+function clonePreservingTimestamps<T>(value: T): T {
+  if (value === null || value === undefined || typeof value !== 'object') {
+    return value;
+  }
+  if (value instanceof Date) {
+    return new Date(value.getTime()) as unknown as T;
+  }
+  if (typeof (value as any).toDate === 'function') {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) =>
+      item === undefined ? null : clonePreservingTimestamps(item)
+    ) as unknown as T;
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== null && proto !== Object.prototype) {
+    return value;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (v === undefined) continue;
+    out[k] = clonePreservingTimestamps(v);
+  }
+  return out as T;
+}
+
+/**
  * Normalizza l'ordinePF figlio per ottenere l'ID documento Firestore (es. "779/PF.2_1" -> "779-PF.2_1").
  */
 export function normalizeChildJobId(childOrdinePF: string): string {
@@ -87,7 +118,7 @@ export function mapPhasesForSplitChild(
   if (!Array.isArray(phases)) return [];
   const mapped = phases.map((p, idx) => {
     if (p.status === 'completed') {
-      return JSON.parse(JSON.stringify(p)) as JobPhase;
+      return clonePreservingTimestamps(p) as JobPhase;
     }
 
     const cloned: Record<string, any> = {
@@ -273,8 +304,8 @@ export function computeSplitJobPayloads(params: ComputeSplitJobParams): ComputeS
     originalUpdatePayload.billOfMaterials = updatedOriginalBOM;
   }
 
-  // Clonazione profonda della commessa originale per la creazione della figlia
-  const clonedBase: Record<string, any> = JSON.parse(JSON.stringify(originalJob));
+  // Clonazione profonda della commessa originale per la creazione della figlia (preservando i Timestamp)
+  const clonedBase: Record<string, any> = clonePreservingTimestamps(originalJob) as Record<string, any>;
 
   delete clonedBase.odlCounter;
   delete clonedBase.odlCreationDate;

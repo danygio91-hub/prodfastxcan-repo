@@ -168,4 +168,64 @@ describe('FASE 99: Zero-Out "Materiale Finito", Tolleranza Float e Coerenza Disp
     expect(formatDisplayStock(summary.availableUnits, 'N')).toBe('105');
     expect(formatDisplayStock(9.999999, 'n')).toBe('10');
   });
+
+  it('finalizePostWithdrawalMaterialState strippa campi derivati runtime da syncedBatches e rispetta globalSettings', () => {
+    const matWithDerivedAndNoConv: RawMaterial = {
+      id: 'mat-n',
+      code: 'TERM-NOCONV',
+      description: 'Terminale senza conversione peso',
+      type: 'TERMINALE',
+      details: {},
+      unitOfMeasure: 'n',
+      conversionFactor: 0.05,
+      currentStockUnits: 10,
+      currentWeightKg: 0.5,
+      batches: [
+        {
+          id: 'b-1',
+          lotto: 'L-1',
+          ddt: 'DDT-1',
+          date: '2026-10-01T00:00:00.000Z',
+          grossWeight: 0.5,
+          tareWeight: 0,
+          netQuantity: 10,
+          currentQuantity: 10,
+          currentWeightKg: 0.5,
+          isExhausted: false,
+        } as any,
+      ],
+    };
+
+    const postState = finalizePostWithdrawalMaterialState(
+      matWithDerivedAndNoConv,
+      matWithDerivedAndNoConv.batches!,
+      [],
+      {
+        id: 'w-1',
+        materialId: 'mat-n',
+        materialCode: 'TERM-NOCONV',
+        lotto: 'L-1',
+        consumedUnits: 4,
+        consumedWeight: 0,
+      },
+      {
+        rawMaterialTypes: [
+          {
+            id: 'TERMINALE',
+            label: 'Terminale',
+            defaultUnit: 'n',
+            hasConversion: false,
+            requiresCutLength: false,
+          } as any,
+        ],
+      }
+    );
+
+    expect(postState.currentStockUnits).toBe(6);
+    expect(postState.currentWeightKg).toBe(0);
+    expect('currentQuantity' in postState.syncedBatches[0]).toBe(false);
+    expect('currentWeightKg' in postState.syncedBatches[0]).toBe(false);
+    expect(postState.syncedBatches[0].isExhausted).toBe(false);
+  });
 });
+

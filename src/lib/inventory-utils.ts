@@ -5,7 +5,12 @@ import {
   GlobalSettings,
   RawMaterialTypeConfig,
 } from './settings-types';
-import { getLotResidualSummary, hydrateMaterialWithWithdrawals, normStockLot } from './stock-logic';
+import {
+  getLotResidualSummary,
+  hydrateMaterialWithWithdrawals,
+  normStockLot,
+  stripDerivedBatchFields,
+} from './stock-logic';
 
 export const STOCK_FLOAT_EPSILON = 0.01;
 export const INTEGER_ROUNDING_TOLERANCE = 0.5;
@@ -242,7 +247,8 @@ export function finalizePostWithdrawalMaterialState(
   material: RawMaterial,
   updatedBatches: RawMaterialBatch[],
   previousWithdrawals: any[],
-  newWithdrawalRecord: Record<string, any>
+  newWithdrawalRecord: Record<string, any>,
+  globalSettings?: Partial<GlobalSettings> | null
 ): {
   hydratedAfter: RawMaterial;
   syncedBatches: RawMaterialBatch[];
@@ -255,10 +261,11 @@ export function finalizePostWithdrawalMaterialState(
   ];
   const hydratedAfter = hydrateMaterialWithWithdrawals(
     { ...material, batches: updatedBatches },
-    postWithdrawals as MaterialWithdrawal[]
+    postWithdrawals as MaterialWithdrawal[],
+    globalSettings
   );
   const hydratedById = new Map((hydratedAfter.batches || []).map((b) => [b.id, b]));
-  const syncedBatches = updatedBatches.map((b) => {
+  const syncedBatches = stripDerivedBatchFields(updatedBatches).map((b) => {
     const hb = hydratedById.get(b.id);
     return {
       ...b,

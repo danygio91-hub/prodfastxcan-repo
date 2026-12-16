@@ -8,10 +8,12 @@ import { ensureAdmin, ensureStrictAdmin } from '@/lib/server-auth';
 import {
     isPlainTimestampLikeObject,
     normalizePhasesForFirestore,
+    sanitizeForFirestorePreservingTimestamps,
     toFirestoreTimestampOrNull,
 } from '@/lib/firestore-timestamp-server-utils';
 import { parseRobustDate } from '@/lib/utils';
 import { recalculateMaterialStock } from '@/lib/stock-sync';
+import { stripDerivedBatchFields } from '@/lib/stock-logic';
 import { syncJobBOMItems, calculateInventoryMovement } from '@/lib/inventory-utils';
 import { revalidatePath } from 'next/cache';
 import { updateArticleHistoricalTimes } from '@/lib/production-time-server-utils';
@@ -947,7 +949,7 @@ export async function fixCorruptedBatchLoads(uid: string): Promise<{ success: bo
         for (const m of materials) {
             if (!m.data.batches || m.data.batches.length === 0) continue;
 
-            const updatedBatches = JSON.parse(JSON.stringify(m.data.batches));
+            const updatedBatches = sanitizeForFirestorePreservingTimestamps(m.data.batches);
             let materialModified = false;
 
             updatedBatches.forEach((b: any) => {
@@ -977,8 +979,11 @@ export async function fixCorruptedBatchLoads(uid: string): Promise<{ success: bo
             });
 
             if (materialModified) {
-                // OVERWRITE ENTIRE ARRAY
-                currentBatch.update(m.ref, { batches: updatedBatches });
+                // OVERWRITE ENTIRE ARRAY (senza campi derivati runtime)
+                currentBatch.update(m.ref, {
+                    batches: stripDerivedBatchFields(updatedBatches),
+                    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                });
                 opsInBatch++;
                 materialsUpdatedCount++;
 
@@ -1537,7 +1542,7 @@ export async function healCorruptedInventoryBatches(uid: string): Promise<{ succ
             const material = mDoc.data() as RawMaterial;
             if (!material.batches || material.batches.length === 0) continue;
 
-            const updatedBatches = JSON.parse(JSON.stringify(material.batches)) as RawMaterialBatch[];
+            const updatedBatches = sanitizeForFirestorePreservingTimestamps(material.batches) as RawMaterialBatch[];
             let materialModified = false;
 
             const config = globalSettings.rawMaterialTypes.find((t: any) => t.id === material.type) || {
@@ -1579,7 +1584,10 @@ export async function healCorruptedInventoryBatches(uid: string): Promise<{ succ
             }
 
             if (materialModified) {
-                currentBatch.update(mDoc.ref, { batches: updatedBatches });
+                currentBatch.update(mDoc.ref, {
+                    batches: stripDerivedBatchFields(updatedBatches),
+                    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                });
                 modifiedMaterialIds.push(mDoc.id);
                 opsInBatch++;
 
