@@ -48,6 +48,12 @@ export { dissolveWorkGroup };
 
 import { pulseOperatorsForJob } from '@/lib/job-sync-server';
 import { getItemRefAndSnap } from '@/lib/firestore-utils';
+import {
+    chunkQueryValues,
+    extractBomMaterialCodes,
+    resolveLottoLookupTargeted,
+    resolveMaterialTypesByCodes,
+} from '@/lib/firestore-query-utils';
 
 const ACTIVE_TIMER_STATUSES = [
     'IN_PREPARAZIONE',
@@ -549,6 +555,37 @@ export async function updateWorkGroup(group: WorkGroup, _opId: string) {
  */
 type JobBOMResolutionWrite = { jobRef: admin.firestore.DocumentReference; billOfMaterials: JobBillOfMaterialsItem[] };
 
+async function fetchMaterialTypesMapForJobs(
+    jobs: Array<Pick<JobOrder, 'billOfMaterials'> | null | undefined>,
+    excludeCodes: ReadonlyArray<string> = []
+): Promise<Map<string, string>> {
+    const { uppercaseCodes } = extractBomMaterialCodes(jobs, {
+        onlyPending: true,
+        excludeCodes,
+    });
+    if (uppercaseCodes.length === 0) return new Map();
+
+    return resolveMaterialTypesByCodes({
+        codes: uppercaseCodes,
+        fetchByNormalizedChunk: async (normChunk) => {
+            const snap = await adminDb
+                .collection('rawMaterials')
+                .where('code_normalized', 'in', normChunk)
+                .select('code', 'code_normalized', 'type')
+                .get();
+            return snap.docs.map((d) => d.data() as { code?: string; code_normalized?: string; type?: string });
+        },
+        fetchByExactCodeChunk: async (codeChunk) => {
+            const snap = await adminDb
+                .collection('rawMaterials')
+                .where('code', 'in', codeChunk)
+                .select('code', 'code_normalized', 'type')
+                .get();
+            return snap.docs.map((d) => d.data() as { code?: string; code_normalized?: string; type?: string });
+        },
+    });
+}
+
 async function collectJobBOMResolutionWrites(
     jobIds: string[],
     materialCode: string,
@@ -561,30 +598,36 @@ async function collectJobBOMResolutionWrites(
     const targetCode = (materialCode || '').trim().toUpperCase();
     const typesToMatch = (materialTypesToExtinguish || []).map(t => (t || '').toUpperCase()).filter(Boolean);
 
-    // Query non transazionale (non conta come lettura della transazione)
-    const typeMap = new Map<string, string>();
-    if (typesToMatch.length > 0) {
-        const materialsSnap = await adminDb.collection('rawMaterials').get();
-        materialsSnap.docs.forEach(d => {
-            const m = d.data();
-            if (m.code && m.type) typeMap.set(String(m.code).toUpperCase(), String(m.type).toUpperCase());
-        });
-    }
-
     // TUTTE le letture transazionali delle commesse prima di qualsiasi scrittura
     const lookups = [];
     for (const rawId of uniqueIds) {
         lookups.push(await getJobOrderRefAndSnap(rawId, transaction));
     }
 
+    const jobEntries = lookups
+        .filter(({ jobSnap }) => jobSnap.exists)
+        .map(({ jobRef, jobSnap }) => ({
+            jobRef,
+            jobData: jobSnap.data() as JobOrder,
+        }))
+        .filter(({ jobData }) => Array.isArray(jobData.billOfMaterials) && jobData.billOfMaterials.length > 0);
+
+    if (jobEntries.length === 0) return [];
+
+    // Query mirata non transazionale solo sui codici BOM pendenti (chunk <= 30, zero full-scan rawMaterials)
+    const typeMap = typesToMatch.length > 0
+        ? await fetchMaterialTypesMapForJobs(
+            jobEntries.map((e) => e.jobData),
+            targetCode ? [targetCode] : []
+        )
+        : new Map<string, string>();
+
     const writesByPath = new Map<string, JobBOMResolutionWrite>();
-    for (const { jobRef, jobSnap } of lookups) {
-        if (!jobSnap.exists || writesByPath.has(jobRef.path)) continue;
-        const jobData = jobSnap.data() as JobOrder;
-        if (!jobData.billOfMaterials || jobData.billOfMaterials.length === 0) continue;
+    for (const { jobRef, jobData } of jobEntries) {
+        if (writesByPath.has(jobRef.path)) continue;
 
         let modified = false;
-        const updatedBOM = jobData.billOfMaterials.map(item => {
+        const updatedBOM = (jobData.billOfMaterials || []).map(item => {
             const compCode = (item.component || '').trim().toUpperCase();
             const alreadyWithdrawn = item.status === 'withdrawn' && item.withdrawn;
             if (alreadyWithdrawn) return item;
@@ -621,29 +664,22 @@ export async function resolveJobBOMCommitmentsByType(
         return;
     }
 
-    // 1. Pre-mappa i tipi di materiale per evitare lookup ripetuti se possibile
-    // Recuperiamo le anagrafiche materiali coinvolte
-    const materialsSnap = await adminDb.collection('rawMaterials').get();
-    const typeMap = new Map<string, string>();
-    materialsSnap.docs.forEach(d => {
-        const m = d.data();
-        if (m.code) typeMap.set(m.code.toUpperCase(), m.type.toUpperCase());
-    });
+    const uniqueIds = Array.from(new Set(jobIds.filter(Boolean)));
+    const lookups = await Promise.all(uniqueIds.map((rawId) => getJobOrderRefAndSnap(rawId)));
+    const jobEntries = lookups
+        .filter(({ jobSnap }) => jobSnap.exists)
+        .map(({ jobRef, jobSnap }) => ({ jobRef, jobData: jobSnap.data() as JobOrder }))
+        .filter(({ jobData }) => Array.isArray(jobData.billOfMaterials) && jobData.billOfMaterials.length > 0);
 
+    if (jobEntries.length === 0) return;
+
+    const typeMap = await fetchMaterialTypesMapForJobs(jobEntries.map((e) => e.jobData));
     const typesToMatch = materialTypesToExtinguish.map(t => t.toUpperCase());
 
-    for (const rawId of jobIds) {
-        const lookup = await getJobOrderRefAndSnap(rawId, transaction);
-        const jobRef = lookup.jobRef;
-        const snap = lookup.jobSnap;
-        if (!snap.exists) continue;
-
-        const jobData = snap.data() as JobOrder;
-        if (!jobData.billOfMaterials || jobData.billOfMaterials.length === 0) continue;
-
+    for (const { jobRef, jobData } of jobEntries) {
         let modified = false;
-        const updatedBOM = jobData.billOfMaterials.map(item => {
-            const compCode = item.component?.toUpperCase() || '';
+        const updatedBOM = (jobData.billOfMaterials || []).map(item => {
+            const compCode = item.component?.trim().toUpperCase() || '';
             const compType = typeMap.get(compCode);
 
             // Matching: se il tipo corrisponde ed è tra quelli da estinguere
@@ -1832,79 +1868,53 @@ export async function findLastWeightForLotto(materialId: string | undefined, lot
         };
     };
 
-    // 1. Se materialId è già noto, risolvi direttamente senza scansionare tutto
-    if (materialId) {
-        const mSnap = await adminDb.collection("rawMaterials").doc(materialId).get();
-        if (mSnap.exists) {
-            const matData = { id: mSnap.id, ...convertTimestampsToDates(mSnap.data()) } as RawMaterial;
-            const hasBatch = (matData.batches || []).some((b) => normStockLot(b.lotto) === targetNorm);
-            if (hasBatch) {
-                return await buildHydratedLottoPayload(matData);
+    return resolveLottoLookupTargeted<RawMaterial, any>({
+        materialId,
+        lotto: cleanLotto,
+        normLotto: normStockLot,
+        fetchMaterialById: async (id) => {
+            const mSnap = await adminDb.collection("rawMaterials").doc(id).get();
+            if (!mSnap.exists) return null;
+            return { id: mSnap.id, ...convertTimestampsToDates(mSnap.data()) } as RawMaterial;
+        },
+        fetchApprovedInventoryRecordsByLotto: async (lottoStr) => {
+            const candidates = chunkQueryValues([lottoStr, lottoStr.toUpperCase()], 30)[0] || [lottoStr];
+            const snap = candidates.length === 1
+                ? await adminDb
+                    .collection("inventoryRecords")
+                    .where("lotto", "==", candidates[0])
+                    .where("status", "==", "approved")
+                    .get()
+                : await adminDb
+                    .collection("inventoryRecords")
+                    .where("lotto", "in", candidates)
+                    .where("status", "==", "approved")
+                    .get();
+            return snap.docs.map((d) => ({ ...d.data(), id: d.id } as InventoryRecord));
+        },
+        buildPayload: buildHydratedLottoPayload,
+        scanAllMaterialsFallback: async () => {
+            // Solo quando materialId è assente (scansione diretta di un barcode lotto senza materiale noto)
+            const materialsSnap = await adminDb.collection("rawMaterials").get();
+            let fallbackExhaustedPayload: any = null;
+
+            for (const mDoc of materialsSnap.docs) {
+                const mData = { id: mDoc.id, ...convertTimestampsToDates(mDoc.data()) } as RawMaterial;
+                const hasMatchingBatch = (mData.batches || []).some((b) => normStockLot(b.lotto) === targetNorm);
+                if (hasMatchingBatch) {
+                    const payload = await buildHydratedLottoPayload(mData);
+                    if ((payload.availableUnits || 0) > 0.001) {
+                        return payload;
+                    }
+                    if (!fallbackExhaustedPayload) {
+                        fallbackExhaustedPayload = payload;
+                    }
+                }
             }
-        }
-    }
 
-    // 2. Lookup da inventoryRecords approvati per ottenere il materialId associato al lotto + metadati tara,
-    //    ma restituendo sempre il residuo idratato SSoT (currentWeightKg / currentQuantity) post-prelievi!
-    let snap = await adminDb
-        .collection("inventoryRecords")
-        .where("lotto", "==", cleanLotto)
-        .where("status", "==", "approved")
-        .get();
-
-    // FASE 117-BIS: Fallback case-insensitive/maiuscolo su inventoryRecords prima dello scan su rawMaterials
-    if (snap.empty && cleanLotto.toUpperCase() !== cleanLotto) {
-        snap = await adminDb
-            .collection("inventoryRecords")
-            .where("lotto", "==", cleanLotto.toUpperCase())
-            .where("status", "==", "approved")
-            .get();
-    }
-
-    if (!snap.empty) {
-        const records = snap.docs
-            .map(d => ({ ...d.data(), id: d.id } as InventoryRecord))
-            .filter(r => !materialId || r.materialId === materialId);
-        records.sort((a, b) => {
-            const timeA = a.recordedAt?.toMillis?.() || new Date(a.recordedAt).getTime();
-            const timeB = b.recordedAt?.toMillis?.() || new Date(b.recordedAt).getTime();
-            return timeB - timeA;
-        });
-
-        const rec = records[0];
-        if (rec) {
-            const mSnap = await adminDb.collection("rawMaterials").doc(rec.materialId).get();
-            if (mSnap.exists) {
-                const materialData = { id: mSnap.id, ...convertTimestampsToDates(mSnap.data()) } as RawMaterial;
-                return await buildHydratedLottoPayload(materialData, {
-                    packagingId: rec.packagingId,
-                    tareWeight: rec.tareWeight,
-                    tareName: rec.tareName,
-                });
-            }
-        }
-    }
-
-    // 3. Fallback scansione su rawMaterials (normalizzato, idratato prima della selezione)
-    const materialsSnap = await adminDb.collection("rawMaterials").get();
-    let fallbackExhaustedPayload: any = null;
-
-    for (const mDoc of materialsSnap.docs) {
-        if (materialId && mDoc.id !== materialId) continue;
-        const mData = { id: mDoc.id, ...convertTimestampsToDates(mDoc.data()) } as RawMaterial;
-        const hasMatchingBatch = (mData.batches || []).some((b) => normStockLot(b.lotto) === targetNorm);
-        if (hasMatchingBatch) {
-            const payload = await buildHydratedLottoPayload(mData);
-            if ((payload.availableUnits || 0) > 0.001) {
-                return payload;
-            }
-            if (!fallbackExhaustedPayload) {
-                fallbackExhaustedPayload = payload;
-            }
-        }
-    }
-
-    return fallbackExhaustedPayload;
+            return fallbackExhaustedPayload;
+        },
+    });
 }
 
 export async function createWorkGroup(jobIds: string[], creatorId: string) {

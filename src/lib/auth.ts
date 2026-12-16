@@ -1,12 +1,11 @@
 
 
-import { collection, getDocs, doc, setDoc, query, where, updateDoc } from 'firebase/firestore';
+import { collection, getDocs, query, where } from 'firebase/firestore';
 import { db, auth } from './firebase';
 import type { Operator } from './mock-data';
-import { signInWithEmailAndPassword, signOut, type User } from 'firebase/auth';
+import { signInWithEmailAndPassword } from 'firebase/auth';
 
 const AUTH_KEY = 'prodtime_tracker_auth';
-const AUTH_EMAIL_DOMAIN = 'prodfastxcan.app';
 
 // Helper to store operator data in local storage
 export const storeOperator = (operator: Operator | null) => {
@@ -65,9 +64,11 @@ export async function login(username: string, password_used: string): Promise<vo
  */
 export async function logout(): Promise<void> {
   try {
-    // We no longer clear the operator's activeJobId here.
-    // The state should persist across login sessions.
-    // If an operator needs to be freed, it should happen when they pause or complete a task.
+    if (typeof window !== 'undefined') {
+      await fetch('/api/auth/session', { method: 'DELETE' }).catch((err) => {
+        console.warn("Errore rimozione cookie sessione server durante logout:", err);
+      });
+    }
     await auth.signOut();
   } catch (error) {
     console.error("Error signing out from Firebase:", error);

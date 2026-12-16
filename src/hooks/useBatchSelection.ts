@@ -2,6 +2,7 @@ import { useState, useCallback, useEffect, useRef } from 'react';
 import { UseFormReturn } from 'react-hook-form';
 import { findLastWeightForLotto, getLotInfoForMaterial } from '@/app/scan-job/actions';
 import { extractHydratedLots, normStockLot, type HydratedLotInfo } from '@/lib/stock-logic';
+import { hasHydratedMaterialBatches } from '@/lib/firestore-query-utils';
 import type { RawMaterial } from '@/types';
 
 interface UseBatchSelectionProps {
@@ -54,6 +55,9 @@ export function useBatchSelection({
     }
   }, [hydratedMaterial, lottoValue]);
 
+  const hydratedMaterialRef = useRef<RawMaterial | null | undefined>(hydratedMaterial);
+  hydratedMaterialRef.current = hydratedMaterial;
+
   const updateBatchInfo = useCallback(async (lotto: string) => {
     if (!materialId || !lotto) return;
     const cleanLotto = lotto.trim();
@@ -63,12 +67,29 @@ export function useBatchSelection({
 
     setIsLoading(true);
     try {
-      const [lottoData, lots] = await Promise.all([
-        findLastWeightForLotto(materialId, cleanLotto),
-        getLotInfoForMaterial(materialId)
-      ]);
+      const currentHydrated = hydratedMaterialRef.current;
+      const canUseInMemoryLots =
+        Boolean(currentHydrated) &&
+        currentHydrated?.id === materialId &&
+        hasHydratedMaterialBatches(currentHydrated);
 
-      const matched = lots.find(l => normStockLot(l.lotto) === targetNorm) || null;
+      const inMemoryLots = canUseInMemoryLots ? extractHydratedLots(currentHydrated!) : null;
+      const inMemoryMatch = inMemoryLots?.find((l) => normStockLot(l.lotto) === targetNorm) || null;
+
+      // Se il materiale è già idratato in memoria e il lotto non è presente nei batches[], evita chiamate duplicate:
+      // interroga solo findLastWeightForLotto per eventuale tara/imballo su inventoryRecords approvati (zero full-scan).
+      const lottoData = await findLastWeightForLotto(materialId, cleanLotto);
+
+      let lots: HydratedLotInfo[];
+      if (lottoData?.material) {
+        lots = extractHydratedLots(lottoData.material);
+      } else if (inMemoryLots) {
+        lots = inMemoryLots;
+      } else {
+        lots = await getLotInfoForMaterial(materialId);
+      }
+
+      const matched = lots.find(l => normStockLot(l.lotto) === targetNorm) || inMemoryMatch;
       setLotAvailability(matched);
       setBatchMetadata(lottoData);
 

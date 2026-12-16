@@ -1,20 +1,18 @@
-
 "use client";
 
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
-import { onAuthStateChanged, type User } from 'firebase/auth';
+import { onAuthStateChanged, onIdTokenChanged, type User } from 'firebase/auth';
 import { auth, db } from '@/lib/firebase';
-import { storeOperator, getOperator } from '@/lib/auth';
+import { storeOperator, getOperator, logout as firebaseLogout } from '@/lib/auth';
 import type { Operator } from '@/types';
 import { useRouter, usePathname } from 'next/navigation';
-import { collection, query, where, getDocs, doc, setDoc, updateDoc, onSnapshot, deleteField } from 'firebase/firestore';
-import { logout as firebaseLogout } from '@/lib/auth';
+import { collection, query, where, getDocs, doc, setDoc, onSnapshot } from 'firebase/firestore';
 import { withNetworkRetry, emitNetworkStatus, handleFirestoreListenerError } from '@/lib/network-resilience';
 import { clearStoragePreservingDevicePrefs } from '@/lib/qr-scanner-utils';
 import { toast } from '@/hooks/use-toast';
 
-const ACTIVE_MATERIAL_SESSION_KEY_PREFIX = 'prodtime_tracker_active_material_sessions_';
 const LAST_LOGIN_TIMESTAMP_KEY = 'last_login_timestamp';
+const SESSION_COOKIE_REFRESH_INTERVAL_MS = 12 * 60 * 60 * 1000; // 12 ore per rinnovare il cookie da 5 giorni sui tablet always-on
 
 interface AuthContextType {
   user: User | null;
@@ -38,21 +36,84 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const operatorRef = useRef(operator);
   operatorRef.current = operator;
 
+  const lastSyncedTokenRef = useRef<string | null>(null);
+  const lastSyncedUidRef = useRef<string | null>(null);
+  const lastSessionSyncAtRef = useRef<number>(0);
+  const inFlightSessionSyncRef = useRef<Promise<boolean> | null>(null);
+
+  const syncServerSessionCookie = useCallback(
+    async (firebaseUser: User, options?: { force?: boolean }): Promise<boolean> => {
+      const uidChanged = lastSyncedUidRef.current !== firebaseUser.uid;
+      const elapsed = Date.now() - lastSessionSyncAtRef.current;
+
+      if (!options?.force && !uidChanged && elapsed < SESSION_COOKIE_REFRESH_INTERVAL_MS) {
+        return true;
+      }
+
+      if (inFlightSessionSyncRef.current) {
+        return inFlightSessionSyncRef.current;
+      }
+
+      const task = (async () => {
+        try {
+          const idToken = await firebaseUser.getIdToken();
+          if (!options?.force && !uidChanged && lastSyncedTokenRef.current === idToken && elapsed < SESSION_COOKIE_REFRESH_INTERVAL_MS) {
+            return true;
+          }
+
+          await withNetworkRetry(
+            async () => {
+              const res = await fetch('/api/auth/session', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ idToken }),
+              });
+              if (res.status >= 500) {
+                throw new Error(`HTTP ${res.status} on session sync`);
+              }
+              if (!res.ok) {
+                throw new Error(`Session sync refused with HTTP ${res.status}`);
+              }
+              return res;
+            },
+            { shouldRetryOnError: true, errorRetryCount: 3, errorRetryInterval: 2000 }
+          );
+
+          lastSyncedTokenRef.current = idToken;
+          lastSyncedUidRef.current = firebaseUser.uid;
+          lastSessionSyncAtRef.current = Date.now();
+          return true;
+        } catch (sessionErr) {
+          console.error("Errore sincronizzazione cookie sessione server (/api/auth/session):", sessionErr);
+          return false;
+        } finally {
+          inFlightSessionSyncRef.current = null;
+        }
+      })();
+
+      inFlightSessionSyncRef.current = task;
+      return task;
+    },
+    []
+  );
+
   const fullLogout = useCallback(async () => {
+    lastSyncedTokenRef.current = null;
+    lastSyncedUidRef.current = null;
+    lastSessionSyncAtRef.current = 0;
+
     try {
       await firebaseLogout();
-      await fetch('/api/auth/session', { method: 'DELETE' });
     } catch (e) {
       console.error("Error during logout api calls", e);
     }
-    
+
     if (typeof window !== 'undefined') {
       clearStoragePreservingDevicePrefs(window.localStorage);
       sessionStorage.clear();
       window.location.href = '/';
     }
   }, []);
-
 
   const fetchOperatorProfile = useCallback(async (firebaseUser: User): Promise<Operator | null> => {
     // Strategy 1: Find by UID (most efficient and secure)
@@ -77,10 +138,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         return { ...data, uid: data.isArchived ? data.uid : firebaseUser.uid, id: activeDoc.id } as Operator;
       }
     }
-    
+
     return null; // No profile found
   }, []);
-  
+
   const userRef = useRef(user);
   userRef.current = user;
 
@@ -105,14 +166,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     // This listener handles the forced logout mechanism.
     const logoutTriggerRef = doc(db, 'system', 'logoutTrigger');
-    
+
     const unsubscribe = onSnapshot(logoutTriggerRef, (docSnap) => {
       const currentOperator = operatorRef.current;
       // We only care about this if a non-admin user is logged in.
       if (!currentOperator || currentOperator.role === 'admin') {
         return;
       }
-      
+
       if (docSnap.exists()) {
         const data = docSnap.data();
         const forceLogoutTimestamp = data.timestamp;
@@ -121,7 +182,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
         if (forceLogoutTimestamp && (!lastLoginTimestamp || forceLogoutTimestamp > lastLoginTimestamp)) {
             console.log("Forced logout signal received from admin. Logging out operator.");
-            fullLogout();
+            void fullLogout();
         }
       }
     }, (error) => {
@@ -131,20 +192,21 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return () => unsubscribe();
   }, [fullLogout]);
 
-
-  // Effect for auto-logout on mobile devices when app is backgrounded
+  // Effect for auto-logout on mobile devices when app is backgrounded, plus silent cookie refresh on desktop wake
   useEffect(() => {
     const handleVisibilityChange = () => {
-      // A simple regex to check for mobile user agents.
       const isMobile = typeof navigator !== 'undefined' && /Mobi|Android/i.test(navigator.userAgent);
-      
       const currentUser = userRef.current;
       const currentOperator = operatorRef.current;
-      
-      // We only want to auto-logout on mobile devices for non-admin users when the page is hidden.
+
       if (isMobile && document.visibilityState === 'hidden' && currentUser && currentOperator && currentOperator.role !== 'admin') {
           console.log("App hidden on mobile, logging out user.");
-          fullLogout();
+          void fullLogout();
+          return;
+      }
+
+      if (document.visibilityState === 'visible' && currentUser) {
+          void syncServerSessionCookie(currentUser);
       }
     };
 
@@ -153,13 +215,22 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return () => {
         document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
-  }, [fullLogout]);
+  }, [fullLogout, syncServerSessionCookie]);
 
+  // Rinnovo automatico cookie HttpOnly server-side su rotazione token Firebase (tablet always-on > 5gg)
+  useEffect(() => {
+    const tokenUnsubscribe = onIdTokenChanged(auth, (firebaseUser) => {
+      if (!firebaseUser) return;
+      void syncServerSessionCookie(firebaseUser);
+    });
+    return () => tokenUnsubscribe();
+  }, [syncServerSessionCookie]);
 
   // Effect to handle fetching auth state and listening for real-time operator updates
   useEffect(() => {
     let operatorUnsubscribe: (() => void) | null = null;
-    
+    let isDisposed = false;
+
     const authUnsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
       // Clean up previous operator listener if it exists
       if (operatorUnsubscribe) {
@@ -170,23 +241,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (firebaseUser) {
         let operatorProfile: Operator | null = null;
         try {
-          // Sync the token with the server using Session Cookies (resiliente a 503/network blips)
-          const idToken = await firebaseUser.getIdToken();
-          await withNetworkRetry(
-            async () => {
-              const res = await fetch('/api/auth/session', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ idToken }),
-              });
-              if (res.status >= 500) {
-                throw new Error(`HTTP ${res.status} on session sync`);
-              }
-              return res;
-            },
-            { shouldRetryOnError: true, errorRetryCount: 3, errorRetryInterval: 2000 }
-          ).catch((sessionErr) => {
-            console.warn("Avviso sync session cookie (rete temporaneamente instabile):", sessionErr);
+          await syncServerSessionCookie(firebaseUser, {
+            force: lastSyncedUidRef.current !== firebaseUser.uid,
           });
 
           operatorProfile = await withNetworkRetry(
@@ -199,6 +255,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           operatorProfile = operatorRef.current || getOperator();
         }
 
+        if (isDisposed) return;
+
         if (operatorProfile) {
           if (operatorProfile.isArchived === true) {
             toast({
@@ -207,7 +265,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
               description: "Account dismesso: contatta l'amministrazione.",
             });
             await fullLogout();
-            setLoading(false);
+            if (!isDisposed) setLoading(false);
             return;
           }
 
@@ -219,6 +277,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           // Then, set up the real-time listener for subsequent updates
           const operatorDocRef = doc(db, 'operators', operatorProfile.id);
           operatorUnsubscribe = onSnapshot(operatorDocRef, (docSnap) => {
+            if (isDisposed) return;
             emitNetworkStatus({ reconnecting: false });
             if (docSnap.exists()) {
                 const updatedOperator = { ...docSnap.data(), id: docSnap.id } as Operator;
@@ -236,7 +295,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             } else {
                 // The operator document was deleted, force a logout.
                 console.error(`Operator document for ${operatorProfile.email} was deleted. Forcing logout.`);
-                fullLogout();
+                void fullLogout();
             }
           }, (error) => {
              handleFirestoreListenerError('AuthProvider:operator', error);
@@ -268,27 +327,30 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             }
             // If already on a specific page (e.g. /admin/programmazione), preserve pathname and stay there!
           }
-          
+
         } else {
           console.error(`Auth consistency error: Firebase user ${firebaseUser.email} exists but has no matching operator profile. Forcing logout.`);
           await fullLogout();
         }
       } else {
+        lastSyncedTokenRef.current = null;
+        lastSyncedUidRef.current = null;
+        lastSessionSyncAtRef.current = 0;
         setUser(null);
         setOperator(null);
         storeOperator(null);
       }
-      setLoading(false);
+      if (!isDisposed) setLoading(false);
     });
 
     return () => {
+        isDisposed = true;
         authUnsubscribe();
         if (operatorUnsubscribe) {
             operatorUnsubscribe();
         }
     };
-  }, [fetchOperatorProfile, fullLogout, router]);
-
+  }, [fetchOperatorProfile, fullLogout, router, syncServerSessionCookie]);
 
   return (
     <AuthContext.Provider value={{ user, operator, loading, logout: fullLogout, refetchOperator }}>

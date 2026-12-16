@@ -266,8 +266,19 @@ export function JobQuickDetailDialog({
   const { toast } = useToast();
   const { user } = useAuth();
   const masterData = useMasterData();
+  const { ensureOperatorsLoaded, ensureRawMaterialsLoaded } = masterData;
   const operatorsList = operatorsProp && operatorsProp.length > 0 ? operatorsProp : masterData.operators;
   const effectiveMaterialsMap = materialsMap && materialsMap.size > 0 ? materialsMap : masterData.rawMaterialsMap;
+
+  useEffect(() => {
+    if (!open) return;
+    if (!operatorsProp || operatorsProp.length === 0) {
+      void ensureOperatorsLoaded();
+    }
+    if (!materialsMap || materialsMap.size === 0) {
+      void ensureRawMaterialsLoaded();
+    }
+  }, [open, operatorsProp, materialsMap, ensureOperatorsLoaded, ensureRawMaterialsLoaded]);
 
   const [activeTab, setActiveTab] = useState<'phases' | 'mrp'>('phases');
   const [expandedPhaseIds, setExpandedPhaseIds] = useState<Set<string>>(() => new Set());

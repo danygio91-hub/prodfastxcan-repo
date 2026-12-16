@@ -1,16 +1,13 @@
-
 "use client";
 
-import React, { createContext, useContext, useCallback, ReactNode, useState, useEffect } from 'react';
-import type { ActiveMaterialSessionData, RawMaterialType, IndependentMaterialSession } from '@/types';
+import React, { createContext, useContext, useCallback, useRef, ReactNode, useState, useEffect } from 'react';
+import type { RawMaterialType, IndependentMaterialSession } from '@/types';
 import { useAuth } from '@/components/auth/AuthProvider';
 import { canManageGlobalSessions, getOperatorSessionIdentityIds } from '@/lib/permissions-utils';
-import { collection, query, where, onSnapshot, Timestamp } from 'firebase/firestore';
+import { collection, query, where, onSnapshot } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { startIndependentSession, addJobsToSession, closeIndependentSession } from '@/app/actions/material-sessions';
 import { handleFirestoreListenerError } from '@/lib/network-resilience';
-
-type MaterialSessionCategory = 'TRECCIA' | 'TUBI' | 'GUAINA';
 
 interface ActiveMaterialSessionContextType {
   activeSessions: IndependentMaterialSession[];
@@ -28,12 +25,21 @@ export const ActiveMaterialSessionProvider = ({ children }: { children: ReactNod
   const [activeSessions, setActiveSessions] = useState<IndependentMaterialSession[]>([]);
   const [isListenerLoading, setIsListenerLoading] = useState(true);
 
+  const userUid = user?.uid ?? null;
+  const operatorId = operator?.id ?? null;
+  const canGlobal = canManageGlobalSessions(operator);
+  const identityIds = userUid ? getOperatorSessionIdentityIds(operator, userUid) : [];
+  const identityKey = identityIds.join('|');
+
+  const operatorRef = useRef(operator);
+  operatorRef.current = operator;
+
   const isLoading = authLoading || isListenerLoading;
 
   useEffect(() => {
     if (authLoading) return;
 
-    if (!user) {
+    if (!userUid) {
       setActiveSessions([]);
       setIsListenerLoading(false);
       return;
@@ -42,7 +48,7 @@ export const ActiveMaterialSessionProvider = ({ children }: { children: ReactNod
     const sessionsRef = collection(db, "materialSessions");
     let q;
 
-    if (canManageGlobalSessions(operator)) {
+    if (canGlobal) {
       // Global View: All open sessions
       q = query(
         sessionsRef,
@@ -50,16 +56,16 @@ export const ActiveMaterialSessionProvider = ({ children }: { children: ReactNod
       );
     } else {
       // Personal View: supporta sia operator.id (op-...) sia Firebase user.uid
-      const identityIds = getOperatorSessionIdentityIds(operator, user.uid);
-      if (identityIds.length === 0) {
+      const resolvedIds = identityKey ? identityKey.split('|').filter(Boolean) : [];
+      if (resolvedIds.length === 0) {
         setActiveSessions([]);
         setIsListenerLoading(false);
         return;
       }
       q =
-        identityIds.length === 1
-          ? query(sessionsRef, where("operatorId", "==", identityIds[0]), where("status", "==", "open"))
-          : query(sessionsRef, where("operatorId", "in", identityIds), where("status", "==", "open"));
+        resolvedIds.length === 1
+          ? query(sessionsRef, where("operatorId", "==", resolvedIds[0]), where("status", "==", "open"))
+          : query(sessionsRef, where("operatorId", "in", resolvedIds), where("status", "==", "open"));
     }
 
     const unsubscribe = onSnapshot(q, (snapshot) => {
@@ -76,15 +82,16 @@ export const ActiveMaterialSessionProvider = ({ children }: { children: ReactNod
     });
 
     return () => unsubscribe();
-  }, [user, operator, authLoading]);
+  }, [authLoading, userUid, operatorId, canGlobal, identityKey]);
 
   const getSessionByMaterialId = useCallback((materialId: string): IndependentMaterialSession | undefined => {
     return activeSessions.find(s => s.materialId === materialId);
   }, [activeSessions]);
 
-  const startSession = useCallback(async (sessionData: Omit<IndependentMaterialSession, 'id' | 'startedAt' | 'status' | 'operatorId' | 'operatorName'>, type: RawMaterialType) => {
-    if (!user || !operator) return { success: false, message: "Utente non autorizzato." };
-    
+  const startSession = useCallback(async (sessionData: Omit<IndependentMaterialSession, 'id' | 'startedAt' | 'status' | 'operatorId' | 'operatorName'>, _type: RawMaterialType) => {
+    const currentOp = operatorRef.current;
+    if (!userUid || !currentOp) return { success: false, message: "Utente non autorizzato." };
+
     // Check for existing session for same material/lotto (optional but good)
     if (activeSessions.some(s => s.materialId === sessionData.materialId && (s.lotto === sessionData.lotto || (!s.lotto && !sessionData.lotto)))) {
       return { success: false, message: "Esiste già una sessione aperta per questo materiale." };
@@ -92,10 +99,10 @@ export const ActiveMaterialSessionProvider = ({ children }: { children: ReactNod
 
     return await startIndependentSession({
       ...sessionData,
-      operatorId: operator.id || user.uid,
-      operatorName: operator.nome
+      operatorId: currentOp.id || userUid,
+      operatorName: currentOp.nome
     });
-  }, [user, operator, activeSessions]);
+  }, [userUid, operatorId, activeSessions]);
 
   const addJobToSession = useCallback(async (sessionId: string, jobIds: string[]) => {
     return await addJobsToSession(sessionId, jobIds);
@@ -106,13 +113,13 @@ export const ActiveMaterialSessionProvider = ({ children }: { children: ReactNod
   }, []);
 
   return (
-    <ActiveMaterialSessionContext.Provider value={{ 
-      activeSessions, 
-      startSession, 
-      addJobToSession, 
-      closeSession, 
-      getSessionByMaterialId, 
-      isLoading 
+    <ActiveMaterialSessionContext.Provider value={{
+      activeSessions,
+      startSession,
+      addJobToSession,
+      closeSession,
+      getSessionByMaterialId,
+      isLoading
     }}>
       {children}
     </ActiveMaterialSessionContext.Provider>

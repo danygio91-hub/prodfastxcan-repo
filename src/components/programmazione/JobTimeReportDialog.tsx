@@ -139,6 +139,14 @@ export function JobTimeReportDialog({
   const { user, operator } = useAuth();
   const { toast } = useToast();
   const masterData = useMasterData();
+  const { ensureOperatorsLoaded } = masterData;
+
+  useEffect(() => {
+    if (!open) return;
+    if (!operatorsProp || operatorsProp.length === 0) {
+      void ensureOperatorsLoaded();
+    }
+  }, [open, operatorsProp, ensureOperatorsLoaded]);
 
   const operatorsList = useMemo(
     () => (operatorsProp && operatorsProp.length > 0 ? operatorsProp : masterData.operators || []),

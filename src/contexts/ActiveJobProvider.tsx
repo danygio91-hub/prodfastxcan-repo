@@ -1,13 +1,11 @@
-
 "use client";
 
-import React, { createContext, useContext, useState, useEffect, useCallback, ReactNode } from 'react';
-import type { JobOrder, WorkGroup, Operator } from '@/types';
+import React, { createContext, useContext, useState, useEffect, useCallback, useRef, ReactNode } from 'react';
+import type { JobOrder } from '@/types';
 import { db } from '@/lib/firebase';
-import { doc, getDoc, updateDoc } from 'firebase/firestore';
+import { doc, updateDoc } from 'firebase/firestore';
 import { useAuth } from '@/components/auth/AuthProvider';
 import { handleFirestoreListenerError } from '@/lib/network-resilience';
-
 
 interface ActiveJobContextType {
   activeJob: JobOrder | null;
@@ -21,8 +19,6 @@ interface ActiveJobContextType {
   clearUpdatesIndicator: () => void;
 }
 
-
-
 const ActiveJobContext = createContext<ActiveJobContextType | undefined>(undefined);
 
 export const ActiveJobProvider = ({ children }: { children: ReactNode }) => {
@@ -31,28 +27,36 @@ export const ActiveJobProvider = ({ children }: { children: ReactNode }) => {
   const { operator, loading: authLoading } = useAuth();
   const [isStatusBarHighlighted, setIsStatusBarHighlightedState] = useState(false);
   const [hasPendingUpdates, setHasPendingUpdates] = useState(false);
-  const syncPulseRef = React.useRef<number | undefined>(operator?.syncPulse);
+  const syncPulseRef = useRef<number | undefined>(operator?.syncPulse);
 
-  
+  const operatorId = operator?.id ?? null;
+  const operatorActiveJobDocId = operator?.activeJobDocId ?? null;
+  const operatorActiveJobId = operator?.activeJobId ?? null;
+
+  const operatorRef = useRef(operator);
+  operatorRef.current = operator;
+
   const [localViewedJobId, setLocalViewedJobId] = useState<string | null>(null);
 
   // The source of truth for the active job ID is local (scanned) or the operator context (active work)
-  const activeJobId = localViewedJobId || operator?.activeJobDocId || operator?.activeJobId || null;
+  const activeJobId = localViewedJobId || operatorActiveJobDocId || operatorActiveJobId || null;
 
   const setActiveJobId = useCallback(async (jobId: string | null) => {
-    if (!operator) return;
+    const currentOperator = operatorRef.current;
+    if (!currentOperator) return;
     try {
         if (jobId === null) {
             // FASE 76: Abbandono esplicito — chiude eventuali workPeriods aperti (end === null) nel DB prima di azzerare activeJobId
-            const previousJobId = localViewedJobId || operator.activeJobDocId || operator.activeJobId || null;
+            const previousJobId =
+              localViewedJobId || currentOperator.activeJobDocId || currentOperator.activeJobId || null;
             setLocalViewedJobId(null);
             setActiveJobState(null);
             try {
                 const { abandonOperatorActiveJob } = await import('@/app/scan-job/actions');
-                await abandonOperatorActiveJob(operator.id, previousJobId);
+                await abandonOperatorActiveJob(currentOperator.id, previousJobId);
             } catch {
-                const operatorRef = doc(db, "operators", operator.id);
-                await updateDoc(operatorRef, {
+                const operatorRefDoc = doc(db, "operators", currentOperator.id);
+                await updateDoc(operatorRefDoc, {
                     activeJobId: null,
                     activeJobDocId: null,
                     activePhaseName: null,
@@ -67,14 +71,12 @@ export const ActiveJobProvider = ({ children }: { children: ReactNode }) => {
     } catch (error) {
         console.error("Failed to update active job ID on operator profile", error);
     }
-  }, [operator, localViewedJobId]);
+  }, [operatorId, localViewedJobId]);
 
+  const setActiveJobIdRef = useRef(setActiveJobId);
+  setActiveJobIdRef.current = setActiveJobId;
 
   const [refreshKey, setRefreshKey] = useState(0);
-
-  const fetchJobById = useCallback(async (id: string) => {
-    // This function is kept for signature compatibility but we rely on onSnapshot now.
-  }, []);
 
   const refreshJob = useCallback(() => {
     setRefreshKey(prev => prev + 1);
@@ -91,7 +93,7 @@ export const ActiveJobProvider = ({ children }: { children: ReactNode }) => {
         setIsLoading(false);
         return;
     }
-    
+
     let unsubscribe: (() => void) | null = null;
     let isCancelled = false;
 
@@ -101,17 +103,20 @@ export const ActiveJobProvider = ({ children }: { children: ReactNode }) => {
             // BACKEND CALL: Resolve visual string (e.g., '241/PF.1-1') to TRUE Document ID (e.g., '241-PF1-1')
             const { getTrueJobId } = await import('@/app/scan-job/actions');
             const result = await getTrueJobId(activeJobId);
-            
+
             if (isCancelled) return;
 
             if (result.success && result.trueId) {
                 const isWorkGroup = result.trueId.startsWith('group-');
                 const collectionName = isWorkGroup ? 'workGroups' : 'jobOrders';
-                const { onSnapshot, doc } = await import('firebase/firestore');
-                
-                const jobRef = doc(db, collectionName, result.trueId);
-                
+                const { onSnapshot, doc: firestoreDoc } = await import('firebase/firestore');
+
+                if (isCancelled) return;
+
+                const jobRef = firestoreDoc(db, collectionName, result.trueId);
+
                 unsubscribe = onSnapshot(jobRef, (docSnap) => {
+                    if (isCancelled) return;
                     if (docSnap.exists()) {
                         const data = docSnap.data();
                         const jobWithDates: any = JSON.parse(JSON.stringify(data), (key, value) => {
@@ -120,8 +125,8 @@ export const ActiveJobProvider = ({ children }: { children: ReactNode }) => {
                              }
                              return value;
                         });
-                        
-                        const jobToSet: JobOrder = isWorkGroup 
+
+                        const jobToSet: JobOrder = isWorkGroup
                           ? {
                               id: docSnap.id,
                               ordinePF: jobWithDates.jobOrderPFs?.join(', ') || 'Gruppo',
@@ -146,11 +151,14 @@ export const ActiveJobProvider = ({ children }: { children: ReactNode }) => {
                               problemNotes: jobWithDates.problemNotes,
                               problemReportedBy: jobWithDates.problemReportedBy,
                           }
-                          : jobWithDates;
-            
+                          : {
+                              ...jobWithDates,
+                              id: docSnap.id,
+                          };
+
                         setActiveJobState(jobToSet);
                     } else {
-                        setActiveJobId(null);
+                        void setActiveJobIdRef.current(null);
                         setActiveJobState(null);
                     }
                     setIsLoading(false);
@@ -159,7 +167,7 @@ export const ActiveJobProvider = ({ children }: { children: ReactNode }) => {
                     setIsLoading(false);
                 });
             } else {
-                setActiveJobId(null);
+                void setActiveJobIdRef.current(null);
                 setActiveJobState(null);
                 setIsLoading(false);
             }
@@ -177,9 +185,8 @@ export const ActiveJobProvider = ({ children }: { children: ReactNode }) => {
             unsubscribe();
         }
     };
-  }, [activeJobId, setActiveJobId, authLoading, refreshKey]);
+  }, [activeJobId, authLoading, refreshKey]);
 
-  
   const setActiveJob = useCallback((job: JobOrder | null) => {
     setActiveJobState(job);
   }, []);
@@ -193,43 +200,44 @@ export const ActiveJobProvider = ({ children }: { children: ReactNode }) => {
 
   const clearUpdatesIndicator = useCallback(() => {
     setHasPendingUpdates(false);
-    if (operator) syncPulseRef.current = operator.syncPulse;
-  }, [operator]);
+    if (operatorRef.current) {
+      syncPulseRef.current = operatorRef.current.syncPulse;
+    }
+  }, []);
 
   // Effect to watch for syncPulse from admin
   useEffect(() => {
-    if (!operator || authLoading) return;
-    
+    if (!operatorId || authLoading) return;
+
+    const currentPulse = operatorRef.current?.syncPulse;
+
     // Initial mount or session change
     if (syncPulseRef.current === undefined) {
-      syncPulseRef.current = operator.syncPulse;
+      syncPulseRef.current = currentPulse;
       return;
     }
-    
-    // Pulse detected
-    if (operator.syncPulse && operator.syncPulse !== syncPulseRef.current) {
-        setHasPendingUpdates(true);
-        syncPulseRef.current = operator.syncPulse;
-    }
-  }, [operator?.syncPulse, authLoading]);
 
+    // Pulse detected
+    if (currentPulse && currentPulse !== syncPulseRef.current) {
+        setHasPendingUpdates(true);
+        syncPulseRef.current = currentPulse;
+    }
+  }, [operatorId, operator?.syncPulse, authLoading]);
 
   return (
-    <ActiveJobContext.Provider value={{ 
-      activeJob, 
-      setActiveJob, 
-      setActiveJobId, 
-      isLoading, 
-      isStatusBarHighlighted, 
-      setIsStatusBarHighlighted, 
+    <ActiveJobContext.Provider value={{
+      activeJob,
+      setActiveJob,
+      setActiveJobId,
+      isLoading,
+      isStatusBarHighlighted,
+      setIsStatusBarHighlighted,
       refreshJob,
       hasPendingUpdates,
       clearUpdatesIndicator
     }}>
-
       {children}
     </ActiveJobContext.Provider>
-
   );
 };
 
