@@ -3,6 +3,7 @@ import {
   VIRTUAL_SESSION_2025_ID,
   applyPackagingUpdateToLotBatches,
   computeInventoryMetrics,
+  computePositiveAdjustmentBatchPlan,
   evaluateLotPackagingChange,
   evaluateLotsForInventorySession,
   getAggregatedLotsForMaterial,
@@ -1087,6 +1088,177 @@ describe('FASE 74 & FASE 106-BIS: SSoT Inventory Ledger & Universal Metrics', ()
       expect(scannedZeroLot?.scanStatus).toBe('SCANNED_PENDING');
       // Il lotto attivo non ancora battuto resta l'unico in Tab 3 (unscannedLots)
       expect(evaluated.unscannedLots.map((l) => l.lotto)).toEqual(['L-ATTIVO-1']);
+    });
+  });
+
+  describe('Compensazione Deficit Storico FIFO su Reintegro Positivo (computePositiveAdjustmentBatchPlan)', () => {
+    it('compensa il deficit FIFO storico (caricati 100, scaricati 105, residuo clampato 0 -> contato 12.00 = sub-batch 17.00, post-idratazione esatto 12.00 e isExhausted: false)', () => {
+      const material: RawMaterial = {
+        id: 'mat-fifo-deficit',
+        code: 'B0069-25',
+        description: 'Materiale con deficit FIFO',
+        type: 'TRECCIA',
+        unitOfMeasure: 'kg',
+        currentStockUnits: 0,
+        currentWeightKg: 0,
+        details: {},
+        batches: [
+          {
+            id: 'b-init',
+            lotto: 'B0069-25',
+            date: '2026-01-10T08:00:00.000Z',
+            ddt: 'DDT-10',
+            netQuantity: 100,
+            grossWeight: 100,
+            tareWeight: 0,
+            isExhausted: true,
+          },
+        ],
+      };
+      const withdrawals: MaterialWithdrawal[] = [
+        {
+          id: 'w-over',
+          type: 'PRODUZIONE',
+          source: 'production',
+          materialId: 'mat-fifo-deficit',
+          materialCode: 'B0069-25',
+          lotto: 'B0069-25',
+          consumedUnits: 105,
+          consumedWeight: 105,
+          operatorId: 'op-1',
+          operatorName: 'Mario',
+          withdrawalDate: '2026-02-01T10:00:00.000Z',
+          jobIds: ['j-1'],
+          jobOrderPFs: ['100/PF'],
+        },
+        {
+          id: 'w-cancelled-ignored',
+          type: 'PRODUZIONE',
+          source: 'production',
+          status: 'cancelled',
+          materialId: 'mat-fifo-deficit',
+          materialCode: 'B0069-25',
+          lotto: 'B0069-25',
+          consumedUnits: 50,
+          consumedWeight: 50,
+          operatorId: 'op-1',
+          operatorName: 'Mario',
+          withdrawalDate: '2026-02-02T10:00:00.000Z',
+          jobIds: ['j-1'],
+          jobOrderPFs: ['100/PF'],
+        },
+      ];
+
+      const plan = computePositiveAdjustmentBatchPlan({
+        batches: material.batches,
+        withdrawals,
+        lotto: 'B0069-25',
+        targetCountedUnits: 12.0,
+        delta: 12.0,
+      });
+
+      expect(plan.unclampedLotBalance).toBe(-5);
+      expect(plan.deficitCompensatedUnits).toBe(5);
+      expect(plan.batchNetQuantity).toBe(17);
+
+      const newBatch: RawMaterialBatch = {
+        id: 'batch-inv-ssot-rec-1',
+        inventoryRecordId: 'rec-1',
+        date: '2026-12-16T10:00:00.000Z',
+        ddt: 'RETTIFICA-INV',
+        type: 'RETTIFICA_INVENTARIO',
+        isReturn: true,
+        lotto: 'B0069-25',
+        netQuantity: plan.batchNetQuantity,
+        grossWeight: plan.batchNetQuantity,
+        tareWeight: 0,
+        isExhausted: false,
+      };
+
+      const hydratedAfter = hydrateMaterialWithWithdrawals(
+        { ...material, batches: [...(material.batches || []), newBatch] },
+        withdrawals
+      );
+      const lotsAfter = getAggregatedLotsForMaterial(hydratedAfter);
+      expect(lotsAfter).toHaveLength(1);
+      expect(lotsAfter[0].theoreticalUnits).toBe(12);
+      expect(lotsAfter[0].isExhausted).toBe(false);
+    });
+
+    it('su lotto normale senza deficit (residuo 4.40, contato 5.00 -> delta +0.60) aggiunge esattamente +0.60 portando a 5.00', () => {
+      const material: RawMaterial = {
+        id: 'mat-normal',
+        code: 'CU-NORM',
+        description: 'Materiale normale',
+        type: 'TRECCIA',
+        unitOfMeasure: 'kg',
+        currentStockUnits: 4.4,
+        currentWeightKg: 4.4,
+        details: {},
+        batches: [
+          {
+            id: 'b-1',
+            lotto: 'L-NORM',
+            date: '2026-01-10T08:00:00.000Z',
+            ddt: 'DDT-11',
+            netQuantity: 10,
+            grossWeight: 10,
+            tareWeight: 0,
+            isExhausted: false,
+          },
+        ],
+      };
+      const withdrawals: MaterialWithdrawal[] = [
+        {
+          id: 'w-1',
+          type: 'PRODUZIONE',
+          source: 'production',
+          materialId: 'mat-normal',
+          materialCode: 'CU-NORM',
+          lotto: 'L-NORM',
+          consumedUnits: 5.6,
+          consumedWeight: 5.6,
+          operatorId: 'op-1',
+          operatorName: 'Mario',
+          withdrawalDate: '2026-02-01T10:00:00.000Z',
+          jobIds: ['j-1'],
+          jobOrderPFs: ['101/PF'],
+        },
+      ];
+
+      const plan = computePositiveAdjustmentBatchPlan({
+        batches: material.batches,
+        withdrawals,
+        lotto: 'L-NORM',
+        targetCountedUnits: 5.0,
+        delta: 0.6,
+      });
+
+      expect(plan.unclampedLotBalance).toBe(4.4);
+      expect(plan.deficitCompensatedUnits).toBe(0);
+      expect(plan.batchNetQuantity).toBe(0.6);
+
+      const newBatch: RawMaterialBatch = {
+        id: 'batch-inv-ssot-rec-2',
+        inventoryRecordId: 'rec-2',
+        date: '2026-12-16T10:00:00.000Z',
+        ddt: 'RETTIFICA-INV',
+        type: 'RETTIFICA_INVENTARIO',
+        isReturn: true,
+        lotto: 'L-NORM',
+        netQuantity: plan.batchNetQuantity,
+        grossWeight: plan.batchNetQuantity,
+        tareWeight: 0,
+        isExhausted: false,
+      };
+
+      const hydratedAfter = hydrateMaterialWithWithdrawals(
+        { ...material, batches: [...(material.batches || []), newBatch] },
+        withdrawals
+      );
+      const lotsAfter = getAggregatedLotsForMaterial(hydratedAfter);
+      expect(lotsAfter[0].theoreticalUnits).toBe(5);
+      expect(lotsAfter[0].isExhausted).toBe(false);
     });
   });
 });

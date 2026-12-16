@@ -27,6 +27,7 @@ import { getItemRefAndSnap } from '@/lib/firestore-utils';
 import { getGlobalSettings } from '@/lib/settings-actions';
 import { recalculateMaterialStock } from '@/lib/stock-sync';
 import { stripDerivedBatchFields } from '@/lib/stock-logic';
+import { filterWithdrawalsForReport } from '@/lib/withdrawal-report-utils';
 
 function calculateTimeForPeriods(periods: WorkPeriod[]): number {
   return periods.reduce((acc, period) => {
@@ -395,13 +396,20 @@ export async function updateWorkPeriodsForPhase(
 
 export type EnrichedMaterialWithdrawal = MaterialWithdrawal & { materialType?: RawMaterialType; materialUnitOfMeasure?: string; };
 
-export async function getMaterialWithdrawals(range?: { from?: Date; to?: Date }) {
+export async function getMaterialWithdrawals(range?: {
+    from?: Date;
+    to?: Date;
+    includeInventoryAdjustments?: boolean;
+}) {
     await ensureAdmin();
     let q: admin.firestore.Query = adminDb.collection("materialWithdrawals");
     if (range?.from) q = q.where("withdrawalDate", ">=", admin.firestore.Timestamp.fromDate(startOfDay(range.from)));
     if (range?.to) q = q.where("withdrawalDate", "<=", admin.firestore.Timestamp.fromDate(endOfDay(range.to)));
     const snap = await q.get();
-    const withdrawals = snap.docs.map(doc => ({ id: doc.id, ...convertTimestampsToDates(doc.data()) }) as EnrichedMaterialWithdrawal);
+    const rawWithdrawals = snap.docs.map(doc => ({ id: doc.id, ...convertTimestampsToDates(doc.data()) }) as EnrichedMaterialWithdrawal);
+    const withdrawals = filterWithdrawalsForReport(rawWithdrawals, {
+        includeInventoryAdjustments: Boolean(range?.includeInventoryAdjustments),
+    });
     const mIds = [...new Set(withdrawals.map(w => w.materialId))].filter(Boolean);
     const mMap = new Map<string, RawMaterial>();
     if (mIds.length > 0) {

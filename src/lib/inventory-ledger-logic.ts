@@ -7,7 +7,12 @@ import type {
   InventoryCountingSession,
   PreviousBatchPackagingSnapshot,
 } from '@/types';
-import { hydrateMaterialWithWithdrawals, stripDerivedBatchFields } from './stock-logic';
+import {
+  hydrateMaterialWithWithdrawals,
+  resolveStrictWeightFactor,
+  stripDerivedBatchFields,
+} from './stock-logic';
+import type { GlobalSettings } from './settings-types';
 import { parseRobustDate } from './utils';
 
 export const VIRTUAL_SESSION_2025_ID = 'VIRTUAL_2025';
@@ -608,14 +613,17 @@ export function resolveRecordCountedUnits(
  */
 export function convertUnitsToWeightKg(
   units: number,
-  material?: Partial<Pick<RawMaterial, 'unitOfMeasure' | 'conversionFactor' | 'rapportoKgMt'>> | null
+  material?: Partial<Pick<RawMaterial, 'unitOfMeasure' | 'conversionFactor' | 'rapportoKgMt' | 'type'>> | null,
+  globalSettings?: Partial<GlobalSettings> | null
 ): number {
   const absUnits = Math.abs(toSafeFiniteNumber(units, 0));
   const uom = toSafeUom(material?.unitOfMeasure, 'kg');
   if (uom === 'kg') {
     return Number(absUnits.toFixed(4));
   }
-  const factor = resolveMaterialConversionFactor(material, uom);
+  const factor = globalSettings
+    ? resolveStrictWeightFactor({ ...material, unitOfMeasure: uom }, globalSettings)
+    : resolveMaterialConversionFactor(material, uom);
   return factor > 0 ? Number((absUnits * factor).toFixed(4)) : 0;
 }
 
@@ -1031,5 +1039,58 @@ export function restoreBatchPackagingsFromSnapshot(
 
   return stripDerivedBatchFields(restored);
 }
+
+export interface PositiveAdjustmentBatchPlan {
+  unclampedLotBalance: number;
+  deficitCompensatedUnits: number;
+  batchNetQuantity: number;
+}
+
+/**
+ * Calcola la dimensione netta del sub-batch di reintegro positivo tenendo conto
+ * dell'eventuale deficit storico FIFO non clampato sul lotto (`sumLoaded - sumWithdrawn < 0`).
+ * Se `unclampedLotBalance < 0`, il sub-batch compensa il deficit storico più il target contato,
+ * garantendo che dopo `hydrateMaterialWithWithdrawals` il residuo netto coincida con `targetCountedUnits`.
+ */
+export function computePositiveAdjustmentBatchPlan(params: {
+  batches?: RawMaterialBatch[] | null;
+  withdrawals?: MaterialWithdrawal[] | null;
+  lotto: string;
+  targetCountedUnits: number;
+  delta: number;
+}): PositiveAdjustmentBatchPlan {
+  const normLot = normInventoryLot(params.lotto);
+  const safeBatches = Array.isArray(params.batches) ? params.batches : [];
+  const safeWithdrawals = Array.isArray(params.withdrawals) ? params.withdrawals : [];
+
+  const sumLoaded = safeBatches
+    .filter((b) => normInventoryLot(b?.lotto) === normLot)
+    .reduce((acc, b) => acc + toSafeFiniteNumber(b?.netQuantity, 0), 0);
+
+  const sumWithdrawn = safeWithdrawals
+    .filter((w) => w && w.status !== 'cancelled' && normInventoryLot(w.lotto) === normLot)
+    .reduce((acc, w) => acc + toSafeFiniteNumber(w.consumedUnits, 0), 0);
+
+  const unclampedLotBalance = Number((sumLoaded - sumWithdrawn).toFixed(4));
+  const safeTarget = Number(toSafeFiniteNumber(params.targetCountedUnits, 0).toFixed(4));
+  const safeDelta = Number(toSafeFiniteNumber(params.delta, 0).toFixed(4));
+
+  if (unclampedLotBalance < 0) {
+    const deficitCompensatedUnits = Number(Math.abs(unclampedLotBalance).toFixed(4));
+    const batchNetQuantity = Number(Math.max(0, safeTarget - unclampedLotBalance).toFixed(4));
+    return {
+      unclampedLotBalance,
+      deficitCompensatedUnits,
+      batchNetQuantity,
+    };
+  }
+
+  return {
+    unclampedLotBalance,
+    deficitCompensatedUnits: 0,
+    batchNetQuantity: Number(Math.max(0, safeDelta).toFixed(4)),
+  };
+}
+
 
 

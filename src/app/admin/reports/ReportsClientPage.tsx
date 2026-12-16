@@ -46,6 +46,7 @@ import { useToast } from '@/hooks/use-toast';
 import { formatDisplayStock } from '@/lib/utils';
 import { useMasterData } from '@/contexts/MasterDataProvider';
 import { DEFAULT_GLOBAL_SETTINGS } from '@/lib/settings-types';
+import { filterWithdrawalsForReport, getWithdrawalProvenanceInfo } from '@/lib/withdrawal-report-utils';
 
 type OperatorsReport = Awaited<ReturnType<typeof fetchOperatorsReport>>;
 
@@ -91,6 +92,7 @@ export default function ReportsClientPage({
   const [isDeleting, setIsDeleting] = useState(false);
   const [isDeclaring, setIsDeclaring] = useState(false);
   const [hideDeclared, setHideDeclared] = useState(false);
+  const [includeInventoryAdjustments, setIncludeInventoryAdjustments] = useState(false);
   const [searchTerm, setSearchTerm] = useState('');
   const [jobsSearchTerm, setJobsSearchTerm] = useState('');
   const { user } = useAuth();
@@ -116,13 +118,18 @@ export default function ReportsClientPage({
     setIsPendingJobs(false);
   }, []);
 
-  const fetchWithdrawals = React.useCallback(async () => {
+  const fetchWithdrawals = React.useCallback(async (includeAdjOverride?: boolean) => {
     setIsPendingWithdrawals(true);
-    const data = await getMaterialWithdrawals({ from: withdrawalsDateRange?.from, to: withdrawalsDateRange?.to });
+    const includeAdj = typeof includeAdjOverride === 'boolean' ? includeAdjOverride : includeInventoryAdjustments;
+    const data = await getMaterialWithdrawals({
+      from: withdrawalsDateRange?.from,
+      to: withdrawalsDateRange?.to,
+      includeInventoryAdjustments: includeAdj,
+    });
     setWithdrawalsReport(data);
     setWithdrawalsLoaded(true);
     setIsPendingWithdrawals(false);
-  }, [withdrawalsDateRange]);
+  }, [withdrawalsDateRange, includeInventoryAdjustments]);
   
   const fetchOperators = React.useCallback(async () => {
     if (!operatorDate) return;
@@ -138,13 +145,14 @@ export default function ReportsClientPage({
   }, [operatorDate]);
   
   const filteredAndGroupedWithdrawals = useMemo(() => {
+    const baseFiltered = filterWithdrawalsForReport(withdrawalsReport, { includeInventoryAdjustments });
     const filtered = searchTerm
-        ? withdrawalsReport.filter(w =>
+        ? baseFiltered.filter(w =>
             (w.jobOrderPFs || []).join(', ').toLowerCase().includes(searchTerm.toLowerCase()) ||
             (w.materialCode || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
             (w.operatorName || '').toLowerCase().includes(searchTerm.toLowerCase())
         )
-        : withdrawalsReport;
+        : baseFiltered;
 
     const finalFiltered = hideDeclared ? filtered.filter(w => !w.isDeclared) : filtered;
 
@@ -156,7 +164,7 @@ export default function ReportsClientPage({
         acc[type].push(withdrawal);
         return acc;
     }, {} as Record<string, EnrichedMaterialWithdrawal[]>);
-  }, [withdrawalsReport, searchTerm]);
+  }, [withdrawalsReport, searchTerm, hideDeclared, includeInventoryAdjustments]);
   
   const filteredJobsReport = useMemo(() => {
     if (!jobsSearchTerm) {
@@ -240,8 +248,9 @@ export default function ReportsClientPage({
   };
 
   const handleExportWithdrawals = (specificWithdrawals?: EnrichedMaterialWithdrawal[]) => {
-    const list = specificWithdrawals || withdrawalsReport;
+    const list = filterWithdrawalsForReport(specificWithdrawals || withdrawalsReport, { includeInventoryAdjustments });
     const dataToExport = list.map(w => ({
+      'Provenienza': getWithdrawalProvenanceInfo(w).label,
       'Tipo Materiale': w.materialType || 'Sconosciuto',
       'Commessa/e': (w.jobOrderPFs || []).join(', '),
       'Materiale': w.materialCode || '-',
@@ -325,12 +334,7 @@ export default function ReportsClientPage({
   const withdrawalGroups = Object.keys(filteredAndGroupedWithdrawals);
   const reportMetadata = operatorsReport[0] || {};
   
-  const getWithdrawalProvenance = (w: EnrichedMaterialWithdrawal) => {
-    if (w.source === 'session' || w.sessionId) return { label: 'Sessione Materiale', color: 'text-blue-400' };
-    if (w.source === 'manual' || (w.jobOrderPFs || []).includes('SCARICO_MANUALE') || (w.jobIds && w.jobIds.length === 0)) return { label: 'Scarico Manuale', color: 'text-orange-400' };
-    if (w.source === 'production') return { label: 'Scarico Produzione', color: 'text-emerald-400' };
-    return { label: 'Produzione', color: 'text-muted-foreground' };
-  };
+  const getWithdrawalProvenance = (w: EnrichedMaterialWithdrawal) => getWithdrawalProvenanceInfo(w);
 
   const getFilteredJobs = (pfs: string[]) => (pfs || []).filter(pf => pf !== 'SCARICO_MANUALE');
 
@@ -584,7 +588,7 @@ export default function ReportsClientPage({
                                     />
                                 </PopoverContent>
                             </Popover>
-                             <Button onClick={fetchWithdrawals} variant="secondary" size="sm" disabled={isPendingWithdrawals}>
+                             <Button onClick={() => fetchWithdrawals()} variant="secondary" size="sm" disabled={isPendingWithdrawals}>
                                 {isPendingWithdrawals ? <Loader2 className="mr-2 h-4 w-4 animate-spin"/> : <Search className="mr-2 h-4 w-4"/>}
                                 Cerca
                             </Button>
@@ -634,6 +638,22 @@ export default function ReportsClientPage({
                                                     />
                                                     <label htmlFor={`hide-declared-${type}`} className="text-xs text-muted-foreground cursor-pointer select-none">
                                                         Nascondi già dichiarati
+                                                    </label>
+                                                </div>
+                                                <div className="flex items-center gap-2">
+                                                    <Checkbox
+                                                        id={`include-inv-adj-${type}`}
+                                                        checked={includeInventoryAdjustments}
+                                                        onCheckedChange={(checked) => {
+                                                          const next = !!checked;
+                                                          setIncludeInventoryAdjustments(next);
+                                                          if (withdrawalsLoaded) {
+                                                            void fetchWithdrawals(next);
+                                                          }
+                                                        }}
+                                                    />
+                                                    <label htmlFor={`include-inv-adj-${type}`} className="text-xs text-muted-foreground cursor-pointer select-none">
+                                                        Includi rettifiche inventario
                                                     </label>
                                                 </div>
                                             </div>
@@ -687,9 +707,21 @@ export default function ReportsClientPage({
                                                                 </TableCell>
                                                                  <TableCell className="py-4">
                                                                     <div className="flex flex-col gap-1.5">
-                                                                        <span className={cn("text-[10px] uppercase font-bold tracking-wider", getWithdrawalProvenance(w).color)}>
-                                                                            {getWithdrawalProvenance(w).label}
-                                                                        </span>
+                                                                        {(() => {
+                                                                          const prov = getWithdrawalProvenance(w);
+                                                                          if (prov.kind === 'inventory_adjustment') {
+                                                                            return (
+                                                                              <Badge variant="outline" className={cn("text-[10px] uppercase font-bold tracking-wider w-fit", prov.badgeClass)}>
+                                                                                {prov.label}
+                                                                              </Badge>
+                                                                            );
+                                                                          }
+                                                                          return (
+                                                                            <span className={cn("text-[10px] uppercase font-bold tracking-wider", prov.color)}>
+                                                                              {prov.label}
+                                                                            </span>
+                                                                          );
+                                                                        })()}
                                                                         <div className="flex flex-wrap gap-1">
                                                                             {getFilteredJobs(w.jobOrderPFs).length > 0 ? (
                                                                                 getFilteredJobs(w.jobOrderPFs).map(pf => (

@@ -7,9 +7,11 @@ import { ensureAdmin } from '@/lib/server-auth';
 import { hydrateMaterialWithWithdrawals, stripDerivedBatchFields } from '@/lib/stock-logic';
 import { recalculateMaterialStock } from '@/lib/stock-sync';
 import { bumpMrpSyncVersion } from '@/lib/mrp-sync';
+import { getGlobalSettings } from '@/lib/settings-actions';
 import {
   applyPackagingUpdateToLotBatches,
   computeInventoryMetrics,
+  computePositiveAdjustmentBatchPlan,
   convertUnitsToWeightKg,
   evaluateLotPackagingChange,
   evaluateLotsForInventorySession,
@@ -146,9 +148,9 @@ export async function getInventoryLedgerData(): Promise<InventoryLedgerPageData>
     const packagingItems: Packaging[] =
       packagingSnap && !packagingSnap.empty
         ? packagingSnap.docs.map((pDoc) => ({
-            ...(convertTimestamps(pDoc.data()) as Packaging),
-            id: pDoc.id,
-          }))
+          ...(convertTimestamps(pDoc.data()) as Packaging),
+          id: pDoc.id,
+        }))
         : [];
 
     const withdrawalsByMaterial = new Map<string, MaterialWithdrawal[]>();
@@ -238,16 +240,16 @@ export async function getInventoryLedgerData(): Promise<InventoryLedgerPageData>
             : countedUnits;
         const livePkgCheck =
           !hasExplicitPkgFlag &&
-          rawRec.status === 'pending' &&
-          !resolvedMetrics.isDirectCount &&
-          matchedLot
+            rawRec.status === 'pending' &&
+            !resolvedMetrics.isDirectCount &&
+            matchedLot
             ? evaluateLotPackagingChange({
-                inputQuantity: effectiveInputQtyForPkg,
-                matchingLot: matchedLot,
-                newPackagingId: rawRec.packagingId,
-                newTareWeight: toSafeFiniteNumber(rawRec.tareWeight, 0),
-                newTareName: rawRec.tareName,
-              })
+              inputQuantity: effectiveInputQtyForPkg,
+              matchingLot: matchedLot,
+              newPackagingId: rawRec.packagingId,
+              newTareWeight: toSafeFiniteNumber(rawRec.tareWeight, 0),
+              newTareName: rawRec.tareName,
+            })
             : null;
         const resolvedPackagingChanged = hasExplicitPkgFlag
           ? Boolean(rawRec.packagingChanged)
@@ -285,27 +287,27 @@ export async function getInventoryLedgerData(): Promise<InventoryLedgerPageData>
           packagingChanged: resolvedPackagingChanged,
           ...(resolvedPackagingChanged
             ? {
-                previousPackagingId:
-                  rawRec.previousPackagingId ??
-                  livePkgCheck?.previousPackagingId ??
-                  matchedLot?.packagingId,
-                previousTareName:
-                  rawRec.previousTareName ??
-                  livePkgCheck?.previousTareName ??
-                  (matchedLot
-                    ? formatPackagingDisplayLabel(matchedLot.tareName, matchedLot.tareWeight)
-                    : 'Nessuna Tara'),
-                previousTareWeight:
-                  rawRec.previousTareWeight ??
-                  livePkgCheck?.previousTareWeight ??
-                  toSafeFiniteNumber(matchedLot?.tareWeight, 0),
-                tareName:
-                  rawRec.tareName ??
-                  formatPackagingDisplayLabel(
-                    undefined,
-                    toSafeFiniteNumber(rawRec.tareWeight, 0)
-                  ),
-              }
+              previousPackagingId:
+                rawRec.previousPackagingId ??
+                livePkgCheck?.previousPackagingId ??
+                matchedLot?.packagingId,
+              previousTareName:
+                rawRec.previousTareName ??
+                livePkgCheck?.previousTareName ??
+                (matchedLot
+                  ? formatPackagingDisplayLabel(matchedLot.tareName, matchedLot.tareWeight)
+                  : 'Nessuna Tara'),
+              previousTareWeight:
+                rawRec.previousTareWeight ??
+                livePkgCheck?.previousTareWeight ??
+                toSafeFiniteNumber(matchedLot?.tareWeight, 0),
+              tareName:
+                rawRec.tareName ??
+                formatPackagingDisplayLabel(
+                  undefined,
+                  toSafeFiniteNumber(rawRec.tareWeight, 0)
+                ),
+            }
             : {}),
           ...(anomalyReason ? { anomalyReason } : {}),
         };
@@ -401,11 +403,11 @@ export async function getInventoryLedgerData(): Promise<InventoryLedgerPageData>
 
     const evaluated = defaultSession
       ? evaluateLotsForInventorySession({
-          baseLots,
-          records: enrichedRecords,
-          session: defaultSession,
-          includePreviousPending: false,
-        })
+        baseLots,
+        records: enrichedRecords,
+        session: defaultSession,
+        includePreviousPending: false,
+      })
       : { allActiveLots: [], unscannedLots: [], sessionRecords: [], recordsForTab2: [] };
 
     return JSON.parse(
@@ -450,6 +452,7 @@ export async function approveLedgerInventoryRecord(
 ): Promise<{ success: boolean; message: string }> {
   try {
     await ensureAdmin(adminUid);
+    const globalSettings = await getGlobalSettings();
 
     let resultMsg = '';
 
@@ -502,7 +505,7 @@ export async function approveLedgerInventoryRecord(
         id: d.id,
       }));
 
-      const hydrated = hydrateMaterialWithWithdrawals(rawMaterial, withdrawals);
+      const hydrated = hydrateMaterialWithWithdrawals(rawMaterial, withdrawals, globalSettings);
       const metrics = resolveRecordMetrics(record, hydrated);
 
       if (metrics.missingConversionFactor) {
@@ -523,7 +526,7 @@ export async function approveLedgerInventoryRecord(
       const theoreticalUnitsLive = matchingLot ? matchingLot.theoreticalUnits : 0;
       const countedUnits = metrics.countedUnits;
       const delta = Number((countedUnits - theoreticalUnitsLive).toFixed(4));
-      const deltaWeightKg = convertUnitsToWeightKg(delta, hydrated);
+      const deltaWeightKg = convertUnitsToWeightKg(delta, hydrated, globalSettings);
       const uom = hydrated.unitOfMeasure;
 
       // FASE 138: Packaging / Tare propagation evaluation (applies across NONE, ADD_BATCH, WITHDRAWAL)
@@ -589,6 +592,7 @@ export async function approveLedgerInventoryRecord(
         await recalculateMaterialStock(rawMaterial.id, transaction, {
           material: { ...rawMaterial, batches: baseBatches },
           withdrawals,
+          globalSettings,
         });
 
         transaction.update(recordRef, {
@@ -636,9 +640,22 @@ export async function approveLedgerInventoryRecord(
           tareWeightForBatch <= 0.0001
             ? 'Nessuna Tara'
             : formatPackagingDisplayLabel(
-                hasExplicitPackaging ? recordTareName : matchingLot?.tareName,
-                tareWeightForBatch
-              );
+              hasExplicitPackaging ? recordTareName : matchingLot?.tareName,
+              tareWeightForBatch
+            );
+
+        const batchPlan = computePositiveAdjustmentBatchPlan({
+          batches: priorBatches,
+          withdrawals,
+          lotto: cleanLotto,
+          targetCountedUnits: countedUnits,
+          delta,
+        });
+        const batchWeightKg = convertUnitsToWeightKg(
+          batchPlan.batchNetQuantity,
+          hydrated,
+          globalSettings
+        );
 
         const newBatch: RawMaterialBatch = {
           id: newBatchId,
@@ -648,8 +665,8 @@ export async function approveLedgerInventoryRecord(
           type: 'RETTIFICA_INVENTARIO',
           isReturn: true,
           lotto: cleanLotto,
-          netQuantity: Number(delta.toFixed(4)),
-          grossWeight: Number((deltaWeightKg + tareWeightForBatch).toFixed(4)),
+          netQuantity: batchPlan.batchNetQuantity,
+          grossWeight: Number((batchWeightKg + tareWeightForBatch).toFixed(4)),
           tareWeight: tareWeightForBatch,
           tareName: tareNameForBatch,
           ...(batchPkgId ? { packagingId: batchPkgId } : {}),
@@ -662,6 +679,7 @@ export async function approveLedgerInventoryRecord(
         await recalculateMaterialStock(rawMaterial.id, transaction, {
           material: { ...rawMaterial, batches: updatedBatches },
           withdrawals,
+          globalSettings,
         });
 
         transaction.update(recordRef, {
@@ -672,13 +690,23 @@ export async function approveLedgerInventoryRecord(
           countedUnits,
           theoreticalUnitsAtApproval: theoreticalUnitsLive,
           deltaApplied: Number(delta.toFixed(4)),
+          ...(batchPlan.deficitCompensatedUnits > 0
+            ? {
+              deficitCompensatedUnits: batchPlan.deficitCompensatedUnits,
+              batchNetQuantityApplied: batchPlan.batchNetQuantity,
+            }
+            : {}),
           missingConversionFactor: false,
           ledgerActionType: 'ADD_BATCH',
           ledgerRefId: newBatchId,
           ...(previousBatchPackagings ? { previousBatchPackagings } : {}),
         });
 
-        resultMsg = `Rettifica Positiva (+${delta} ${uom.toUpperCase()}) applicata sul Lotto ${cleanLotto} (${rawMaterial.code}). Nuova giacenza lotto: ${countedUnits} ${uom.toUpperCase()}.${pkgMsgSuffix}`;
+        const deficitSuffix =
+          batchPlan.deficitCompensatedUnits > 0
+            ? ` (compensato deficit FIFO storico: +${batchPlan.deficitCompensatedUnits} ${uom.toUpperCase()})`
+            : '';
+        resultMsg = `Rettifica Positiva (+${delta} ${uom.toUpperCase()}) applicata sul Lotto ${cleanLotto} (${rawMaterial.code}). Nuova giacenza lotto: ${countedUnits} ${uom.toUpperCase()}.${deficitSuffix}${pkgMsgSuffix}`;
       } else {
         // Delta < 0: Create append-only withdrawal in materialWithdrawals (+ update active remaining sub-batches if packaging changed)
         const withdrawalId = `w-inv-ssot-${record.id}`;
@@ -709,7 +737,7 @@ export async function approveLedgerInventoryRecord(
           ...withdrawals.filter((w) => w.id !== withdrawalId),
           { ...newWithdrawal, id: withdrawalId },
         ];
-        const rehydrated = hydrateMaterialWithWithdrawals(rawMaterial, updatedWithdrawals);
+        const rehydrated = hydrateMaterialWithWithdrawals(rawMaterial, updatedWithdrawals, globalSettings);
         let batchesAfterWithdrawal = stripDerivedBatchFields(rehydrated.batches || []);
         let previousBatchPackagings: PreviousBatchPackagingSnapshot[] | undefined = undefined;
 
@@ -730,6 +758,7 @@ export async function approveLedgerInventoryRecord(
         await recalculateMaterialStock(rawMaterial.id, transaction, {
           material: { ...rawMaterial, batches: batchesAfterWithdrawal },
           withdrawals: updatedWithdrawals,
+          globalSettings,
         });
 
         transaction.update(recordRef, {
@@ -842,7 +871,7 @@ export async function writeOffUnscannedLots(
 
     const validSessionId =
       sessionContext?.sessionId &&
-      sessionContext.sessionId !== LEGACY_ARCHIVE_SESSION_ID
+        sessionContext.sessionId !== LEGACY_ARCHIVE_SESSION_ID
         ? String(sessionContext.sessionId).trim()
         : null;
 
