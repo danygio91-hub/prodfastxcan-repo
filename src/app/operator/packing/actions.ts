@@ -16,6 +16,7 @@ import { requirePackingOperator } from '@/lib/server-auth';
  */
 export async function getAvailableJobsForPacking(): Promise<JobOrder[]> {
     try {
+        await requirePackingOperator();
         const snap = await adminDb.collection('jobOrders')
             .where('status', 'not-in', ['SPEDITA', 'CHIUSO']) // Escludi già chiuse o spedite
             .get();

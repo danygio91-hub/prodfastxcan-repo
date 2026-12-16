@@ -62,6 +62,7 @@ async function fetchRelevantJobsAndGroups(completedLimit = 400) {
 export type JobsReport = Awaited<ReturnType<typeof getJobsReport>>;
 
 export async function getJobsReport() {
+    await ensureAdmin();
     const { jobs, groups } = await fetchRelevantJobsAndGroups(200);
 
     const groupsMap = new Map<string, WorkGroup>();
@@ -119,6 +120,7 @@ export async function getJobsReport() {
 }
 
 export async function getOperatorsReport(targetDateString?: string) {
+    await ensureAdmin();
     const operatorsSnapshot = await adminDb.collection("operators").get();
     const operators = operatorsSnapshot.docs.map(doc => doc.data() as Operator);
     const dayBounds = getRomeDayBounds(targetDateString);
@@ -165,6 +167,7 @@ export async function getOperatorsReport(targetDateString?: string) {
 }
 
 export async function getOperatorDetailReport(operatorId: string, date: string) {
+    await ensureAdmin();
     const operatorSnap = await adminDb.collection("operators").doc(operatorId).get();
     if (!operatorSnap.exists) return null;
     const operator = operatorSnap.data() as Operator;
@@ -227,6 +230,7 @@ export async function getOperatorDetailReport(operatorId: string, date: string) 
 }
 
 export async function getJobTimeData(job: JobOrder): Promise<{ totalMs: number; isReliable: boolean; phasesWithDetails: Array<{ phase: JobPhase; timeMs: number }> }> {
+    await ensureAdmin();
     let totalMs = 0;
     const settingsDoc = await adminDb.collection('configuration').doc('timeTrackingSettings').get();
     const timeSettings = settingsDoc.exists ? settingsDoc.data() : { minimumPhaseDurationSeconds: 10 } as any;
@@ -272,6 +276,7 @@ export async function getJobTimeData(job: JobOrder): Promise<{ totalMs: number; 
 }
 
 export async function getJobDetailReport(jobId: string) {
+    await ensureAdmin();
     const decodedId = decodeURIComponent(jobId);
     const { itemSnap: jobSnap } = await getItemRefAndSnap(adminDb, decodedId);
     if (!jobSnap.exists) return null;
@@ -388,6 +393,7 @@ export async function updateWorkPeriodsForPhase(
 export type EnrichedMaterialWithdrawal = MaterialWithdrawal & { materialType?: RawMaterialType; materialUnitOfMeasure?: string; };
 
 export async function getMaterialWithdrawals(range?: { from?: Date; to?: Date }) {
+    await ensureAdmin();
     let q: admin.firestore.Query = adminDb.collection("materialWithdrawals");
     if (range?.from) q = q.where("withdrawalDate", ">=", admin.firestore.Timestamp.fromDate(startOfDay(range.from)));
     if (range?.to) q = q.where("withdrawalDate", "<=", admin.firestore.Timestamp.fromDate(endOfDay(range.to)));
@@ -466,6 +472,7 @@ export type ProductionTimeAnalysisReport = {
 };
 
 export async function getProductionTimeAnalysisReport(): Promise<ProductionTimeAnalysisReport[]> {
+    await ensureAdmin();
     // Optimization: only consider the last 100 completed/in-production jobs for average calculation
     // to keep performance stable even with large histories.
     const jobsSnap = await adminDb.collection("jobOrders")
@@ -584,6 +591,7 @@ export async function getProductionTimeAnalysisReport(): Promise<ProductionTimeA
 }
 
 export async function getSimplifiedProductionTimeAnalysisReport(): Promise<ProductionTimeAnalysisReport[]> {
+    await ensureAdmin();
     const articlesSnap = await adminDb.collection("articles").get();
 
     const results = articlesSnap.docs.map(doc => {

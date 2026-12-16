@@ -30,7 +30,7 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import type { JobOrder, JobPhase, WorkPeriod, ActiveMaterialSessionData, RawMaterialType, WorkGroup } from '@/types';
-import { verifyAndGetJobOrder, updateJob, getJobOrderById, handlePhaseScanResult, handlePhasePause, isOperatorActiveOnAnyJob, updateOperatorStatus, createWorkGroup, dissolveWorkGroup, updateWorkGroup, fastForwardToPackaging } from './actions';
+import { verifyAndGetJobOrder, getJobOrderById, handlePhaseScanResult, handlePhasePause, isOperatorActiveOnAnyJob, createWorkGroup, dissolveWorkGroup, fastForwardToPackaging } from './actions';
 
 import { useActiveJob } from '@/contexts/ActiveJobProvider';
 import { useAuth } from '@/components/auth/AuthProvider';
@@ -306,26 +306,6 @@ export default function ScanJobPage() {
       });
     }
   }, [hasPendingUpdates, toast]);
-
-
-  // Unified update handler for both Jobs and Groups
-  const handleUpdateJobOrGroup = async (updatedItem: JobOrder | any) => {
-    if (!operator || !updatedItem) return;
-    const isGroup = updatedItem.id.startsWith('group-');
-    const result = isGroup
-        ? await updateWorkGroup(updatedItem as WorkGroup, operator.id)
-        : await updateJob(updatedItem as JobOrder);
-
-    if (!result.success) {
-      toast({
-        variant: "destructive",
-        title: "Errore di Sincronizzazione",
-        description: result.message,
-      });
-    } else {
-      triggerJobRefresh();
-    }
-  };
 
   const refreshJob = useCallback(() => {
     triggerJobRefresh();

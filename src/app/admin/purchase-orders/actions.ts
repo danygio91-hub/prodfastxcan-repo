@@ -60,6 +60,7 @@ function parseImportDate(rawDate: any): Date | null {
 }
 
 export async function getPurchaseOrders(): Promise<PurchaseOrder[]> {
+  await ensureAdmin();
   // FIX 3: Rimozione Limite 200 per garantire visibilità totale
   // FIX CRITICO: Rimozione orderBy("createdAt", "desc") per evitare che Firestore nasconda i documenti privi del campo createdAt!
   const snapshot = await adminDb.collection("purchaseOrders").get();
@@ -75,6 +76,7 @@ export async function getPurchaseOrders(): Promise<PurchaseOrder[]> {
 
 
 export async function getTargetedPOs(materialCodes: string[]): Promise<PurchaseOrder[]> {
+    await ensureAdmin();
     if (!materialCodes || materialCodes.length === 0) return [];
 
     const uniqueCodes = [...new Set(materialCodes.map(c => c.trim().toUpperCase()))].filter(Boolean);

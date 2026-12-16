@@ -20,9 +20,9 @@ import {
 } from '@/lib/inventory-utils';
 import { recalculateMaterialStock } from '@/lib/stock-sync';
 import { bumpMrpSyncVersion } from '@/lib/mrp-sync';
-import { dissolveWorkGroup } from '@/app/admin/work-group-management/actions';
+import { dissolveWorkGroup as dissolveWorkGroupInternal } from '@/app/admin/work-group-management/actions';
 import { ensureAdmin, requireAuthenticatedOperator, requireFastForwardOperator } from '@/lib/server-auth';
-import { assertCanWorkOnPhase } from '@/lib/server-auth-guards';
+import { assertCanWorkOnPhase, assertValidPackagingUpdateTargets } from '@/lib/server-auth-guards';
 import { getDerivedJobStatus } from '@/lib/job-status';
 import { getOverallStatus } from '@/lib/types';
 import {
@@ -44,7 +44,15 @@ import {
     sanitizeForFirestorePreservingTimestamps,
 } from '@/lib/firestore-timestamp-server-utils';
 
-export { dissolveWorkGroup };
+export async function dissolveWorkGroup(
+    groupId: string,
+    forceComplete: boolean = false,
+    forceUnlock: boolean = false,
+    callerJobId?: string
+): Promise<{ success: boolean; message: string; childJobIds?: string[] }> {
+    await requireAuthenticatedOperator();
+    return dissolveWorkGroupInternal(groupId, forceComplete, forceUnlock, callerJobId);
+}
 
 import { pulseOperatorsForJob } from '@/lib/job-sync-server';
 import { getItemRefAndSnap } from '@/lib/firestore-utils';
@@ -493,60 +501,6 @@ export async function verifyAndGetJobOrder(scannedData: { ordinePF: string; codi
     return JSON.parse(JSON.stringify(job));
 }
 
-export async function updateOperatorStatus(opId: string, jobId: string | null, phaseName: string | null) {
-    if (!opId) return;
-
-    let displayJobId = jobId;
-    let resolvedDocId = jobId;
-    if (jobId && !jobId.startsWith('group-')) {
-        const { jobRef, jobSnap } = await getJobOrderRefAndSnap(jobId);
-        if (jobSnap.exists) {
-            const data = jobSnap.data() as any;
-            displayJobId = data.ordinePF || jobId;
-            resolvedDocId = jobRef.id;
-        }
-    }
-
-    await adminDb.collection('operators').doc(opId).update({
-        activeJobId: displayJobId || null,
-        activeJobDocId: displayJobId ? resolvedDocId : null,
-        activePhaseName: phaseName || null,
-        ...(displayJobId && phaseName ? {} : { activeSessionStart: null }),
-        stato: displayJobId ? 'attivo' : 'inattivo',
-    });
-    return { success: true };
-}
-
-export async function updateJob(job: JobOrder) {
-    await requireAuthenticatedOperator();
-    if (!job || !job.id) return { success: false, message: 'Dati commessa incompleti.' };
-    if (job.id.startsWith('group-')) return { success: false, message: 'Tentativo di salvataggio errato.' };
-
-    const payload = sanitizeForFirestorePreservingTimestamps({
-        ...job,
-        ...(Array.isArray(job.phases) ? { phases: normalizePhasesForFirestore(job.phases) } : {}),
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-    });
-    await adminDb.collection("jobOrders").doc(job.id).set(payload, { merge: true });
-    revalidatePath('/scan-job');
-    return { success: true, message: 'Commessa aggiornata.' };
-}
-
-export async function updateWorkGroup(group: WorkGroup, _opId: string) {
-    await requireAuthenticatedOperator();
-    if (!group || !group.id) return { success: false, message: 'Dati gruppo incompleti.' };
-    try {
-        const payload = sanitizeForFirestorePreservingTimestamps({
-            ...group,
-            ...(Array.isArray(group.phases) ? { phases: normalizePhasesForFirestore(group.phases) } : {}),
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-        });
-        await adminDb.collection("workGroups").doc(group.id).update(payload as any);
-        revalidatePath('/scan-job');
-        return { success: true, message: 'Gruppo aggiornato.' };
-    } catch (e) { return { success: false, message: "Errore." }; }
-}
-
 /**
  * FASE 99-BIS: Fase di SOLA LETTURA per l'evasione impegni BOM in transazione.
  * Esegue tutte le transaction.get sulle commesse PRIMA di qualsiasi scrittura e calcola in memoria
@@ -649,98 +603,6 @@ async function collectJobBOMResolutionWrites(
 
 function applyJobBOMResolutionWrites(writes: JobBOMResolutionWrite[], transaction: admin.firestore.Transaction) {
     writes.forEach(w => transaction.update(w.jobRef, { billOfMaterials: w.billOfMaterials }));
-}
-
-export async function resolveJobBOMCommitmentsByType(
-    jobIds: string[],
-    materialTypesToExtinguish: string[],
-    transaction?: admin.firestore.Transaction
-) {
-    if (!jobIds || !jobIds.length || !materialTypesToExtinguish || !materialTypesToExtinguish.length) return;
-
-    if (transaction) {
-        const writes = await collectJobBOMResolutionWrites(jobIds, '', materialTypesToExtinguish, transaction);
-        applyJobBOMResolutionWrites(writes, transaction);
-        return;
-    }
-
-    const uniqueIds = Array.from(new Set(jobIds.filter(Boolean)));
-    const lookups = await Promise.all(uniqueIds.map((rawId) => getJobOrderRefAndSnap(rawId)));
-    const jobEntries = lookups
-        .filter(({ jobSnap }) => jobSnap.exists)
-        .map(({ jobRef, jobSnap }) => ({ jobRef, jobData: jobSnap.data() as JobOrder }))
-        .filter(({ jobData }) => Array.isArray(jobData.billOfMaterials) && jobData.billOfMaterials.length > 0);
-
-    if (jobEntries.length === 0) return;
-
-    const typeMap = await fetchMaterialTypesMapForJobs(jobEntries.map((e) => e.jobData));
-    const typesToMatch = materialTypesToExtinguish.map(t => t.toUpperCase());
-
-    for (const { jobRef, jobData } of jobEntries) {
-        let modified = false;
-        const updatedBOM = (jobData.billOfMaterials || []).map(item => {
-            const compCode = item.component?.trim().toUpperCase() || '';
-            const compType = typeMap.get(compCode);
-
-            // Matching: se il tipo corrisponde ed è tra quelli da estinguere
-            if (compType && typesToMatch.includes(compType) && (item.status !== 'withdrawn' || !item.withdrawn)) {
-                modified = true;
-                return {
-                    ...item,
-                    status: 'withdrawn' as const,
-                    withdrawn: true
-                };
-            }
-            return item;
-        });
-
-        if (modified) {
-            await jobRef.update({ billOfMaterials: updatedBOM });
-        }
-    }
-}
-
-/**
- * Risolve un impegno SPECIFICO in BOM tramite codice materiale.
- * Pattern Read-Modify-Write rigoroso.
- */
-export async function resolveJobBOMCommitmentByMaterialCode(
-    jobIds: string[],
-    materialCode: string,
-    transaction?: admin.firestore.Transaction
-) {
-    if (!jobIds || !jobIds.length || !materialCode) return;
-
-    if (transaction) {
-        const writes = await collectJobBOMResolutionWrites(jobIds, materialCode, [], transaction);
-        applyJobBOMResolutionWrites(writes, transaction);
-        return;
-    }
-
-    const targetCode = materialCode.trim().toUpperCase();
-
-    for (const rawId of jobIds) {
-        const lookup = await getJobOrderRefAndSnap(rawId);
-        const jobRef = lookup.jobRef;
-        const snap = lookup.jobSnap;
-        if (!snap.exists) continue;
-
-        const jobData = snap.data() as JobOrder;
-        if (!jobData.billOfMaterials || jobData.billOfMaterials.length === 0) continue;
-
-        let modified = false;
-        const updatedBOM = jobData.billOfMaterials.map(item => {
-            if (item.component.trim().toUpperCase() === targetCode && (item.status !== 'withdrawn' || !item.withdrawn)) {
-                modified = true;
-                return { ...item, status: 'withdrawn' as const, withdrawn: true };
-            }
-            return item;
-        });
-
-        if (modified) {
-            await jobRef.update({ billOfMaterials: updatedBOM });
-        }
-    }
 }
 
 export async function isOperatorActiveOnAnyJob(
@@ -1163,12 +1025,45 @@ export async function handlePhaseScanResult(
                 }
 
                 // HANDLE PACKAGING UPDATES (WorkGroup / Single Job)
+                const resolvedGroupChildren: { ref: admin.firestore.DocumentReference; data: JobOrder }[] = [];
+                if (isGroup && data.jobOrderIds) {
+                    for (const childId of data.jobOrderIds) {
+                        const lookup = await getJobOrderRefAndSnap(childId, transaction);
+                        if (lookup.jobSnap.exists) {
+                            resolvedGroupChildren.push({
+                                ref: lookup.jobRef,
+                                data: lookup.jobSnap.data() as JobOrder,
+                            });
+                        }
+                    }
+                }
+
                 const resolvedPackagingOps: { ref: admin.firestore.DocumentReference; updates: any }[] = [];
                 if (packagingUpdates && packagingUpdates.length > 0) {
+                    assertValidPackagingUpdateTargets({
+                        isGroup,
+                        targetJobId: jobId,
+                        targetDocId: itemRef.id,
+                        targetOrdinePF: data.ordinePF || null,
+                        groupChildIds: resolvedGroupChildren.map(c => c.ref.id),
+                        groupChildPFs: resolvedGroupChildren.map(c => c.data.ordinePF || '').filter(Boolean),
+                        packagingUpdates,
+                    });
+
+                    const allowedDocIds = new Set(
+                        isGroup ? resolvedGroupChildren.map(c => c.ref.id) : [itemRef.id]
+                    );
+
                     for (const update of packagingUpdates) {
                         const childLookup = await getJobOrderRefAndSnap(update.jobId, transaction);
                         const childRef = childLookup.jobRef;
                         const childSnap = childLookup.jobSnap;
+
+                        if (!allowedDocIds.has(childRef.id)) {
+                            throw new Error(
+                                `Operazione negata: la commessa "${update.jobId}" non appartiene al target corrente.`
+                            );
+                        }
 
                         if (childSnap.exists) {
                             const childData = childSnap.data() as JobOrder;
@@ -1180,19 +1075,6 @@ export async function handlePhaseScanResult(
                                 childUpdates.anomalyNote = `Quantità ridotta durante l'imballo: da ${childData.qta} a ${update.actualQty}`;
                             }
                             resolvedPackagingOps.push({ ref: childRef, updates: childUpdates });
-                        }
-                    }
-                }
-
-                const resolvedGroupChildren: { ref: admin.firestore.DocumentReference; data: JobOrder }[] = [];
-                if (isGroup && data.jobOrderIds) {
-                    for (const childId of data.jobOrderIds) {
-                        const lookup = await getJobOrderRefAndSnap(childId, transaction);
-                        if (lookup.jobSnap.exists) {
-                            resolvedGroupChildren.push({
-                                ref: lookup.jobRef,
-                                data: lookup.jobSnap.data() as JobOrder,
-                            });
                         }
                     }
                 }
@@ -1506,6 +1388,7 @@ export async function handlePhasePause(
 export async function markPhaseMaterialReady(jobId: string, phaseId: string, materialInfo: { materialCode: string, lotto?: string }) {
     const isGroup = jobId.startsWith('group-');
     try {
+        await requireAuthenticatedOperator();
         await adminDb.runTransaction(async (transaction) => {
             let itemRef;
             let snap;
@@ -1551,159 +1434,6 @@ export async function markPhaseMaterialReady(jobId: string, phaseId: string, mat
     } catch (error) {
         console.error("Error in markPhaseMaterialReady:", error);
         return { success: false, message: 'Errore durante l\'aggiornamento dello stato materiale.' };
-    }
-}
-
-export async function forceResetStuckMaterialSession(jobId: string, materialCode: string) {
-    const isGroup = jobId.startsWith('group-');
-    try {
-        await adminDb.runTransaction(async (transaction) => {
-            let itemRef;
-            let snap;
-            if (isGroup) {
-                itemRef = adminDb.collection('workGroups').doc(jobId);
-                snap = await transaction.get(itemRef);
-            } else {
-                const lookup = await getJobOrderRefAndSnap(jobId, transaction);
-                itemRef = lookup.jobRef;
-                snap = lookup.jobSnap;
-            }
-            if (!snap.exists) throw new Error('Elemento non trovato.');
-            const data = snap.data() as any;
-
-            const phs = [...(data.phases || [])];
-            let modified = false;
-
-            phs.forEach((p, pIdx) => {
-                const consumptions = [...(p.materialConsumptions || [])];
-                const filtered = consumptions.filter(c =>
-                    !(c.materialCode === materialCode && c.grossOpeningWeight !== undefined && c.closingWeight === undefined)
-                );
-
-                if (filtered.length !== consumptions.length) {
-                    phs[pIdx].materialConsumptions = filtered;
-                    modified = true;
-                }
-            });
-
-            if (modified) {
-                transaction.update(itemRef, { phases: phs });
-
-                if (isGroup && data.jobOrderIds) {
-                    data.jobOrderIds.forEach((childId: string) => {
-                        const sanitizedId = childId.replace(/\//g, '-');
-                        transaction.update(adminDb.collection('jobOrders').doc(sanitizedId), { phases: phs });
-                    });
-                }
-            }
-        });
-
-        await bumpMrpSyncVersion('stock', 'scan-job:forceResetStuckMaterialSession');
-        revalidatePath('/admin/production-console');
-        return { success: true };
-    } catch (error) {
-        console.error("Error in forceResetStuckMaterialSession:", error);
-        return { success: false, message: 'Errore durante il reset del prelievo.' };
-    }
-}
-
-
-export async function closeMaterialSessionAndUpdateStock(session: ActiveMaterialSessionData, closingGrossWeight: number, opId: string, isFinished: boolean = false) {
-    try {
-        await adminDb.runTransaction(async (transaction) => {
-            const materialRef = adminDb.collection('rawMaterials').doc(session.materialId);
-            const [matSnap, withdrawalsSnap] = await Promise.all([
-                transaction.get(materialRef),
-                transaction.get(adminDb.collection('materialWithdrawals').where('materialId', '==', session.materialId))
-            ]);
-
-            if (!matSnap.exists) throw new Error("Materiale non trovato.");
-            const material = { ...(matSnap.data() as RawMaterial), id: matSnap.id };
-            const withdrawals = withdrawalsSnap.docs.map((d: any) => ({ id: d.id, ...d.data() }));
-
-            const hydratedPre = hydrateMaterialWithWithdrawals(material, withdrawals as any);
-            const residual = session.lotto ? getLotResidualSummary(hydratedPre, session.lotto) : null;
-
-            let consumedWeight = 0;
-            if (isFinished && session.lotto) {
-                if (!residual || residual.matchingBatches.length === 0) {
-                    throw new Error("Lotto non trovato durante il saldo finale.");
-                }
-            } else if (!isFinished) {
-                consumedWeight = session.grossOpeningWeight - closingGrossWeight;
-                if (consumedWeight < -0.01) throw new Error("Il peso di chiusura non può essere superiore a quello di apertura.");
-                consumedWeight = Math.max(0, consumedWeight);
-            }
-
-            const globalSettings = await getGlobalSettings();
-            const config = globalSettings.rawMaterialTypes.find(t => t.id === material.type) || {
-                id: material.type,
-                label: material.type,
-                defaultUnit: material.unitOfMeasure,
-                hasConversion: false
-            } as any;
-
-            const { unitsToChange, weightToChange, updatedBatches, usedLotto } = prepareWithdrawalMovement({
-                material,
-                config,
-                withdrawals,
-                quantity: consumedWeight,
-                inputUom: 'kg',
-                lotto: session.lotto as string | undefined,
-                isFinished,
-                clearActiveSession: isFinished,
-            });
-
-            const withdrawalRef = adminDb.collection("materialWithdrawals").doc();
-            const newWithdrawalDoc = {
-                jobIds: session.associatedJobs.map(j => j.jobId),
-                jobOrderPFs: session.associatedJobs.map(j => j.jobOrderPF),
-                materialId: session.materialId,
-                materialCode: session.materialCode,
-                consumedWeight: weightToChange,
-                consumedUnits: unitsToChange,
-                operatorId: opId,
-                withdrawalDate: admin.firestore.Timestamp.now(),
-                lotto: usedLotto,
-                isFinal: isFinished, // Flag informativo
-                source: 'production'
-            };
-
-            const postState = finalizePostWithdrawalMaterialState(
-                material,
-                updatedBatches,
-                withdrawals,
-                { id: withdrawalRef.id, ...newWithdrawalDoc }
-            );
-
-            // FASE 99-BIS: letture commesse (evasione impegni BOM) PRIMA di qualsiasi scrittura
-            const bomWrites = session.associatedJobs.length > 0
-                ? await collectJobBOMResolutionWrites(
-                    session.associatedJobs.map(j => j.jobId),
-                    session.materialCode,
-                    [material.type],
-                    transaction
-                )
-                : [];
-
-            // --- WRITES (solo da qui in poi) ---
-            transaction.update(materialRef, {
-                batches: postState.syncedBatches,
-                stock: postState.currentStockUnits,
-                currentStockUnits: postState.currentStockUnits,
-                currentWeightKg: postState.currentWeightKg,
-            });
-            transaction.set(withdrawalRef, newWithdrawalDoc);
-            applyJobBOMResolutionWrites(bomWrites, transaction);
-        });
-
-        await bumpMrpSyncVersion('stock', 'scan-job:closeMaterialSessionAndUpdateStock');
-        revalidatePath('/scan-job');
-        revalidatePath('/admin/production-console');
-        return { success: true, message: isFinished ? "Materiale segnato come esaurito e magazzino azzerato." : "Sessione chiusa e magazzino aggiornato." };
-    } catch (e) {
-        console.error("Close material session error:", e);
-        return { success: false, message: e instanceof Error ? e.message : "Errore chiusura sessione." };
     }
 }
 

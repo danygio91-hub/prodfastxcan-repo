@@ -5,6 +5,7 @@ import { adminDb } from '@/lib/firebase-admin';
 import * as admin from 'firebase-admin';
 import type { RawMaterial, RawMaterialBatch, MaterialWithdrawal } from '@/types';
 import { hydrateMaterialWithWithdrawals } from '@/lib/stock-logic';
+import { ensureAdmin, requireAuthenticatedOperator } from '@/lib/server-auth';
 
 export type EnrichedBatch = RawMaterialBatch & {
     materialId: string;
@@ -33,6 +34,7 @@ export type GroupedBatches = {
 
 
 export async function getAllGroupedBatches(searchTerm?: string): Promise<GroupedBatches[]> {
+    await ensureAdmin();
     const materialsCol = adminDb.collection('rawMaterials');
     let materialsSnapshot;
 
@@ -211,6 +213,7 @@ function convertTimestampsToDates(obj: any): any {
 }
 
 export async function getMaterialWithdrawalsForMaterial(materialId: string, lotto?: string | null): Promise<MaterialWithdrawal[]> {
+  await requireAuthenticatedOperator();
   const snapshot = await adminDb.collection("materialWithdrawals").where("materialId", "==", materialId).get();
   const withdrawals = snapshot.docs.map(doc => ({ id: doc.id, ...convertTimestampsToDates(doc.data()) }) as MaterialWithdrawal);
   

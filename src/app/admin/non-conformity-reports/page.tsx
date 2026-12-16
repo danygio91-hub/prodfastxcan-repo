@@ -3,16 +3,20 @@ import AdminAuthGuard from '@/components/AdminAuthGuard';
 import AppShell from '@/components/layout/AppShell';
 import NonConformityClientPage from './NonConformityClientPage';
 import { getIncomingNonConformityReports, getProductionProblemReports } from './actions';
+import { hasValidAdminSession } from '@/lib/server-auth';
 import { Suspense } from 'react';
 import { Loader2 } from 'lucide-react';
 
 export const dynamic = 'force-dynamic';
 
 export default async function NonConformityReportsPage() {
-  const [incomingReports, productionReports] = await Promise.all([
-    getIncomingNonConformityReports(),
-    getProductionProblemReports(),
-  ]);
+  const canLoadSsrData = await hasValidAdminSession();
+  const [incomingReports, productionReports] = canLoadSsrData
+    ? await Promise.all([
+        getIncomingNonConformityReports(),
+        getProductionProblemReports(),
+      ])
+    : [[], []];
 
   return (
     <AdminAuthGuard>

@@ -2,6 +2,7 @@
 import AdminAuthGuard from '@/components/AdminAuthGuard';
 import AppShell from '@/components/layout/AppShell';
 import { getSimplifiedProductionTimeAnalysisReport } from '../reports/actions';
+import { hasValidAdminSession } from '@/lib/server-auth';
 import ProductionTimeAnalysisClientPage from './ProductionTimeAnalysisClientPage';
 import { Suspense } from 'react';
 import { Loader2 } from 'lucide-react';
@@ -9,7 +10,8 @@ import { Loader2 } from 'lucide-react';
 export const dynamic = 'force-dynamic';
 
 export default async function AdminProductionTimeAnalysisPage() {
-  const rawReport = await getSimplifiedProductionTimeAnalysisReport();
+  const canLoadSsrData = await hasValidAdminSession();
+  const rawReport = canLoadSsrData ? await getSimplifiedProductionTimeAnalysisReport() : [];
   const report = JSON.parse(JSON.stringify(rawReport));
 
   return (

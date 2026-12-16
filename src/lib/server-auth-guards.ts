@@ -1,6 +1,7 @@
 import type { JobPhase, Operator } from '@/types';
 import { isOperatorTimerRunning } from './operator-fleet-utils';
 import { isExternalPhase, type PhaseTypeConfig } from './phase-utils';
+import { areJobIdsEquivalent } from './utils';
 import {
   canAccessInventory,
   canAccessManualWithdrawal,
@@ -248,5 +249,61 @@ export function assertCanDeleteOperator(params: {
     throw new Error(
       "Impossibile eliminare: l'operatore ha una timbratura attiva. Mettilo prima in pausa dalla Torre di Controllo."
     );
+  }
+}
+
+/**
+ * Validazione pura di proprietà per packagingUpdates in handlePhaseScanResult:
+ * impedisce che un payload arbitrario aggiorni qta o flag su commesse estranee alla commessa/gruppo corrente.
+ */
+export function assertValidPackagingUpdateTargets(params: {
+  isGroup: boolean;
+  targetJobId: string;
+  targetDocId: string;
+  targetOrdinePF?: string | null;
+  groupChildIds?: string[];
+  groupChildPFs?: string[];
+  packagingUpdates?: Array<{ jobId: string; actualQty: number }>;
+}): void {
+  const {
+    isGroup,
+    targetJobId,
+    targetDocId,
+    targetOrdinePF,
+    groupChildIds = [],
+    groupChildPFs = [],
+    packagingUpdates = [],
+  } = params;
+
+  if (!Array.isArray(packagingUpdates) || packagingUpdates.length === 0) {
+    return;
+  }
+
+  const allowedCandidates = (
+    isGroup
+      ? [...groupChildIds, ...groupChildPFs]
+      : [targetJobId, targetDocId, targetOrdinePF]
+  )
+    .map((id) => String(id || '').trim())
+    .filter(Boolean);
+
+  for (const update of packagingUpdates) {
+    const requestedId = String(update?.jobId || '').trim();
+    if (!requestedId) {
+      throw new Error('Operazione negata: ID commessa mancante in packagingUpdates.');
+    }
+    const isAllowed = allowedCandidates.some((allowed) =>
+      areJobIdsEquivalent(allowed, requestedId)
+    );
+    if (!isAllowed) {
+      throw new Error(
+        `Operazione negata: la commessa "${requestedId}" non appartiene al target corrente.`
+      );
+    }
+    if (!Number.isFinite(Number(update.actualQty)) || Number(update.actualQty) < 0) {
+      throw new Error(
+        `Quantità non valida per la commessa "${requestedId}".`
+      );
+    }
   }
 }

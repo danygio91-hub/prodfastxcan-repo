@@ -91,6 +91,7 @@ const articleSchema = z.object({
 });
 
 export async function getArticles(searchTerm?: string, lastCode?: string, limitCount: number = 50): Promise<Article[]> {
+    await ensureAdmin();
     let q: admin.firestore.Query = adminDb.collection('articles');
     const searchPart = (searchTerm || '').toUpperCase().trim();
     if (searchPart.length >= 1) {
@@ -408,6 +409,7 @@ export async function deleteArticle(id: string): Promise<{ success: boolean; mes
 }
 
 export async function getArticleImportTemplateData() {
+    await ensureAdmin();
     const [deptsSnap, cyclesSnap] = await Promise.all([
         adminDb.collection('departments').get(),
         adminDb.collection('workCycles').orderBy('name').get(),
@@ -425,6 +427,7 @@ export async function getArticleImportTemplateData() {
 export async function validateUnifiedArticlesImport(
     sheetsData: Record<string, Record<string, any>[]>
 ): Promise<UnifiedArticlesValidationReport> {
+    await ensureAdmin();
     const parsed = parseUnifiedArticlesSheets(sheetsData);
 
     const articleCodesSet = new Set<string>();
@@ -878,6 +881,7 @@ export async function saveArticleStandardTimes(articleId: string, data: Partial<
  * garantendo tempi di risposta immediati durante il render e l'apertura del modale.
  */
 export async function getArticleMasterData(articleCode: string): Promise<ArticleMasterData> {
+    await ensureAdmin();
     const cleanCode = (articleCode || '').trim();
     if (!cleanCode) {
         return {

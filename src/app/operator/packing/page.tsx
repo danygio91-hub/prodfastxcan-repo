@@ -3,6 +3,9 @@ import PackingClientPage from './PackingClientPage';
 import AuthGuard from '@/components/AuthGuard';
 import AppShell from '@/components/layout/AppShell';
 import PackingAccessGuard from '@/components/operator/PackingAccessGuard';
+import { hasValidPackingSession } from '@/lib/server-auth';
+
+export const dynamic = 'force-dynamic';
 
 export const metadata = {
     title: 'Packing List & Spedizioni | MES',
@@ -10,7 +13,8 @@ export const metadata = {
 };
 
 export default async function PackingPage() {
-    const jobs = await getAvailableJobsForPacking();
+    const canLoadSsrData = await hasValidPackingSession();
+    const jobs = canLoadSsrData ? await getAvailableJobsForPacking() : [];
     
     const serializedJobs = JSON.parse(JSON.stringify(jobs));
 

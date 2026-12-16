@@ -68,6 +68,7 @@ function convertTimestamps(obj: any): any {
 }
 
 export async function getIncomingNonConformityReports(): Promise<NonConformityReport[]> {
+  await ensureAdmin();
   const snapshot = await adminDb.collection("nonConformityReports").orderBy("reportDate", "desc").get();
 
   if (snapshot.empty) {
@@ -227,6 +228,7 @@ export async function deleteIncomingNonConformityReports(
 // --- Production Problem Reports ---
 
 export async function getProductionProblemReports(): Promise<ProductionProblemReport[]> {
+  await ensureAdmin();
   const snapshot = await adminDb.collection("productionProblemReports").orderBy("reportDate", "desc").get();
 
   if (snapshot.empty) {

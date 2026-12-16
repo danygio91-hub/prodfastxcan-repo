@@ -14,6 +14,7 @@ import {
   assertCanManagePackingList,
   assertCanWorkOnPhase,
   assertStrictAdmin,
+  assertValidPackagingUpdateTargets,
   type VerifiedOperatorProfile,
 } from '@/lib/server-auth-guards';
 
@@ -397,6 +398,99 @@ describe('server-auth-guards & server-auth isArchived (FASE 131)', () => {
         target: { ...BASE_OPERATOR, id: 'op-test', isReal: false },
       })
     ).not.toThrow();
+  });
+
+  it('9) assertValidPackagingUpdateTargets accetta target legittimi e blocca commesse estranee o quantità negative', () => {
+    // Commessa singola legittima (match su id/docId/ordinePF con / o -)
+    expect(() =>
+      assertValidPackagingUpdateTargets({
+        isGroup: false,
+        targetJobId: '964-PF.1_2026',
+        targetDocId: '964-PF.1_2026',
+        targetOrdinePF: '964/PF.1',
+        packagingUpdates: [{ jobId: '964/PF.1', actualQty: 50 }],
+      })
+    ).not.toThrow();
+
+    // Gruppo legittimo: aggiorna uno dei figli
+    expect(() =>
+      assertValidPackagingUpdateTargets({
+        isGroup: true,
+        targetJobId: 'group-abc',
+        targetDocId: 'group-abc',
+        groupChildIds: ['101-PF.1_2026', '102-PF.1_2026'],
+        groupChildPFs: ['101/PF.1', '102/PF.1'],
+        packagingUpdates: [{ jobId: '102-PF.1_2026', actualQty: 25 }],
+      })
+    ).not.toThrow();
+
+    // Commessa estranea su target singolo -> bloccata
+    expect(() =>
+      assertValidPackagingUpdateTargets({
+        isGroup: false,
+        targetJobId: '964-PF.1_2026',
+        targetDocId: '964-PF.1_2026',
+        targetOrdinePF: '964/PF.1',
+        packagingUpdates: [{ jobId: '999-PF.1_2026', actualQty: 1 }],
+      })
+    ).toThrow(/non appartiene al target corrente/i);
+
+    // Commessa estranea su gruppo (incluso provare a passare il groupId stesso) -> bloccata
+    expect(() =>
+      assertValidPackagingUpdateTargets({
+        isGroup: true,
+        targetJobId: 'group-abc',
+        targetDocId: 'group-abc',
+        groupChildIds: ['101-PF.1_2026'],
+        groupChildPFs: ['101/PF.1'],
+        packagingUpdates: [{ jobId: '555-PF.1_2026', actualQty: 10 }],
+      })
+    ).toThrow(/non appartiene al target corrente/i);
+
+    // Quantità negativa -> bloccata
+    expect(() =>
+      assertValidPackagingUpdateTargets({
+        isGroup: false,
+        targetJobId: '964-PF.1_2026',
+        targetDocId: '964-PF.1_2026',
+        targetOrdinePF: '964/PF.1',
+        packagingUpdates: [{ jobId: '964/PF.1', actualQty: -3 }],
+      })
+    ).toThrow(/Quantità non valida/i);
+  });
+
+  it('10) hasValidAdminSession / hasValidPackingSession non lanciano eccezioni e rispettano cookie/ruolo', async () => {
+    const serverAuth = await import('@/lib/server-auth');
+
+    // 1. Cookie assente -> false senza throw
+    mockedState.sessionCookieValue = '';
+    await expect(serverAuth.hasValidAdminSession()).resolves.toBe(false);
+    await expect(serverAuth.hasValidPackingSession()).resolves.toBe(false);
+
+    // 2. Operatore base senza permessi packing/admin -> entrambi false
+    mockedState.sessionCookieValue = 'valid-session-cookie';
+    mockedState.verifiedUid = 'uid-basic';
+    mockedState.operatorDocs = [
+      { id: 'op-basic', data: { uid: 'uid-basic', role: 'operator', reparto: ['CP'] } },
+    ];
+    await expect(serverAuth.hasValidAdminSession()).resolves.toBe(false);
+    await expect(serverAuth.hasValidPackingSession()).resolves.toBe(false);
+
+    // 3. Operatore con permesso packing -> Admin false, Packing true
+    mockedState.verifiedUid = 'uid-pack';
+    mockedState.operatorDocs = [
+      { id: 'op-pack', data: { uid: 'uid-pack', role: 'operator', reparto: ['CG'], canManagePackingList: true } },
+    ];
+    await expect(serverAuth.hasValidAdminSession()).resolves.toBe(false);
+    await expect(serverAuth.hasValidPackingSession()).resolves.toBe(true);
+
+    // 4. Supervisor / Admin -> entrambi true
+    mockedState.verifiedUid = 'uid-sup';
+    mockedState.operatorDocs = [
+      { id: 'op-sup', data: { uid: 'uid-sup', role: 'supervisor', reparto: ['CP'] } },
+    ];
+    await expect(serverAuth.hasValidAdminSession()).resolves.toBe(true);
+    await expect(serverAuth.hasValidPackingSession()).resolves.toBe(true);
   });
 });
 

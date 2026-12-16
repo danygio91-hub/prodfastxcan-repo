@@ -6,15 +6,19 @@ import { Suspense } from 'react';
 import { Loader2 } from 'lucide-react';
 import { getPackagingItems } from './actions';
 import { getRawMaterials } from '../raw-material-management/actions';
+import { hasValidAdminSession } from '@/lib/server-auth';
 
 
 export const dynamic = 'force-dynamic';
 
 export default async function MaterialImportPage() {
-  const [packagingItems, rawMaterials] = await Promise.all([
-    getPackagingItems(),
-    getRawMaterials(),
-  ]);
+  const canLoadSsrData = await hasValidAdminSession();
+  const [packagingItems, rawMaterials] = canLoadSsrData
+    ? await Promise.all([
+        getPackagingItems(),
+        getRawMaterials(),
+      ])
+    : [[], []];
   
   return (
     <AdminAuthGuard>

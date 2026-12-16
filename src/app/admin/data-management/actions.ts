@@ -11,6 +11,7 @@ import { distributeTheoreticalTimes } from '@/lib/production-time-server-utils';
 import { buildJobBOMItemsFromArticle, calculateBOMRequirement, syncJobBOMItems } from '@/lib/inventory-utils';
 import { GlobalSettings } from '@/lib/settings-types';
 import { getJobDisplayStatus, evaluateJobStartEligibility } from '@/lib/job-status';
+import { ensureAdmin } from '@/lib/server-auth';
 import { computeWeekFieldsFromDeliveryDate } from '@/lib/job-week-utils';
 import { formatBulkStartFeedback } from '@/lib/bulk-start-feedback';
 import { bumpMrpSyncVersion } from '@/lib/mrp-sync';
@@ -262,6 +263,7 @@ export async function getDepartments(): Promise<Department[]> {
 }
 
 export async function saveManualJobOrder(data: any) {
+    await ensureAdmin();
     const { ordinePF, articleCode, qta, cliente, dataConsegnaFinale, dataFinePreparazione, department, workCycleId, numeroODLInterno } = data;
 
     // Validation
@@ -394,6 +396,7 @@ export async function processAndValidateImport(data: any[]): Promise<{
     success: boolean; message: string; newJobs: JobOrder[]; jobsToUpdate: JobOrder[]; blockedJobs: Array<{ row: any; reason: string }>;
 }> {
     try {
+        await ensureAdmin();
         const newJobs: JobOrder[] = [];
         const jobsToUpdate: JobOrder[] = [];
         const blockedJobs: Array<{ row: any; reason: string }> = [];
@@ -703,6 +706,7 @@ export async function processAndValidateImport(data: any[]): Promise<{
 }
 
 export async function commitImportedJobOrders(data: { newJobs: JobOrder[], jobsToUpdate: JobOrder[] }) {
+    await ensureAdmin();
     const batch = adminDb.batch();
     data.newJobs.forEach(j => {
         const jobData = {
@@ -729,6 +733,7 @@ export async function commitImportedJobOrders(data: { newJobs: JobOrder[], jobsT
 
 export async function syncJobOrderDates(itemId: string, newDate: string, field: 'delivery' | 'prep', uid?: string) {
     try {
+        await ensureAdmin(uid);
         const trimmed = (newDate || '').trim();
         const normalized = trimmed ? normalizeDateStr(trimmed) : '';
         if (field === 'delivery' && !normalized) throw new Error("Data non valida.");
@@ -902,6 +907,7 @@ export async function getNextOdlNumber(): Promise<string> {
 
 export async function createODL(jobId: string, manualOdlNumberStr?: string): Promise<{ success: boolean; message: string; error?: string; odlNumber?: string; updatedAt?: string }> {
     try {
+        await ensureAdmin();
         await ensureOdlNumeratorInitialized();
 
         const { jobRef, jobSnap: initialSnap } = await getJobOrderRefAndSnap(adminDb, jobId);
@@ -1116,6 +1122,7 @@ export async function createODL(jobId: string, manualOdlNumberStr?: string): Pro
 }
 
 export async function createMultipleODLs(jobIds: string[]): Promise<{ success: boolean; message: string; error?: string }> {
+    await ensureAdmin();
     let success = 0;
     const skippedNoCycle: string[] = [];
     const skippedNoDate: string[] = [];
@@ -1149,6 +1156,7 @@ export async function createMultipleODLs(jobIds: string[]): Promise<{ success: b
 
 export async function cancelODL(jobId: string) {
     try {
+        await ensureAdmin();
         const jobRef = adminDb.collection("jobOrders").doc(jobId);
         const jobSnap = await jobRef.get();
         if (!jobSnap.exists) {
@@ -1205,6 +1213,7 @@ export async function cancelODL(jobId: string) {
 }
 
 export async function deleteSelectedJobOrders(ids: string[]) {
+    await ensureAdmin();
     const batch = adminDb.batch();
     ids.forEach(id => batch.delete(adminDb.collection("jobOrders").doc(id)));
     await batch.commit();
@@ -1214,6 +1223,7 @@ export async function deleteSelectedJobOrders(ids: string[]) {
 }
 
 export async function updateJobOrderCycle(jobId: string, cycleId: string) {
+    await ensureAdmin();
     const jobSnap = await adminDb.collection("jobOrders").doc(jobId).get();
     const jobData = jobSnap.exists ? (jobSnap.data() as JobOrder) : undefined;
     const phases = await createPhasesFromCycle(cycleId, {
@@ -1235,6 +1245,7 @@ export async function getWorkCycles(): Promise<WorkCycle[]> {
 
 export async function markJobAsPrinted(jobId: string) {
     try {
+        await ensureAdmin();
         await adminDb.collection("jobOrders").doc(jobId).update({ isPrinted: true });
         revalidatePath('/admin/data-management');
         return { success: true, message: 'Commessa segnata come stampata.' };
@@ -1243,6 +1254,7 @@ export async function markJobAsPrinted(jobId: string) {
 
 export async function updateJobOrderOdlNumber(jobId: string, newOdl: string) {
     try {
+        await ensureAdmin();
         const val = (newOdl || '').trim();
         const isPlaceholderVal = !val || val === 'N/D' || val === 'N/A' || val === 'MANUALE' || val === '---';
         const finalVal = isPlaceholderVal ? null : val;
@@ -1335,6 +1347,7 @@ export async function updateJobOrder(jobId: string, data: {
     note?: string;
 }) {
     try {
+        await ensureAdmin();
         const jobRef = adminDb.collection("jobOrders").doc(jobId);
         const jobSnap = await jobRef.get();
         if (!jobSnap.exists) throw new Error("Commessa non trovata.");
@@ -1706,6 +1719,7 @@ export async function saveSmartJobOrder(data: {
     const { cliente, ordinePF, articleCode, description, dataConsegnaFinale, dataFinePreparazione, workCycleId, qta, billOfMaterials, expectedMinutes, fieldValues, department, isEdit, overwriteExistingArticleBom } = data;
 
     try {
+        await ensureAdmin();
         const finalDeliveryDate = normalizeDateStr(dataConsegnaFinale) || '';
         const annoCompetenza = extractAnnoCompetenza(finalDeliveryDate);
         const compositeId = generateJobDocumentId(ordinePF, annoCompetenza);
@@ -1870,6 +1884,7 @@ export async function saveSmartJobOrder(data: {
  */
 export async function forceRecalculateEstimates() {
     try {
+        await ensureAdmin();
         const jobsSnap = await adminDb.collection("jobOrders")
             .where("status", "in", ["Pianificata", "pianificata", "planned", "IN_ATTESA", "In Pianificazione", "IN_PIANIFICAZIONE", "PIANIFICATE", "PIANIFICATA", "PLANNED", "PIANIFICATO"])
             .get();
@@ -1940,6 +1955,7 @@ export async function forceRecalculateEstimates() {
  */
 export async function healGhostJobOrders(): Promise<{ success: boolean; message: string; healedCount: number }> {
     try {
+        await ensureAdmin();
         const jobsSnap = await adminDb.collection("jobOrders").get();
         let healedCount = 0;
         const batch = adminDb.batch();
@@ -2072,6 +2088,7 @@ export async function healJobOrdersSanitization(): Promise<{ success: boolean; m
     };
 
     try {
+        await ensureAdmin();
         const jobsSnap = await adminDb.collection("jobOrders").get();
         let healedCount = 0;
         let batch = adminDb.batch();
@@ -2241,6 +2258,7 @@ export async function saveSmartPastedJobOrders(data: {
     department: string;
 }[]) {
     try {
+        await ensureAdmin();
         const [articlesSnap, cyclesSnap, templatesSnap, deptsSnap, globalSettingsSnap, rawMaterialsSnap] = await Promise.all([
             adminDb.collection("articles").get(),
             adminDb.collection("workCycles").get(),

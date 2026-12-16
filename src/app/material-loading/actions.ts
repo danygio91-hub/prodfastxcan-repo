@@ -8,7 +8,7 @@ import * as z from 'zod';
 import { revalidatePath } from 'next/cache';
 import { recalculateMaterialStock } from '@/lib/stock-sync';
 import { bumpMrpSyncVersion } from '@/lib/mrp-sync';
-import { requireMaterialLoadingOperator } from '@/lib/server-auth';
+import { requireAuthenticatedOperator, requireMaterialLoadingOperator } from '@/lib/server-auth';
 
 const batchFormSchema = z.object({
     materialId: z.string().min(1, "ID Materiale mancante."),
@@ -37,6 +37,7 @@ function convertTimestampsToDates(obj: any): any {
  * Fetches open purchase orders for a specific material code.
  */
 export async function getOpenPurchaseOrdersForMaterial(materialCode: string): Promise<PurchaseOrder[]> {
+    await requireAuthenticatedOperator();
     const snapshot = await adminDb.collection("purchaseOrders").where("materialCode", "==", materialCode).get();
     const orders = snapshot.docs.map(doc => convertTimestampsToDates({ id: doc.id, ...doc.data() }) as PurchaseOrder);
 
@@ -235,6 +236,7 @@ export async function reportNonConformity(data: z.infer<typeof ncReportSchema>):
 }
 
 export async function getPackagingItems(): Promise<Packaging[]> {
+    await requireAuthenticatedOperator();
     const snap = await adminDb.collection('packaging').orderBy("name").get();
-    return snap.docs.map(doc => doc.data() as Packaging);
+    return snap.docs.map(doc => ({ ...doc.data(), id: doc.id } as Packaging));
 }

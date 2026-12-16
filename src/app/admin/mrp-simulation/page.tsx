@@ -8,6 +8,7 @@ import { getPurchaseOrders } from '../purchase-orders/actions';
 import { getGlobalSettings } from '@/lib/settings-actions';
 import { getDrafts } from './actions';
 import { adminDb } from '@/lib/firebase-admin';
+import { hasValidAdminSession } from '@/lib/server-auth';
 import { Article, RawMaterial } from '@/types';
 import { convertTimestampsToDates } from '@/lib/utils';
 
@@ -57,6 +58,31 @@ async function getAllRawMaterialsForSimulation() {
 }
 
 export default async function AdminMrpSimulationPage() {
+    const canLoadSsrData = await hasValidAdminSession();
+    if (!canLoadSsrData) {
+        return (
+            <AdminAuthGuard>
+                <AppShell>
+                    <Suspense fallback={
+                        <div className="flex flex-col items-center justify-center h-64 gap-4">
+                            <Loader2 className="h-8 w-8 animate-spin text-primary" />
+                            <p className="text-muted-foreground">Caricamento simulatore MRP...</p>
+                        </div>
+                    }>
+                        <MrpSimulationClientPage
+                            initialArticles={[]}
+                            initialMaterials={[]}
+                            allJobs={[]}
+                            purchaseOrders={[]}
+                            globalSettings={null}
+                            initialDrafts={[]}
+                        />
+                    </Suspense>
+                </AppShell>
+            </AdminAuthGuard>
+        );
+    }
+
     const planned = await getPlannedJobOrders();
     const production = await getProductionJobOrders();
     // SOURCE OF TRUTH (SSoT): Escludiamo i completati che non impegnano più stock

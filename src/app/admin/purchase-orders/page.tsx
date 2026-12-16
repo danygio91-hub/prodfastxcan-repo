@@ -3,6 +3,7 @@ import AdminAuthGuard from '@/components/AdminAuthGuard';
 import AppShell from '@/components/layout/AppShell';
 import { getPurchaseOrders } from './actions';
 import { getRawMaterials } from '../raw-material-management/actions';
+import { hasValidAdminSession } from '@/lib/server-auth';
 import PurchaseOrderManagementClientPage from './PurchaseOrderManagementClientPage';
 import { Suspense } from 'react';
 import { Loader2 } from 'lucide-react';
@@ -10,10 +11,13 @@ import { Loader2 } from 'lucide-react';
 export const dynamic = 'force-dynamic';
 
 export default async function PurchaseOrdersPage() {
-  const [initialOrders, rawMaterials] = await Promise.all([
-    getPurchaseOrders(),
-    getRawMaterials(),
-  ]);
+  const canLoadSsrData = await hasValidAdminSession();
+  const [initialOrders, rawMaterials] = canLoadSsrData
+    ? await Promise.all([
+        getPurchaseOrders(),
+        getRawMaterials(),
+      ])
+    : [[], []];
 
   return (
     <AdminAuthGuard>

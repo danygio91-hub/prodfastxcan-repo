@@ -17,7 +17,7 @@ import type {
     InventoryRecord,
     Operator
 } from '@/types';
-import { ensureAdmin } from '@/lib/server-auth';
+import { ensureAdmin, requireAuthenticatedOperator } from '@/lib/server-auth';
 import { getGlobalSettings } from '@/lib/settings-actions';
 import { findMaterialTypeConfig } from '@/lib/settings-types';
 import { calculateBOMRequirement, calculateInventoryMovement } from '@/lib/inventory-utils';
@@ -164,6 +164,7 @@ export async function getDepartments(): Promise<Department[]> {
 }
 
 export async function getRawMaterials(searchTerm?: string, lastCode?: string): Promise<RawMaterial[]> {
+    await ensureAdmin();
     const materialsCol = adminDb.collection('rawMaterials');
     let snapshot;
     if (searchTerm === undefined || searchTerm.trim() === '') {
@@ -537,6 +538,7 @@ export async function returnMaterialToBatch(formData: FormData): Promise<{ succe
 }
 
 export async function getBatchesForReturn(materialId: string): Promise<{ lotto: string; lottoLabel: string; available: number }[]> {
+    await ensureAdmin();
     const doc = await adminDb.collection("rawMaterials").doc(materialId).get();
     if (!doc.exists) return [];
     const material = doc.data() as RawMaterial;
@@ -619,6 +621,7 @@ export async function healAllMaterialsStock(): Promise<{ success: boolean; messa
 
 
 export async function getMaterialWithdrawalsForMaterial(materialId: string): Promise<MaterialWithdrawal[]> {
+    await requireAuthenticatedOperator();
     const snap = await adminDb.collection("materialWithdrawals").where("materialId", "==", materialId).get();
     return snap.docs.map(doc => ({ id: doc.id, ...convertTimestampsToDates(doc.data()) }) as MaterialWithdrawal);
 }
@@ -641,6 +644,7 @@ export type MaterialLiveMetrics = {
 };
 
 export async function calculateLiveAggregatedMetrics(materials: RawMaterial[]): Promise<MaterialLiveMetrics[]> {
+    await ensureAdmin();
     if (!materials || materials.length === 0) return [];
 
     const activeStatuses = [
@@ -785,6 +789,7 @@ export async function calculateLiveAggregatedMetrics(materials: RawMaterial[]): 
 }
 
 export async function getMaterialsStatus(searchTerm?: string, lastCode?: string): Promise<MaterialStatus[]> {
+    await ensureAdmin();
     const materialsCol = adminDb.collection("rawMaterials");
     let mq: admin.firestore.Query = materialsCol;
     const lowerSearch = (searchTerm || '').toLowerCase().trim();
@@ -818,6 +823,7 @@ export async function getMaterialsStatus(searchTerm?: string, lastCode?: string)
 export type CommitmentDetail = { jobId: string; type: 'PRODUZIONE'; quantity: number; deliveryDate: string; client: string; articleCode: string; };
 
 export async function getMaterialCommitmentDetails(materialCode: string): Promise<CommitmentDetail[]> {
+    await ensureAdmin();
     const norm = materialCode.toLowerCase().trim();
     const activeStatuses = [
         "DA_INIZIARE", "IN_PREPARAZIONE", "PRONTO_PROD", "IN_PRODUZIONE", "FINE_PRODUZIONE", "QLTY_PACK", 
@@ -900,6 +906,7 @@ export type OrderedDetail = {
 };
 
 export async function getMaterialOrderedDetails(materialCode: string): Promise<OrderedDetail[]> {
+    await ensureAdmin();
     const snap = await adminDb.collection("purchaseOrders").where("materialCode", "==", materialCode).where("status", "in", ["pending", "partially_received"]).get();
     return snap.docs.map(doc => {
         const data = doc.data() as PurchaseOrder;
@@ -925,6 +932,7 @@ export async function searchMaterialsAndGetStatus(
     lastCode?: string,
     typeFilter?: string
 ) {
+    await ensureAdmin();
     const materialsCol = adminDb.collection("rawMaterials");
     const lowerSearch = (searchTerm || '').toLowerCase().trim();
     const cleanTypeFilter = (typeFilter || '').trim();
@@ -1004,6 +1012,7 @@ export async function searchMaterialsAndGetStatus(
 }
 
 export async function getScrapsForMaterial(id: string): Promise<ScrapRecord[]> {
+    await ensureAdmin();
     const snap = await adminDb.collection("scrapRecords").where("materialId", "==", id).orderBy("declaredAt", "desc").get();
     return snap.docs.map(doc => ({ ...doc.data(), id: doc.id, declaredAt: (doc.data().declaredAt as admin.firestore.Timestamp).toDate().toISOString() } as ScrapRecord));
 }
@@ -1043,6 +1052,7 @@ export async function deleteSingleWithdrawalAndRestoreStock(withdrawalId: string
 }
 
 export async function getMaterialsByCodes(codes: string[]): Promise<RawMaterial[]> {
+    await ensureAdmin();
     const validCodes = codes.filter(c => c && typeof c === 'string').map(c => c.trim());
     return fetchInChunks<RawMaterial>(adminDb.collection("rawMaterials"), "code", validCodes);
 }
@@ -1206,6 +1216,7 @@ export type ReorderAlert = {
 };
 
 export async function getReorderAlerts(): Promise<ReorderAlert[]> {
+    await ensureAdmin();
     const materialsSnap = await adminDb.collection("rawMaterials").get();
     const allMaterials = materialsSnap.docs.map(d => ({ ...d.data(), id: d.id } as RawMaterial));
 

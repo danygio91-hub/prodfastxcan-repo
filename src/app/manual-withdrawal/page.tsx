@@ -21,7 +21,7 @@ import { useAuth } from '@/components/auth/AuthProvider';
 import { canAccessManualWithdrawal } from '@/lib/permissions-utils';
 import { logManualWithdrawal } from './actions';
 import { useActiveMaterialSession } from '@/contexts/ActiveMaterialSessionProvider';
-import { closeMaterialSessionAndUpdateStock, getRawMaterialByCode, findLastWeightForLotto, getLotInfoForMaterial } from '@/app/scan-job/actions';
+import { getRawMaterialByCode, findLastWeightForLotto, getLotInfoForMaterial } from '@/app/scan-job/actions';
 import { extractHydratedLots, getHydratedTotalStockUnits, normStockLot, previewWithdrawalImpact, type HydratedLotInfo as LotInfo } from '@/lib/stock-logic';
 import { hasHydratedMaterialBatches } from '@/lib/firestore-query-utils';
 import { WithdrawalLivePreviewCard } from '@/components/operator/WithdrawalLivePreviewCard';

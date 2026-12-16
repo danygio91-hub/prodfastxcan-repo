@@ -10,7 +10,6 @@ import { useToast } from '@/hooks/use-toast';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { Separator } from '@/components/ui/separator';
-import { updateJob, updateWorkGroup, updateOperatorStatus } from '@/app/scan-job/actions';
 import { Play, Pause, Check, Activity, Truck } from 'lucide-react';
 import type { JobOrder, JobPhase, WorkGroup } from '@/types';
 import { cn, areJobIdsEquivalent, parseRobustDate } from '@/lib/utils';
@@ -22,22 +21,6 @@ export default function ActiveJobStatusBar() {
   const { operator } = useAuth();
   const { globalSettings } = useMasterData();
   const { toast } = useToast();
-
-  const handleUpdateJobOrGroup = async (updatedJobOrGroup: JobOrder | WorkGroup) => {
-    if (!operator) return;
-    const isGroup = updatedJobOrGroup.id.startsWith('group-');
-    const result = isGroup
-        ? await updateWorkGroup(updatedJobOrGroup as WorkGroup, operator.id)
-        : await updateJob(updatedJobOrGroup as JobOrder);
-
-    if (!result.success) {
-      toast({
-        variant: "destructive",
-        title: "Errore di Sincronizzazione",
-        description: result.message,
-      });
-    }
-  };
 
   const handlePauseResume = async (phaseId: string) => {
     if (!activeJob || !operator) return;

@@ -132,3 +132,28 @@ export async function extractUidFromFormData(_formData?: FormData): Promise<stri
   }
   return trueUid;
 }
+
+async function checkServerSession(guardFn: () => Promise<AdminOperator>): Promise<boolean> {
+  try {
+    await guardFn();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Controllo non-bloccante per Server Components Admin/Supervisor:
+ * restituisce `false` senza lanciare eccezioni né redirect se il cookie manca o non ha i permessi.
+ */
+export async function hasValidAdminSession(): Promise<boolean> {
+  return checkServerSession(() => ensureAdmin());
+}
+
+/**
+ * Controllo non-bloccante per Server Components Packing (/operator/packing):
+ * restituisce `false` senza lanciare eccezioni né redirect se il cookie manca o non ha il permesso packing.
+ */
+export async function hasValidPackingSession(): Promise<boolean> {
+  return checkServerSession(() => requirePackingOperator());
+}
