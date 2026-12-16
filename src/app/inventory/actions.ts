@@ -25,6 +25,12 @@ import {
   normalizeInventorySessionScope,
   normalizeInventorySessionStatus,
 } from '@/lib/inventory-session-utils';
+import {
+  parseInventoryScanInput,
+  resolveHydratedLotCandidates,
+  resolveLotMatchesAcrossMaterials,
+  type InventoryScanTargetResult,
+} from '@/lib/inventory-scan-utils';
 import { requireInventoryOperator } from '@/lib/server-auth';
 
 function serializeFirestoreData<T>(obj: T): T {
@@ -154,6 +160,210 @@ export async function searchInventoryMaterials(query: string): Promise<RawMateri
     hydrateMaterialWithWithdrawals(raw, withdrawalsByMaterial.get(raw.id) || [])
   );
   return serializeFirestoreData(results);
+}
+
+async function hydrateMaterialsList(materials: RawMaterial[]): Promise<RawMaterial[]> {
+  if (materials.length === 0) return [];
+  const matIds = Array.from(new Set(materials.map((m) => m.id).filter(Boolean)));
+  const withdrawalsByMaterial = new Map<string, MaterialWithdrawal[]>();
+
+  for (let i = 0; i < matIds.length; i += 30) {
+    const chunk = matIds.slice(i, i + 30);
+    const snap = await adminDb
+      .collection('materialWithdrawals')
+      .where('materialId', 'in', chunk)
+      .get();
+    snap.docs.forEach((doc) => {
+      const data = doc.data() as MaterialWithdrawal;
+      if (!data.materialId || data.status === 'cancelled') return;
+      const list = withdrawalsByMaterial.get(data.materialId) || [];
+      list.push({ ...data, id: doc.id });
+      withdrawalsByMaterial.set(data.materialId, list);
+    });
+  }
+
+  return materials.map((raw) =>
+    hydrateMaterialWithWithdrawals(raw, withdrawalsByMaterial.get(raw.id) || [])
+  );
+}
+
+async function findRawMaterialByExactCodeFast(code: string): Promise<RawMaterial | null> {
+  const trimmed = (code || '').trim();
+  if (!trimmed) return null;
+
+  const snap = await adminDb
+    .collection('rawMaterials')
+    .where('code_normalized', '==', trimmed.toLowerCase())
+    .limit(1)
+    .get();
+  if (!snap.empty) {
+    const doc = snap.docs[0];
+    return { ...(doc.data() as RawMaterial), id: doc.id };
+  }
+
+  const upper = trimmed.toUpperCase();
+  const candidates = Array.from(new Set([trimmed, upper]));
+  const fallbackSnap = await adminDb
+    .collection('rawMaterials')
+    .where('code', 'in', candidates)
+    .limit(1)
+    .get();
+  if (!fallbackSnap.empty) {
+    const doc = fallbackSnap.docs[0];
+    return { ...(doc.data() as RawMaterial), id: doc.id };
+  }
+
+  return null;
+}
+
+/**
+ * Risolve una scansione (fotocamera o pistola USB) in Step 1A di /inventory:
+ * 1) Lookup veloce Materia Prima (`code_normalized` / `code`)
+ * 2) Supporto QR composito (`CODICE@LOTTO` o JSON)
+ * 3) Fallback ricerca esatta nei lotti (`batches[].lotto` / `batches[].id`) con priorità ai lotti attivi,
+ *    fallback su lotti esauriti e gestione esplicita di lotti ambigui su più materiali.
+ */
+export async function resolveInventoryScanTarget(
+  rawCode: string
+): Promise<InventoryScanTargetResult> {
+  try {
+    await requireInventoryOperator();
+  } catch (authError: any) {
+    return {
+      kind: 'not_found',
+      message: authError?.message || 'Accesso negato.',
+    };
+  }
+
+  const parsed = parseInventoryScanInput(rawCode);
+  if (!parsed.clean) {
+    return {
+      kind: 'not_found',
+      message: 'Il codice scansionato è vuoto o non valido.',
+    };
+  }
+
+  // 1. Payload composito (es. CODICE@LOTTO o JSON con materialCode + lotto)
+  if (parsed.isComposite && parsed.materialHint) {
+    const hintedMat = await findRawMaterialByExactCodeFast(parsed.materialHint);
+    if (hintedMat) {
+      const [hydrated] = await hydrateMaterialsList([hintedMat]);
+      const aggregated = getAggregatedLotsForMaterial(hydrated);
+      const targetNorm = normInventoryLot(parsed.lotToken);
+      const matchedLot = aggregated.find((l) => l.normLotto === targetNorm);
+      return serializeFirestoreData({
+        kind: 'lot' as const,
+        material: hydrated,
+        lotto: matchedLot?.lotto || parsed.lotToken,
+        isExhausted: matchedLot ? matchedLot.isExhausted : false,
+      });
+    }
+  }
+
+  // 2. Lookup veloce Materia Prima (1-2 letture) se non ha prefisso esplicito LOT:
+  if (!parsed.hasExplicitLotPrefix) {
+    const directMaterial = await findRawMaterialByExactCodeFast(parsed.primaryCode);
+    if (directMaterial) {
+      const [hydrated] = await hydrateMaterialsList([directMaterial]);
+      return serializeFirestoreData({
+        kind: 'material' as const,
+        material: hydrated,
+      });
+    }
+  }
+
+  // 3. Fallback Lookup Lotto esatto nei batches[]
+  const lotSearchToken = parsed.lotToken;
+  if (!lotSearchToken) {
+    return {
+      kind: 'not_found',
+      message: `Nessun materiale o lotto trovato per "${parsed.clean}".`,
+    };
+  }
+
+  const allMatSnap = await adminDb.collection('rawMaterials').get();
+  const allMaterials = allMatSnap.docs.map(
+    (doc) => ({ ...(doc.data() as RawMaterial), id: doc.id })
+  );
+
+  // Trova tutti i materiali che contengono il lotto (su batches[].lotto o batches[].id)
+  const targetNormLot = normInventoryLot(lotSearchToken);
+  const targetIdLower = lotSearchToken.toLowerCase();
+  const isExplicitSenzaLotto = lotSearchToken.toUpperCase() === 'SENZA_LOTTO';
+
+  const rawMatchingMaterials = allMaterials.filter((mat) =>
+    (mat.batches || []).some((b) => {
+      if (!b) return false;
+      if (b.id && b.id.trim().toLowerCase() === targetIdLower) return true;
+      const rawLot = (b.lotto || '').trim();
+      if (!rawLot && !isExplicitSenzaLotto) return false;
+      return normInventoryLot(rawLot) === targetNormLot;
+    })
+  );
+
+  if (rawMatchingMaterials.length === 0) {
+    return {
+      kind: 'not_found',
+      message: `Nessun materiale o lotto trovato per "${parsed.clean}".`,
+    };
+  }
+
+  // Idrata solo i materiali candidati con i relativi prelievi SSoT e ri-valuta attivo vs esaurito
+  const hydratedCandidates = await hydrateMaterialsList(rawMatchingMaterials.slice(0, 30));
+  const candidatePairs = hydratedCandidates.map((mat) => {
+    const batchMatch =
+      (mat.batches || []).find(
+        (b) => !b.isExhausted && (normInventoryLot(b.lotto) === targetNormLot || b.id?.trim().toLowerCase() === targetIdLower)
+      ) ||
+      (mat.batches || []).find(
+        (b) => normInventoryLot(b.lotto) === targetNormLot || b.id?.trim().toLowerCase() === targetIdLower
+      );
+    return {
+      material: mat,
+      lotto: batchMatch?.lotto?.trim() || lotSearchToken,
+    };
+  });
+
+  const resolved = resolveHydratedLotCandidates(candidatePairs);
+  if (resolved.kind === 'lot') {
+    return serializeFirestoreData({
+      kind: 'lot' as const,
+      material: resolved.material,
+      lotto: resolved.lotto,
+      isExhausted: resolved.isExhausted,
+    });
+  }
+
+  if (resolved.kind === 'ambiguous_lot') {
+    return serializeFirestoreData({
+      kind: 'ambiguous_lot' as const,
+      lotto: resolved.lotto,
+      matches: resolved.matches,
+    });
+  }
+
+  // Fallback ulteriore sul match puro nel caso estremo di batch senza lotti
+  const pureRes = resolveLotMatchesAcrossMaterials(hydratedCandidates, lotSearchToken);
+  if (pureRes.kind === 'lot') {
+    return serializeFirestoreData({
+      kind: 'lot' as const,
+      material: pureRes.material,
+      lotto: pureRes.lotto,
+      isExhausted: pureRes.isExhausted,
+    });
+  }
+  if (pureRes.kind === 'ambiguous_lot') {
+    return serializeFirestoreData({
+      kind: 'ambiguous_lot' as const,
+      lotto: pureRes.lotto,
+      matches: pureRes.matches,
+    });
+  }
+
+  return {
+    kind: 'not_found',
+    message: `Nessun materiale o lotto trovato per "${parsed.clean}".`,
+  };
 }
 
 const inventoryBatchSchema = z.object({

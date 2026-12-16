@@ -38,14 +38,19 @@ import { Badge } from '@/components/ui/badge';
 import { useToast } from '@/hooks/use-toast';
 import { useAuth } from '@/components/auth/AuthProvider';
 import { canAccessInventory } from '@/lib/permissions-utils';
-import { getRawMaterialByCode } from '@/app/scan-job/actions';
 import {
   getActiveOperatorInventorySession,
   getPackagingItems,
   registerInventoryBatch,
+  resolveInventoryScanTarget,
   searchInventoryMaterials,
   type ActiveOperatorInventorySessionInfo,
 } from './actions';
+import {
+  extractLotCodeForActiveMaterial,
+  type InventoryLotMatchCandidate,
+} from '@/lib/inventory-scan-utils';
+import { useHardwareQrScanner } from '@/hooks/useHardwareQrScanner';
 import type { RawMaterial, Packaging, UnitOfMeasure } from '@/types';
 import {
   Warehouse,
@@ -112,8 +117,20 @@ export default function InventoryPage() {
   const [isLoadingSession, setIsLoadingSession] = useState(true);
   const [isRefreshingSession, setIsRefreshingSession] = useState(false);
   const [isLottoScanOpen, setIsLottoScanOpen] = useState(false);
+  const [ambiguousLotDialog, setAmbiguousLotDialog] = useState<{
+    lotto: string;
+    matches: InventoryLotMatchCandidate[];
+  } | null>(null);
   const [showAllPackaging, setShowAllPackaging] = useState(false);
   const lastSyncedLotNormRef = useRef<string>('');
+  const quantityInputRef = useRef<HTMLInputElement | null>(null);
+
+  const focusQuantityInput = useCallback(() => {
+    setTimeout(() => {
+      quantityInputRef.current?.focus();
+      quantityInputRef.current?.select?.();
+    }, 60);
+  }, []);
 
   const resolveLotPackagingId = useCallback(
     (lot?: AggregatedMaterialLot | null): string => {
@@ -300,19 +317,42 @@ export default function InventoryPage() {
       setIsLottoScanOpen(false);
       const clean = sanitizeHidScanFrame(code).trim();
       if (!clean) return;
-      const result = await getRawMaterialByCode(clean);
-      if ('error' in result) {
-        toast({
-          variant: 'destructive',
-          title: result.title || 'Errore',
-          description: result.error,
-        });
-        setStep('scan_material');
-      } else {
-        selectMaterialAndLot(result);
+
+      const result = await resolveInventoryScanTarget(code);
+
+      if (result.kind === 'material') {
+        selectMaterialAndLot(result.material);
+        return;
       }
+
+      if (result.kind === 'lot') {
+        selectMaterialAndLot(result.material, result.lotto);
+        toast({
+          title: result.isExhausted ? 'Lotto Esaurito Riconosciuto' : 'Lotto Riconosciuto',
+          description: result.isExhausted
+            ? `${result.material.code} · Lotto "${result.lotto}" (esaurito a sistema — reintegro +).`
+            : `${result.material.code} · Lotto "${result.lotto}" pre-associato.`,
+        });
+        focusQuantityInput();
+        return;
+      }
+
+      if (result.kind === 'ambiguous_lot') {
+        setAmbiguousLotDialog({
+          lotto: result.lotto,
+          matches: result.matches,
+        });
+        return;
+      }
+
+      toast({
+        variant: 'destructive',
+        title: 'Codice Non Trovato',
+        description: result.message || `Nessun materiale o lotto trovato per "${clean}".`,
+      });
+      setStep('scan_material');
     },
-    [toast, selectMaterialAndLot]
+    [toast, selectMaterialAndLot, focusQuantityInput]
   );
 
   const handleSelectLotChip = useCallback(
@@ -326,21 +366,43 @@ export default function InventoryPage() {
 
   const handleLottoScanned = useCallback(
     (code: string) => {
-      const trimmed = sanitizeHidScanFrame(code).trim();
-      if (!trimmed) return;
-      const normCode = normInventoryLot(trimmed);
-      lastSyncedLotNormRef.current = normCode;
-      form.setValue('lotto', trimmed, { shouldValidate: true });
+      const extracted = extractLotCodeForActiveMaterial(code, scannedMaterial?.code);
+      if (!extracted.lotto) return;
+
+      if (extracted.materialMismatch) {
+        toast({
+          variant: 'destructive',
+          title: 'Materiale Diverso nel QR',
+          description: `Il QR appartiene a "${extracted.materialHint}" mentre è aperto "${scannedMaterial?.code}". Cambia materiale oppure scansiona il lotto corretto.`,
+        });
+        return;
+      }
+
+      const normCode = normInventoryLot(extracted.lotto);
       const matched = aggregatedLots.find((l) => l.normLotto === normCode);
+      const canonicalLotto = matched?.lotto || extracted.lotto;
+
+      lastSyncedLotNormRef.current = normCode;
+      form.setValue('lotto', canonicalLotto, { shouldValidate: true });
       form.setValue('packagingId', resolveLotPackagingId(matched), { shouldValidate: true });
       setIsLottoScanOpen(false);
       toast({
-        title: 'Lotto Scansionato',
-        description: `Lotto "${trimmed}" selezionato.`,
+        title: matched ? 'Lotto Selezionato' : 'Nuovo Lotto Inserito',
+        description: matched
+          ? `Lotto "${canonicalLotto}" selezionato${matched.isExhausted ? ' (esaurito a sistema — reintegro +)' : ''}.`
+          : `Lotto "${canonicalLotto}" impostato per la rilevazione.`,
       });
+      focusQuantityInput();
     },
-    [form, toast, aggregatedLots, resolveLotPackagingId]
+    [form, toast, aggregatedLots, resolveLotPackagingId, scannedMaterial?.code, focusQuantityInput]
   );
+
+  // Step 2: Pistola USB a mani libere per scansionare direttamente il lotto dopo la scelta del materiale
+  useHardwareQrScanner({
+    enabled: step === 'form' && !isLottoScanOpen && !ambiguousLotDialog,
+    priority: 20,
+    onScan: handleLottoScanned,
+  });
 
   const onSubmit = async (values: InventoryFormValues) => {
     if (!operator || !scannedMaterial) {
@@ -388,6 +450,7 @@ export default function InventoryPage() {
 
   const resetFlow = () => {
     setScannedMaterial(null);
+    setAmbiguousLotDialog(null);
     setShowAllPackaging(false);
     lastSyncedLotNormRef.current = '';
     form.reset();
@@ -477,9 +540,9 @@ export default function InventoryPage() {
 
   const isMissingFactorForWeightMode = Boolean(
     scannedMaterial &&
-      inputUnit === 'kg' &&
-      scannedMaterial.unitOfMeasure !== 'kg' &&
-      liveMaterialFactor <= 0
+    inputUnit === 'kg' &&
+    scannedMaterial.unitOfMeasure !== 'kg' &&
+    liveMaterialFactor <= 0
   );
 
   if (authLoading || !operator || !canAccessInventory(operator)) {
@@ -594,588 +657,603 @@ export default function InventoryPage() {
             </Card>
           ) : (
             <>
-          {step === 'scan_material' && (
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-              {/* Colonna 1: Scanner QR/Barcode Dual-Mode */}
-              <Card className="flex flex-col justify-between">
-                <CardHeader>
-                  <CardTitle className="flex items-center gap-2">
-                    <QrCode className="h-5 w-5 text-primary" />
-                    1A. Scansione Materiale
-                  </CardTitle>
-                  <CardDescription>
-                    Inquadra con la fotocamera o spara direttamente con la pistola USB il codice della materia prima.
-                  </CardDescription>
-                </CardHeader>
-                <CardContent>
-                  <DualModeScannerPanel
-                    priority={10}
-                    active={step === 'scan_material' && !isLottoScanOpen}
-                    formats={['qr_code', 'code_128', 'ean_13', 'code_39']}
-                    scanButtonLabel="Scansiona Materiale"
-                    onScan={handleMaterialScanned}
-                  />
-                </CardContent>
-              </Card>
-
-              {/* Colonna 2: Fallback di Ricerca Manuale Materiale / Lotto */}
-              <Card className="flex flex-col">
-                <CardHeader>
-                  <CardTitle className="flex items-center gap-2">
-                    <Search className="h-5 w-5 text-primary" />
-                    1B. Ricerca Manuale (Materiale / Lotto)
-                  </CardTitle>
-                  <CardDescription>
-                    Codice a barre danneggiato? Cerca per codice articolo, descrizione o numero di lotto.
-                  </CardDescription>
-                </CardHeader>
-                <CardContent className="space-y-4 flex-1">
-                  <div className="relative">
-                    <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
-                    <Input
-                      placeholder="Cerca codice MP, descrizione o lotto..."
-                      value={searchQuery}
-                      onChange={(e) => setSearchQuery(e.target.value)}
-                      className="pl-9"
-                    />
-                  </div>
-
-                  <div className="max-h-[320px] overflow-y-auto space-y-2 pr-1">
-                    {isSearchingMaterials ? (
-                      <div className="flex items-center justify-center py-8 text-muted-foreground gap-2">
-                        <Loader2 className="h-5 w-5 animate-spin" />
-                        <span>Ricerca in corso...</span>
-                      </div>
-                    ) : searchResults.length === 0 ? (
-                      <div className="text-center py-8 text-sm text-muted-foreground">
-                        Nessun materiale trovato.
-                      </div>
-                    ) : (
-                      searchResults.map((mat) => {
-                        const lots = getAggregatedLotsForMaterial(mat);
-                        const activeLots = lots.filter((l) => !l.isExhausted);
-                        return (
-                          <div
-                            key={mat.id}
-                            className="p-3 rounded-lg border bg-card hover:border-primary/60 transition-colors space-y-2"
-                          >
-                            <div className="flex items-start justify-between gap-2">
-                              <div>
-                                <div className="font-bold text-sm flex items-center gap-2">
-                                  <span>{mat.code}</span>
-                                  <Badge variant="outline" className="text-[10px] uppercase">
-                                    {mat.unitOfMeasure}
-                                  </Badge>
-                                </div>
-                                <p className="text-xs text-muted-foreground line-clamp-1">
-                                  {mat.description}
-                                </p>
-                              </div>
-                              <Button
-                                size="sm"
-                                variant="secondary"
-                                onClick={() => selectMaterialAndLot(mat)}
-                              >
-                                Seleziona
-                              </Button>
-                            </div>
-
-                            {activeLots.length > 0 && (
-                              <div className="flex flex-wrap gap-1.5 pt-1 border-t border-border/50">
-                                {activeLots.map((l) => (
-                                  <button
-                                    key={l.normLotto}
-                                    type="button"
-                                    onClick={() => selectMaterialAndLot(mat, l.lotto)}
-                                    className="text-[11px] px-2 py-0.5 rounded bg-primary/10 hover:bg-primary/20 text-primary font-medium transition-colors flex items-center gap-1"
-                                  >
-                                    <Package className="h-3 w-3" />
-                                    <span>Lotto {l.lotto}:</span>
-                                    <span className="font-bold">
-                                      {formatDisplayStock(l.theoreticalUnits, mat.unitOfMeasure)}
-                                    </span>
-                                  </button>
-                                ))}
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })
-                    )}
-                  </div>
-                </CardContent>
-              </Card>
-            </div>
-          )}
-
-          {step === 'form' && scannedMaterial && (
-            <Card>
-              <Form {...form}>
-                <form onSubmit={form.handleSubmit(onSubmit)}>
-                  <CardHeader className="border-b bg-muted/20">
-                    <div className="flex items-start justify-between gap-4 flex-wrap">
-                      <div>
-                        <CardTitle className="flex items-center gap-2 text-xl">
-                          <span>2. Rilevazione Lotto —</span>
-                          <span className="text-primary font-mono">{scannedMaterial.code}</span>
-                          <Badge className="uppercase">{scannedMaterial.unitOfMeasure}</Badge>
-                        </CardTitle>
-                        <CardDescription className="mt-1">
-                          {scannedMaterial.description} — Giacenza Totale Materiale (SSoT):{' '}
-                          <span className="font-semibold text-foreground">
-                            {formatDisplayStock(
-                              scannedMaterial.currentStockUnits,
-                              scannedMaterial.unitOfMeasure
-                            )}
-                          </span>
-                        </CardDescription>
-                      </div>
-                      <Button type="button" variant="outline" size="sm" onClick={resetFlow}>
-                        <ArrowLeft className="mr-1.5 h-4 w-4" />
-                        Cambia Materiale
-                      </Button>
-                    </div>
-                  </CardHeader>
-
-                  <CardContent className="space-y-6 pt-6">
-                    {/* Selezione rapida lotti esistenti o scansione/inserimento lotto */}
-                    <div className="space-y-3">
-                      <FormField
-                        control={form.control}
-                        name="lotto"
-                        render={({ field }) => (
-                          <FormItem>
-                            <FormLabel className="font-semibold">
-                              Numero Lotto (Scansiona, Seleziona dai Lotti Attivi o Digita)
-                            </FormLabel>
-                            <div className="flex items-center gap-2">
-                              <FormControl>
-                                <Input
-                                  placeholder="Es. L2026-01 (lascia vuoto per SENZA_LOTTO)"
-                                  {...field}
-                                />
-                              </FormControl>
-                              <Button
-                                type="button"
-                                variant="outline"
-                                size="icon"
-                                onClick={() => setIsLottoScanOpen(true)}
-                                title="Scansiona QR/Barcode Lotto"
-                              >
-                                <QrCode className="h-5 w-5" />
-                              </Button>
-                            </div>
-                            <FormMessage />
-                          </FormItem>
-                        )}
+              {step === 'scan_material' && (
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                  {/* Colonna 1: Scanner QR/Barcode Dual-Mode */}
+                  <Card className="flex flex-col justify-between">
+                    <CardHeader>
+                      <CardTitle className="flex items-center gap-2">
+                        <QrCode className="h-5 w-5 text-primary" />
+                        1A. Scansione Materiale / Lotto
+                      </CardTitle>
+                      <CardDescription>
+                        Inquadra con la fotocamera o spara con la pistola USB il codice della materia prima oppure direttamente il codice del lotto.
+                      </CardDescription>
+                    </CardHeader>
+                    <CardContent>
+                      <DualModeScannerPanel
+                        priority={10}
+                        active={step === 'scan_material' && !isLottoScanOpen && !ambiguousLotDialog}
+                        formats={['qr_code', 'code_128', 'ean_13', 'code_39']}
+                        scanButtonLabel="Scansiona Materiale / Lotto"
+                        onScan={handleMaterialScanned}
                       />
+                    </CardContent>
+                  </Card>
 
-                      {aggregatedLots.length > 0 && (
-                        <div className="space-y-1.5">
-                          <Label className="text-xs text-muted-foreground">
-                            Lotti registrati a sistema per {scannedMaterial.code} (clicca per selezionare):
-                          </Label>
-                          <div className="flex flex-wrap gap-2">
-                            {aggregatedLots.map((lot) => {
-                              const isSelected =
-                                normInventoryLot(watchedLotto) === lot.normLotto;
-                              return (
-                                <button
-                                  key={lot.normLotto}
-                                  type="button"
-                                  onClick={() => handleSelectLotChip(lot)}
-                                  className={cn(
-                                    'px-3 py-1.5 rounded-md border text-xs font-medium transition-all flex items-center gap-2',
-                                    isSelected
-                                      ? 'border-primary bg-primary text-primary-foreground shadow-sm'
-                                      : lot.isExhausted
-                                        ? 'border-dashed border-muted-foreground/40 text-muted-foreground hover:border-primary/50'
-                                        : 'border-border bg-muted/40 hover:bg-muted text-foreground'
-                                  )}
-                                >
-                                  <Package className="h-3.5 w-3.5" />
-                                  <span className="font-bold">{lot.lotto}</span>
-                                  <span className="opacity-85">
-                                    ({formatDisplayStock(lot.theoreticalUnits, lot.uom)})
-                                  </span>
-                                </button>
-                              );
-                            })}
-                          </div>
-                        </div>
-                      )}
-                    </div>
-
-                    {/* SCHEDA IDENTIKIT LOTTO LIVE (SSoT) */}
-                    <div className="rounded-xl border-2 border-primary/20 bg-primary/5 p-4 space-y-3">
-                      <div className="flex items-center justify-between flex-wrap gap-2">
-                        <div className="flex items-center gap-2 text-sm font-bold text-primary">
-                          <Info className="h-4 w-4" />
-                          <span>
-                            SCHEDA IDENTIKIT LOTTO LIVE (SSoT):{' '}
-                            <span className="font-mono underline">
-                              {(watchedLotto || '').trim() || 'SENZA_LOTTO'}
-                            </span>
-                          </span>
-                        </div>
-                        {activeLotIdentikit && !activeLotIdentikit.isExhausted ? (
-                          <Badge variant="default">
-                            Lotto Attivo a Sistema
-                          </Badge>
-                        ) : (
-                          <Badge
-                            variant="outline"
-                            className="border-amber-500 text-amber-700 dark:text-amber-300 bg-amber-500/10"
-                          >
-                            Lotto non attivo a sistema — verrà inviato in approvazione come reintegro (+)
-                          </Badge>
-                        )}
+                  {/* Colonna 2: Fallback di Ricerca Manuale Materiale / Lotto */}
+                  <Card className="flex flex-col">
+                    <CardHeader>
+                      <CardTitle className="flex items-center gap-2">
+                        <Search className="h-5 w-5 text-primary" />
+                        1B. Ricerca Manuale (Materiale / Lotto)
+                      </CardTitle>
+                      <CardDescription>
+                        Codice a barre danneggiato? Cerca per codice articolo, descrizione o numero di lotto.
+                      </CardDescription>
+                    </CardHeader>
+                    <CardContent className="space-y-4 flex-1">
+                      <div className="relative">
+                        <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
+                        <Input
+                          placeholder="Cerca codice MP, descrizione o lotto..."
+                          value={searchQuery}
+                          onChange={(e) => setSearchQuery(e.target.value)}
+                          className="pl-9"
+                        />
                       </div>
 
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                        <div className="p-3 rounded-lg bg-background border">
-                          <span className="text-xs text-muted-foreground block">
-                            Giacenza Teorica Attuale ({scannedMaterial.unitOfMeasure.toUpperCase()})
-                          </span>
-                          <span className="text-lg font-bold text-foreground">
-                            {formatDisplayStock(
-                              activeLotIdentikit ? activeLotIdentikit.theoreticalUnits : 0,
-                              scannedMaterial.unitOfMeasure
+                      <div className="max-h-[320px] overflow-y-auto space-y-2 pr-1">
+                        {isSearchingMaterials ? (
+                          <div className="flex items-center justify-center py-8 text-muted-foreground gap-2">
+                            <Loader2 className="h-5 w-5 animate-spin" />
+                            <span>Ricerca in corso...</span>
+                          </div>
+                        ) : searchResults.length === 0 ? (
+                          <div className="text-center py-8 text-sm text-muted-foreground">
+                            Nessun materiale trovato.
+                          </div>
+                        ) : (
+                          searchResults.map((mat) => {
+                            const lots = getAggregatedLotsForMaterial(mat);
+                            const activeLots = lots.filter((l) => !l.isExhausted);
+                            return (
+                              <div
+                                key={mat.id}
+                                className="p-3 rounded-lg border bg-card hover:border-primary/60 transition-colors space-y-2"
+                              >
+                                <div className="flex items-start justify-between gap-2">
+                                  <div>
+                                    <div className="font-bold text-sm flex items-center gap-2">
+                                      <span>{mat.code}</span>
+                                      <Badge variant="outline" className="text-[10px] uppercase">
+                                        {mat.unitOfMeasure}
+                                      </Badge>
+                                    </div>
+                                    <p className="text-xs text-muted-foreground line-clamp-1">
+                                      {mat.description}
+                                    </p>
+                                  </div>
+                                  <Button
+                                    size="sm"
+                                    variant="secondary"
+                                    onClick={() => selectMaterialAndLot(mat)}
+                                  >
+                                    Seleziona
+                                  </Button>
+                                </div>
+
+                                {activeLots.length > 0 && (
+                                  <div className="flex flex-wrap gap-1.5 pt-1 border-t border-border/50">
+                                    {activeLots.map((l) => (
+                                      <button
+                                        key={l.normLotto}
+                                        type="button"
+                                        onClick={() => selectMaterialAndLot(mat, l.lotto)}
+                                        className="text-[11px] px-2 py-0.5 rounded bg-primary/10 hover:bg-primary/20 text-primary font-medium transition-colors flex items-center gap-1"
+                                      >
+                                        <Package className="h-3 w-3" />
+                                        <span>Lotto {l.lotto}:</span>
+                                        <span className="font-bold">
+                                          {formatDisplayStock(l.theoreticalUnits, mat.unitOfMeasure)}
+                                        </span>
+                                      </button>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })
+                        )}
+                      </div>
+                    </CardContent>
+                  </Card>
+                </div>
+              )}
+
+              {step === 'form' && scannedMaterial && (
+                <Card>
+                  <Form {...form}>
+                    <form onSubmit={form.handleSubmit(onSubmit)}>
+                      <CardHeader className="border-b bg-muted/20">
+                        <div className="flex items-start justify-between gap-4 flex-wrap">
+                          <div>
+                            <CardTitle className="flex items-center gap-2 text-xl">
+                              <span>2. Rilevazione Lotto —</span>
+                              <span className="text-primary font-mono">{scannedMaterial.code}</span>
+                              <Badge className="uppercase">{scannedMaterial.unitOfMeasure}</Badge>
+                            </CardTitle>
+                            <CardDescription className="mt-1">
+                              {scannedMaterial.description} — Giacenza Totale Materiale (SSoT):{' '}
+                              <span className="font-semibold text-foreground">
+                                {formatDisplayStock(
+                                  scannedMaterial.currentStockUnits,
+                                  scannedMaterial.unitOfMeasure
+                                )}
+                              </span>
+                            </CardDescription>
+                          </div>
+                          <Button type="button" variant="outline" size="sm" onClick={resetFlow}>
+                            <ArrowLeft className="mr-1.5 h-4 w-4" />
+                            Cambia Materiale
+                          </Button>
+                        </div>
+                      </CardHeader>
+
+                      <CardContent className="space-y-6 pt-6">
+                        {/* Selezione rapida lotti esistenti o scansione/inserimento lotto */}
+                        <div className="space-y-3">
+                          <FormField
+                            control={form.control}
+                            name="lotto"
+                            render={({ field }) => (
+                              <FormItem>
+                                <FormLabel className="font-semibold">
+                                  Numero Lotto (Scansiona, Seleziona dai Lotti Attivi o Digita)
+                                </FormLabel>
+                                <div className="flex items-center gap-2">
+                                  <FormControl>
+                                    <Input
+                                      placeholder="Es. L2026-01 (lascia vuoto per SENZA_LOTTO)"
+                                      {...field}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter') {
+                                          e.preventDefault();
+                                          e.stopPropagation();
+                                          const currentVal = (field.value || '').trim();
+                                          if (currentVal) {
+                                            handleLottoScanned(currentVal);
+                                          } else {
+                                            focusQuantityInput();
+                                          }
+                                        }
+                                      }}
+                                    />
+                                  </FormControl>
+                                  <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="icon"
+                                    onClick={() => setIsLottoScanOpen(true)}
+                                    title="Scansiona QR/Barcode Lotto"
+                                  >
+                                    <QrCode className="h-5 w-5" />
+                                  </Button>
+                                </div>
+                                <FormMessage />
+                              </FormItem>
                             )}
-                          </span>
+                          />
+
+                          {aggregatedLots.length > 0 && (
+                            <div className="space-y-1.5">
+                              <Label className="text-xs text-muted-foreground">
+                                Lotti registrati a sistema per {scannedMaterial.code} (clicca per selezionare):
+                              </Label>
+                              <div className="flex flex-wrap gap-2">
+                                {aggregatedLots.map((lot) => {
+                                  const isSelected =
+                                    normInventoryLot(watchedLotto) === lot.normLotto;
+                                  return (
+                                    <button
+                                      key={lot.normLotto}
+                                      type="button"
+                                      onClick={() => handleSelectLotChip(lot)}
+                                      className={cn(
+                                        'px-3 py-1.5 rounded-md border text-xs font-medium transition-all flex items-center gap-2',
+                                        isSelected
+                                          ? 'border-primary bg-primary text-primary-foreground shadow-sm'
+                                          : lot.isExhausted
+                                            ? 'border-dashed border-muted-foreground/40 text-muted-foreground hover:border-primary/50'
+                                            : 'border-border bg-muted/40 hover:bg-muted text-foreground'
+                                      )}
+                                    >
+                                      <Package className="h-3.5 w-3.5" />
+                                      <span className="font-bold">{lot.lotto}</span>
+                                      <span className="opacity-85">
+                                        ({formatDisplayStock(lot.theoreticalUnits, lot.uom)})
+                                      </span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
                         </div>
 
-                        <div className="p-3 rounded-lg bg-background border">
-                          <span className="text-xs text-muted-foreground block">
-                            Tara Imballo Prevista
-                          </span>
-                          <span className="text-lg font-bold text-foreground">
-                            {activeLotIdentikit && activeLotIdentikit.tareWeight > 0
-                              ? `${activeLotIdentikit.tareWeight.toFixed(3)} kg${
-                                  activeLotIdentikit.tareName
+                        {/* SCHEDA IDENTIKIT LOTTO LIVE (SSoT) */}
+                        <div className="rounded-xl border-2 border-primary/20 bg-primary/5 p-4 space-y-3">
+                          <div className="flex items-center justify-between flex-wrap gap-2">
+                            <div className="flex items-center gap-2 text-sm font-bold text-primary">
+                              <Info className="h-4 w-4" />
+                              <span>
+                                SCHEDA IDENTIKIT LOTTO LIVE (SSoT):{' '}
+                                <span className="font-mono underline">
+                                  {(watchedLotto || '').trim() || 'SENZA_LOTTO'}
+                                </span>
+                              </span>
+                            </div>
+                            {activeLotIdentikit && !activeLotIdentikit.isExhausted ? (
+                              <Badge variant="default">
+                                Lotto Attivo a Sistema
+                              </Badge>
+                            ) : (
+                              <Badge
+                                variant="outline"
+                                className="border-amber-500 text-amber-700 dark:text-amber-300 bg-amber-500/10"
+                              >
+                                Lotto non attivo a sistema — verrà inviato in approvazione come reintegro (+)
+                              </Badge>
+                            )}
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                            <div className="p-3 rounded-lg bg-background border">
+                              <span className="text-xs text-muted-foreground block">
+                                Giacenza Teorica Attuale ({scannedMaterial.unitOfMeasure.toUpperCase()})
+                              </span>
+                              <span className="text-lg font-bold text-foreground">
+                                {formatDisplayStock(
+                                  activeLotIdentikit ? activeLotIdentikit.theoreticalUnits : 0,
+                                  scannedMaterial.unitOfMeasure
+                                )}
+                              </span>
+                            </div>
+
+                            <div className="p-3 rounded-lg bg-background border">
+                              <span className="text-xs text-muted-foreground block">
+                                Tara Imballo Prevista
+                              </span>
+                              <span className="text-lg font-bold text-foreground">
+                                {activeLotIdentikit && activeLotIdentikit.tareWeight > 0
+                                  ? `${activeLotIdentikit.tareWeight.toFixed(3)} kg${activeLotIdentikit.tareName
                                     ? ` (${activeLotIdentikit.tareName})`
                                     : ''
-                                }`
-                              : '0.000 kg (Nessuna)'}
-                          </span>
-                        </div>
+                                  }`
+                                  : '0.000 kg (Nessuna)'}
+                              </span>
+                            </div>
 
-                        <div className="p-3 rounded-lg bg-background border">
-                          <span className="text-xs text-muted-foreground block">
-                            Peso Netto Teorico (KG)
-                          </span>
-                          <span className="text-lg font-bold text-foreground">
-                            {scannedMaterial.unitOfMeasure !== 'kg' && liveMaterialFactor <= 0
-                              ? 'N/D (nessun fattore peso)'
-                              : formatDisplayStock(
-                                  activeLotIdentikit ? activeLotIdentikit.theoreticalWeightKg : 0,
-                                  'kg'
-                                )}
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Selettore Guidato Unità di Misura (consentite per la UdM nativa) */}
-                    <FormField
-                      control={form.control}
-                      name="inputUnit"
-                      render={({ field }) => (
-                        <FormItem>
-                          <FormLabel className="font-semibold">
-                            Unità di Misura della Rilevazione
-                          </FormLabel>
-                          <div
-                            className={cn(
-                              'grid gap-2',
-                              availableInputUnits.length === 1 ? 'grid-cols-1 max-w-xs' : 'grid-cols-2'
-                            )}
-                          >
-                            {availableInputUnits.map((u) => {
-                              const isNative = u === scannedMaterial.unitOfMeasure;
-                              const isSelected = field.value === u;
-                              return (
-                                <Button
-                                  key={u}
-                                  type="button"
-                                  variant={isSelected ? 'default' : 'outline'}
-                                  onClick={() => {
-                                    field.onChange(u);
-                                  }}
-                                  className="h-10 font-bold uppercase"
-                                >
-                                  {u.toUpperCase()}
-                                  {isNative ? ' (Conteggio Diretto / UdM Base)' : ' (Pesatura Bilancia)'}
-                                </Button>
-                              );
-                            })}
+                            <div className="p-3 rounded-lg bg-background border">
+                              <span className="text-xs text-muted-foreground block">
+                                Peso Netto Teorico (KG)
+                              </span>
+                              <span className="text-lg font-bold text-foreground">
+                                {scannedMaterial.unitOfMeasure !== 'kg' && liveMaterialFactor <= 0
+                                  ? 'N/D (nessun fattore peso)'
+                                  : formatDisplayStock(
+                                    activeLotIdentikit ? activeLotIdentikit.theoreticalWeightKg : 0,
+                                    'kg'
+                                  )}
+                              </span>
+                            </div>
                           </div>
-                        </FormItem>
-                      )}
-                    />
-
-                    {/* Input Quantità Rilevata (con supporto 0) e Selettore Imballo / Tara Lotto (attivo sia in KG che in Conta Diretta N/MT) */}
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                      <FormField
-                        control={form.control}
-                        name="inputQuantity"
-                        render={({ field }) => (
-                          <FormItem>
-                            <div className="flex items-center justify-between">
-                              <FormLabel className="flex items-center font-semibold">
-                                <Weight className="mr-1.5 h-4 w-4" />
-                                {inputUnit === 'kg'
-                                  ? 'Peso Rilevato Lordo (KG)'
-                                  : `Quantità Rilevata (${(inputUnit || scannedMaterial.unitOfMeasure).toUpperCase()})`}
-                              </FormLabel>
-                              <Button
-                                type="button"
-                                variant="ghost"
-                                size="sm"
-                                className="h-6 px-2 text-xs text-destructive hover:text-destructive hover:bg-destructive/10"
-                                onClick={() =>
-                                  form.setValue('inputQuantity', 0, {
-                                    shouldValidate: true,
-                                    shouldDirty: true,
-                                  })
-                                }
-                              >
-                                <XCircle className="mr-1 h-3.5 w-3.5" />
-                                Lotto Esaurito (0)
-                              </Button>
-                            </div>
-                            <FormControl>
-                              <Input
-                                type="number"
-                                step="any"
-                                min="0"
-                                placeholder="Es. 15.5 oppure 0 se esaurito"
-                                {...field}
-                                value={field.value ?? ''}
-                              />
-                            </FormControl>
-                            <FormMessage />
-                          </FormItem>
-                        )}
-                      />
-
-                      <FormField
-                        control={form.control}
-                        name="packagingId"
-                        render={({ field }) => (
-                          <FormItem>
-                            <div className="flex items-center justify-between gap-2">
-                              <FormLabel className="flex items-center font-semibold">
-                                <Archive className="mr-1.5 h-4 w-4" />
-                                {inputUnit === 'kg'
-                                  ? 'Tara (Imballo)'
-                                  : 'Imballo / Tara Lotto (opzionale)'}
-                              </FormLabel>
-                              {hasFilteredPackagingSubset && (
-                                <Button
-                                  type="button"
-                                  variant="ghost"
-                                  size="sm"
-                                  className="h-6 px-2 text-[11px] text-muted-foreground hover:text-foreground"
-                                  onClick={() => setShowAllPackaging((prev) => !prev)}
-                                >
-                                  {showAllPackaging ? 'Solo compatibili' : 'Mostra tutti gli imballi'}
-                                </Button>
-                              )}
-                            </div>
-                            <Select onValueChange={field.onChange} value={field.value || 'none'}>
-                              <FormControl>
-                                <SelectTrigger>
-                                  <SelectValue placeholder="Nessuna" />
-                                </SelectTrigger>
-                              </FormControl>
-                              <SelectContent>
-                                <SelectItem value="none">Nessuna Tara (0.000 kg)</SelectItem>
-                                {displayedPackagingItems.map((item) => (
-                                  <SelectItem key={item.id} value={item.id}>
-                                    {item.name} ({item.weightKg.toFixed(3)} kg)
-                                  </SelectItem>
-                                ))}
-                              </SelectContent>
-                            </Select>
-                            <FormMessage />
-                          </FormItem>
-                        )}
-                      />
-                    </div>
-
-                    {livePackagingChange?.packagingChanged && (
-                      <div className="rounded-lg border border-sky-500/50 bg-sky-500/10 px-3 py-2 flex items-center justify-between gap-2 flex-wrap text-xs text-sky-800 dark:text-sky-200">
-                        <div className="flex items-center gap-2 font-semibold">
-                          <Archive className="h-4 w-4 text-sky-600 dark:text-sky-400 shrink-0" />
-                          <span>
-                            Cambio Imballo Lotto:{' '}
-                            <span className="font-mono">{livePackagingChange.previousTareName}</span>{' '}
-                            →{' '}
-                            <span className="font-mono underline">
-                              {livePackagingChange.newTareName}
-                            </span>
-                          </span>
                         </div>
-                        <Badge
-                          variant="outline"
-                          className="border-sky-500/60 text-sky-700 dark:text-sky-300 text-[10px]"
-                        >
-                          {inputUnit === 'kg'
-                            ? 'Sottrae nuova tara e aggiorna lotto'
-                            : 'Conta diretta invariata · aggiorna imballo lotto'}
-                        </Badge>
-                      </div>
-                    )}
 
-                    {liveMetrics?.hasNegativeNetWarning && (
-                      <Alert variant="destructive">
-                        <AlertTriangle className="h-4 w-4" />
-                        <AlertTitle>Tara superiore al peso lordo</AlertTitle>
-                        <AlertDescription>
-                          Il peso lordo inserito è inferiore alla tara selezionata. Correggi il peso/imballo oppure premi &quot;Lotto Esaurito (0)&quot; se il lotto è terminato.
-                        </AlertDescription>
-                      </Alert>
-                    )}
+                        {/* Selettore Guidato Unità di Misura (consentite per la UdM nativa) */}
+                        <FormField
+                          control={form.control}
+                          name="inputUnit"
+                          render={({ field }) => (
+                            <FormItem>
+                              <FormLabel className="font-semibold">
+                                Unità di Misura della Rilevazione
+                              </FormLabel>
+                              <div
+                                className={cn(
+                                  'grid gap-2',
+                                  availableInputUnits.length === 1 ? 'grid-cols-1 max-w-xs' : 'grid-cols-2'
+                                )}
+                              >
+                                {availableInputUnits.map((u) => {
+                                  const isNative = u === scannedMaterial.unitOfMeasure;
+                                  const isSelected = field.value === u;
+                                  return (
+                                    <Button
+                                      key={u}
+                                      type="button"
+                                      variant={isSelected ? 'default' : 'outline'}
+                                      onClick={() => {
+                                        field.onChange(u);
+                                      }}
+                                      className="h-10 font-bold uppercase"
+                                    >
+                                      {u.toUpperCase()}
+                                      {isNative ? ' (Conteggio Diretto / UdM Base)' : ' (Pesatura Bilancia)'}
+                                    </Button>
+                                  );
+                                })}
+                              </div>
+                            </FormItem>
+                          )}
+                        />
 
-                    {(liveMetrics?.missingConversionFactor ||
-                      (isMissingFactorForWeightMode &&
-                        (rawEnteredQuantity === undefined ||
-                          String(rawEnteredQuantity).trim() === ''))) && (
-                      <Alert className="border-amber-500/60 bg-amber-500/10 text-amber-800 dark:text-amber-300">
-                        <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400" />
-                        <AlertTitle>Pesa e Parcheggia — Fattore Mancante</AlertTitle>
-                        <AlertDescription>
-                          Fattore{' '}
-                          {scannedMaterial.unitOfMeasure === 'mt' ? 'kg/mt' : 'kg/pz'}{' '}
-                          mancante in anagrafica: la pesata verrà parcheggiata in attesa di verifica ufficio.
-                        </AlertDescription>
-                      </Alert>
-                    )}
-
-                    {/* Riepilogo Calcolo Live: CountedUnits, NetWeight, e Delta rispetto a SSoT */}
-                    <div className="p-4 rounded-xl border bg-muted/40 grid grid-cols-1 sm:grid-cols-3 gap-4">
-                      <div>
-                        <Label className="text-xs text-muted-foreground">
-                          Giacenza Rilevata ({scannedMaterial.unitOfMeasure.toUpperCase()})
-                        </Label>
-                        {liveMetrics?.missingConversionFactor ? (
-                          <p className="text-sm font-bold text-amber-600 dark:text-amber-400 mt-1">
-                            In attesa fattore (da convertire in ufficio)
-                          </p>
-                        ) : (
-                          <p className="text-xl font-bold text-primary">
-                            {liveMetrics !== null
-                              ? formatDisplayStock(
-                                  liveMetrics.countedUnits,
-                                  scannedMaterial.unitOfMeasure
-                                )
-                              : '---'}
-                          </p>
-                        )}
-                      </div>
-
-                      <div>
-                        <Label className="text-xs text-muted-foreground">
-                          {liveMetrics?.isDirectCount
-                            ? 'Peso Stimato (KG)'
-                            : 'Peso Netto Calcolato (KG)'}
-                        </Label>
-                        <p className="text-xl font-bold text-foreground">
-                          {liveMetrics === null
-                            ? '---'
-                            : liveMetrics.isDirectCount && !liveMetrics.hasWeightEstimate
-                              ? 'N/D (Conteggio diretto)'
-                              : liveMetrics.isDirectCount
-                                ? `≈ ${formatDisplayStock(liveMetrics.netWeight, 'kg')}`
-                                : formatDisplayStock(liveMetrics.netWeight, 'kg')}
-                        </p>
-                      </div>
-
-                      <div>
-                        <Label className="text-xs text-muted-foreground">
-                          Delta SSoT Stimato ({scannedMaterial.unitOfMeasure.toUpperCase()})
-                        </Label>
-                        {liveMetrics?.missingConversionFactor || liveMetrics?.deltaUnits === null ? (
-                          <p className="text-sm font-bold text-amber-600 dark:text-amber-400 mt-1">
-                            In attesa fattore (da convertire in ufficio)
-                          </p>
-                        ) : (
-                          <p
-                            className={cn(
-                              'text-xl font-bold',
-                              !liveMetrics
-                                ? 'text-muted-foreground'
-                                : Math.abs(liveMetrics.deltaUnits) <= 0.001
-                                  ? 'text-blue-600'
-                                  : liveMetrics.deltaUnits > 0
-                                    ? 'text-emerald-600'
-                                    : 'text-red-600'
+                        {/* Input Quantità Rilevata (con supporto 0) e Selettore Imballo / Tara Lotto (attivo sia in KG che in Conta Diretta N/MT) */}
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                          <FormField
+                            control={form.control}
+                            name="inputQuantity"
+                            render={({ field }) => (
+                              <FormItem>
+                                <div className="flex items-center justify-between">
+                                  <FormLabel className="flex items-center font-semibold">
+                                    <Weight className="mr-1.5 h-4 w-4" />
+                                    {inputUnit === 'kg'
+                                      ? 'Peso Rilevato Lordo (KG)'
+                                      : `Quantità Rilevata (${(inputUnit || scannedMaterial.unitOfMeasure).toUpperCase()})`}
+                                  </FormLabel>
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="sm"
+                                    className="h-6 px-2 text-xs text-destructive hover:text-destructive hover:bg-destructive/10"
+                                    onClick={() =>
+                                      form.setValue('inputQuantity', 0, {
+                                        shouldValidate: true,
+                                        shouldDirty: true,
+                                      })
+                                    }
+                                  >
+                                    <XCircle className="mr-1 h-3.5 w-3.5" />
+                                    Lotto Esaurito (0)
+                                  </Button>
+                                </div>
+                                <FormControl>
+                                  <Input
+                                    type="number"
+                                    step="any"
+                                    min="0"
+                                    placeholder="Es. 15.5 oppure 0 se esaurito"
+                                    {...field}
+                                    ref={(el) => {
+                                      field.ref(el);
+                                      quantityInputRef.current = el;
+                                    }}
+                                    value={field.value ?? ''}
+                                  />
+                                </FormControl>
+                                <FormMessage />
+                              </FormItem>
                             )}
-                          >
-                            {liveMetrics !== null
-                              ? `${liveMetrics.deltaUnits > 0 ? '+' : ''}${formatDisplayStock(
-                                  liveMetrics.deltaUnits,
-                                  scannedMaterial.unitOfMeasure
-                                )}`
-                              : '---'}
-                          </p>
+                          />
+
+                          <FormField
+                            control={form.control}
+                            name="packagingId"
+                            render={({ field }) => (
+                              <FormItem>
+                                <div className="flex items-center justify-between gap-2">
+                                  <FormLabel className="flex items-center font-semibold">
+                                    <Archive className="mr-1.5 h-4 w-4" />
+                                    {inputUnit === 'kg'
+                                      ? 'Tara (Imballo)'
+                                      : 'Imballo / Tara Lotto (opzionale)'}
+                                  </FormLabel>
+                                  {hasFilteredPackagingSubset && (
+                                    <Button
+                                      type="button"
+                                      variant="ghost"
+                                      size="sm"
+                                      className="h-6 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+                                      onClick={() => setShowAllPackaging((prev) => !prev)}
+                                    >
+                                      {showAllPackaging ? 'Solo compatibili' : 'Mostra tutti gli imballi'}
+                                    </Button>
+                                  )}
+                                </div>
+                                <Select onValueChange={field.onChange} value={field.value || 'none'}>
+                                  <FormControl>
+                                    <SelectTrigger>
+                                      <SelectValue placeholder="Nessuna" />
+                                    </SelectTrigger>
+                                  </FormControl>
+                                  <SelectContent>
+                                    <SelectItem value="none">Nessuna Tara (0.000 kg)</SelectItem>
+                                    {displayedPackagingItems.map((item) => (
+                                      <SelectItem key={item.id} value={item.id}>
+                                        {item.name} ({item.weightKg.toFixed(3)} kg)
+                                      </SelectItem>
+                                    ))}
+                                  </SelectContent>
+                                </Select>
+                                <FormMessage />
+                              </FormItem>
+                            )}
+                          />
+                        </div>
+
+                        {livePackagingChange?.packagingChanged && (
+                          <div className="rounded-lg border border-sky-500/50 bg-sky-500/10 px-3 py-2 flex items-center justify-between gap-2 flex-wrap text-xs text-sky-800 dark:text-sky-200">
+                            <div className="flex items-center gap-2 font-semibold">
+                              <Archive className="h-4 w-4 text-sky-600 dark:text-sky-400 shrink-0" />
+                              <span>
+                                Cambio Imballo Lotto:{' '}
+                                <span className="font-mono">{livePackagingChange.previousTareName}</span>{' '}
+                                →{' '}
+                                <span className="font-mono underline">
+                                  {livePackagingChange.newTareName}
+                                </span>
+                              </span>
+                            </div>
+                            <Badge
+                              variant="outline"
+                              className="border-sky-500/60 text-sky-700 dark:text-sky-300 text-[10px]"
+                            >
+                              {inputUnit === 'kg'
+                                ? 'Sottrae nuova tara e aggiorna lotto'
+                                : 'Conta diretta invariata · aggiorna imballo lotto'}
+                            </Badge>
+                          </div>
                         )}
-                      </div>
-                    </div>
+
+                        {liveMetrics?.hasNegativeNetWarning && (
+                          <Alert variant="destructive">
+                            <AlertTriangle className="h-4 w-4" />
+                            <AlertTitle>Tara superiore al peso lordo</AlertTitle>
+                            <AlertDescription>
+                              Il peso lordo inserito è inferiore alla tara selezionata. Correggi il peso/imballo oppure premi &quot;Lotto Esaurito (0)&quot; se il lotto è terminato.
+                            </AlertDescription>
+                          </Alert>
+                        )}
+
+                        {(liveMetrics?.missingConversionFactor ||
+                          (isMissingFactorForWeightMode &&
+                            (rawEnteredQuantity === undefined ||
+                              String(rawEnteredQuantity).trim() === ''))) && (
+                            <Alert className="border-amber-500/60 bg-amber-500/10 text-amber-800 dark:text-amber-300">
+                              <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400" />
+                              <AlertTitle>Pesa e Parcheggia — Fattore Mancante</AlertTitle>
+                              <AlertDescription>
+                                Fattore{' '}
+                                {scannedMaterial.unitOfMeasure === 'mt' ? 'kg/mt' : 'kg/pz'}{' '}
+                                mancante in anagrafica: la pesata verrà parcheggiata in attesa di verifica ufficio.
+                              </AlertDescription>
+                            </Alert>
+                          )}
+
+                        {/* Riepilogo Calcolo Live: CountedUnits, NetWeight, e Delta rispetto a SSoT */}
+                        <div className="p-4 rounded-xl border bg-muted/40 grid grid-cols-1 sm:grid-cols-3 gap-4">
+                          <div>
+                            <Label className="text-xs text-muted-foreground">
+                              Giacenza Rilevata ({scannedMaterial.unitOfMeasure.toUpperCase()})
+                            </Label>
+                            {liveMetrics?.missingConversionFactor ? (
+                              <p className="text-sm font-bold text-amber-600 dark:text-amber-400 mt-1">
+                                In attesa fattore (da convertire in ufficio)
+                              </p>
+                            ) : (
+                              <p className="text-xl font-bold text-primary">
+                                {liveMetrics !== null
+                                  ? formatDisplayStock(
+                                    liveMetrics.countedUnits,
+                                    scannedMaterial.unitOfMeasure
+                                  )
+                                  : '---'}
+                              </p>
+                            )}
+                          </div>
+
+                          <div>
+                            <Label className="text-xs text-muted-foreground">
+                              {liveMetrics?.isDirectCount
+                                ? 'Peso Stimato (KG)'
+                                : 'Peso Netto Calcolato (KG)'}
+                            </Label>
+                            <p className="text-xl font-bold text-foreground">
+                              {liveMetrics === null
+                                ? '---'
+                                : liveMetrics.isDirectCount && !liveMetrics.hasWeightEstimate
+                                  ? 'N/D (Conteggio diretto)'
+                                  : liveMetrics.isDirectCount
+                                    ? `≈ ${formatDisplayStock(liveMetrics.netWeight, 'kg')}`
+                                    : formatDisplayStock(liveMetrics.netWeight, 'kg')}
+                            </p>
+                          </div>
+
+                          <div>
+                            <Label className="text-xs text-muted-foreground">
+                              Delta SSoT Stimato ({scannedMaterial.unitOfMeasure.toUpperCase()})
+                            </Label>
+                            {liveMetrics?.missingConversionFactor || liveMetrics?.deltaUnits === null ? (
+                              <p className="text-sm font-bold text-amber-600 dark:text-amber-400 mt-1">
+                                In attesa fattore (da convertire in ufficio)
+                              </p>
+                            ) : (
+                              <p
+                                className={cn(
+                                  'text-xl font-bold',
+                                  !liveMetrics
+                                    ? 'text-muted-foreground'
+                                    : Math.abs(liveMetrics.deltaUnits) <= 0.001
+                                      ? 'text-blue-600'
+                                      : liveMetrics.deltaUnits > 0
+                                        ? 'text-emerald-600'
+                                        : 'text-red-600'
+                                )}
+                              >
+                                {liveMetrics !== null
+                                  ? `${liveMetrics.deltaUnits > 0 ? '+' : ''}${formatDisplayStock(
+                                    liveMetrics.deltaUnits,
+                                    scannedMaterial.unitOfMeasure
+                                  )}`
+                                  : '---'}
+                              </p>
+                            )}
+                          </div>
+                        </div>
+                      </CardContent>
+
+                      <CardFooter className="justify-between border-t pt-4">
+                        <Button type="button" variant="outline" onClick={resetFlow}>
+                          <ArrowLeft className="mr-2 h-4 w-4" />
+                          Annulla
+                        </Button>
+                        <Button
+                          type="submit"
+                          disabled={
+                            liveMetrics === null ||
+                            liveMetrics.hasNegativeNetWarning ||
+                            form.formState.isSubmitting
+                          }
+                        >
+                          {form.formState.isSubmitting ? (
+                            <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                          ) : (
+                            <Send className="mr-2 h-4 w-4" />
+                          )}
+                          Salva Registrazione
+                        </Button>
+                      </CardFooter>
+                    </form>
+                  </Form>
+                </Card>
+              )}
+
+              {step === 'saving' && (
+                <Card>
+                  <CardContent className="flex flex-col items-center justify-center py-16 gap-4">
+                    <Loader2 className="h-16 w-16 animate-spin text-primary" />
+                    <p className="text-muted-foreground">Salvataggio rilevazione SSoT in corso...</p>
                   </CardContent>
+                </Card>
+              )}
 
-                  <CardFooter className="justify-between border-t pt-4">
-                    <Button type="button" variant="outline" onClick={resetFlow}>
-                      <ArrowLeft className="mr-2 h-4 w-4" />
-                      Annulla
+              {step === 'success' && (
+                <Card>
+                  <CardContent className="flex flex-col items-center justify-center py-16 gap-4">
+                    <div className="bg-green-100 p-4 rounded-full">
+                      <Check className="h-12 w-12 text-green-600" />
+                    </div>
+                    <CardTitle>Inventario Registrato</CardTitle>
+                    <CardDescription>
+                      La rilevazione è stata inviata al Registro Inventario SSoT per l&apos;approvazione.
+                    </CardDescription>
+                    <Button onClick={resetFlow} className="mt-4">
+                      Registra Altro Lotto
                     </Button>
-                    <Button
-                      type="submit"
-                      disabled={
-                        liveMetrics === null ||
-                        liveMetrics.hasNegativeNetWarning ||
-                        form.formState.isSubmitting
-                      }
-                    >
-                      {form.formState.isSubmitting ? (
-                        <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                      ) : (
-                        <Send className="mr-2 h-4 w-4" />
-                      )}
-                      Salva Registrazione
-                    </Button>
-                  </CardFooter>
-                </form>
-              </Form>
-            </Card>
-          )}
-
-          {step === 'saving' && (
-            <Card>
-              <CardContent className="flex flex-col items-center justify-center py-16 gap-4">
-                <Loader2 className="h-16 w-16 animate-spin text-primary" />
-                <p className="text-muted-foreground">Salvataggio rilevazione SSoT in corso...</p>
-              </CardContent>
-            </Card>
-          )}
-
-          {step === 'success' && (
-            <Card>
-              <CardContent className="flex flex-col items-center justify-center py-16 gap-4">
-                <div className="bg-green-100 p-4 rounded-full">
-                  <Check className="h-12 w-12 text-green-600" />
-                </div>
-                <CardTitle>Inventario Registrato</CardTitle>
-                <CardDescription>
-                  La rilevazione è stata inviata al Registro Inventario SSoT per l&apos;approvazione.
-                </CardDescription>
-                <Button onClick={resetFlow} className="mt-4">
-                  Registra Altro Lotto
-                </Button>
-              </CardContent>
-            </Card>
-          )}
+                  </CardContent>
+                </Card>
+              )}
             </>
           )}
         </div>
@@ -1194,6 +1272,84 @@ export default function InventoryPage() {
               onCancel={() => setIsLottoScanOpen(false)}
               cancelLabel="Annulla"
             />
+          </DialogContent>
+        </Dialog>
+
+        <Dialog
+          open={Boolean(ambiguousLotDialog)}
+          onOpenChange={(isOpen) => {
+            if (!isOpen) setAmbiguousLotDialog(null);
+          }}
+        >
+          <DialogContent className="max-w-lg">
+            <DialogHeader>
+              <DialogTitle className="flex items-center gap-2">
+                <Package className="h-5 w-5 text-primary" />
+                Lotto presente su più materiali
+              </DialogTitle>
+            </DialogHeader>
+            <p className="text-sm text-muted-foreground">
+              Il lotto{' '}
+              <span className="font-mono font-bold text-foreground">
+                {ambiguousLotDialog?.lotto}
+              </span>{' '}
+              è associato a più materie prime. Seleziona il materiale corretto per aprire subito la rilevazione:
+            </p>
+            <div className="space-y-2 max-h-[320px] overflow-y-auto pr-1">
+              {(ambiguousLotDialog?.matches || []).map((match) => (
+                <button
+                  key={match.material.id}
+                  type="button"
+                  onClick={() => {
+                    const targetLotto = match.lotto || ambiguousLotDialog?.lotto || '';
+                    selectMaterialAndLot(match.material, targetLotto);
+                    setAmbiguousLotDialog(null);
+                    focusQuantityInput();
+                  }}
+                  className="w-full text-left p-3 rounded-lg border bg-card hover:border-primary hover:bg-primary/5 transition-colors flex items-center justify-between gap-3"
+                >
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="font-mono font-bold text-sm text-foreground">
+                        {match.material.code}
+                      </span>
+                      <Badge variant="outline" className="text-[10px] uppercase">
+                        {match.material.unitOfMeasure}
+                      </Badge>
+                      {match.isExhausted && (
+                        <Badge
+                          variant="outline"
+                          className="text-[10px] border-amber-500/60 text-amber-700 dark:text-amber-300 bg-amber-500/10"
+                        >
+                          Esaurito
+                        </Badge>
+                      )}
+                    </div>
+                    <p className="text-xs text-muted-foreground truncate">
+                      {match.material.description}
+                    </p>
+                  </div>
+                  <div className="text-right shrink-0">
+                    <div className="text-[10px] text-muted-foreground uppercase">Teorico lotto</div>
+                    <div className="text-xs font-bold font-mono text-primary">
+                      {formatDisplayStock(
+                        match.aggregatedLot?.theoreticalUnits ?? 0,
+                        match.material.unitOfMeasure
+                      )}
+                    </div>
+                  </div>
+                </button>
+              ))}
+            </div>
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setAmbiguousLotDialog(null)}
+              >
+                Annulla
+              </Button>
+            </DialogFooter>
           </DialogContent>
         </Dialog>
       </AppShell>
