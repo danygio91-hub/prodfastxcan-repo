@@ -2,7 +2,7 @@
 
 import { collection, getDocs, query, where } from 'firebase/firestore';
 import { db, auth } from './firebase';
-import type { Operator } from './mock-data';
+import type { Operator } from '@/types';
 import { signInWithEmailAndPassword } from 'firebase/auth';
 
 const AUTH_KEY = 'prodtime_tracker_auth';

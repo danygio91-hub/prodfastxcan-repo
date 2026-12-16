@@ -46,3 +46,7 @@ firebase-debug.log*
 # build logs
 build_log*
 type_errors.txt
+
+# local scratch & temp files
+scratch/
+tmp/
