@@ -260,20 +260,44 @@ export async function saveRawMaterial(formData: FormData): Promise<{ success: bo
 
         if (id) {
             const matRef = adminDb.collection("rawMaterials").doc(id);
-            const existingSnap = await matRef.get();
-            const existingData = existingSnap.exists ? (existingSnap.data() as RawMaterial) : null;
+            await adminDb.runTransaction(async (transaction) => {
+                const withdrawalsQuery = adminDb.collection("materialWithdrawals").where("materialId", "==", id);
+                const [existingSnap, withdrawalsSnap] = await Promise.all([
+                    transaction.get(matRef),
+                    transaction.get(withdrawalsQuery),
+                ]);
 
-            const uomChanged = Boolean(existingData && existingData.unitOfMeasure !== unitOfMeasure);
-            const factorChanged = Boolean(
-                existingData &&
-                (Math.abs(Number(dataToSave.rapportoKgMt ?? 0) - Number(existingData.rapportoKgMt ?? 0)) > 1e-6 ||
-                 Math.abs(Number(dataToSave.conversionFactor ?? 0) - Number(existingData.conversionFactor ?? 0)) > 1e-6)
-            );
+                const existingData = existingSnap.exists ? ({ ...existingSnap.data(), id: existingSnap.id } as RawMaterial) : null;
+                const uomChanged = Boolean(existingData && existingData.unitOfMeasure !== unitOfMeasure);
+                const factorChanged = Boolean(
+                    existingData &&
+                    (Math.abs(Number(dataToSave.rapportoKgMt ?? 0) - Number(existingData.rapportoKgMt ?? 0)) > 1e-6 ||
+                     Math.abs(Number(dataToSave.conversionFactor ?? 0) - Number(existingData.conversionFactor ?? 0)) > 1e-6)
+                );
 
-            await matRef.set(dataToSave, { merge: true });
-            if (uomChanged || factorChanged) {
-                await recalculateMaterialStock(id);
-            }
+                transaction.set(
+                    matRef,
+                    {
+                        ...dataToSave,
+                        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                    },
+                    { merge: true }
+                );
+
+                if (existingData && (uomChanged || factorChanged)) {
+                    const withdrawals = withdrawalsSnap.docs.map(d => ({ ...(d.data() as MaterialWithdrawal), id: d.id }));
+                    await recalculateMaterialStock(id, transaction, {
+                        material: {
+                            ...existingData,
+                            ...dataToSave,
+                            id,
+                            batches: stripDerivedBatchFields(existingData.batches),
+                        } as RawMaterial,
+                        withdrawals,
+                        globalSettings,
+                    });
+                }
+            });
         } else {
             const newRef = adminDb.collection("rawMaterials").doc();
             await newRef.set({
@@ -283,6 +307,8 @@ export async function saveRawMaterial(formData: FormData): Promise<{ success: bo
                 currentStockUnits: 0,
                 currentWeightKg: 0,
                 batches: [],
+                createdAt: admin.firestore.FieldValue.serverTimestamp(),
+                updatedAt: admin.firestore.FieldValue.serverTimestamp(),
             });
         }
 

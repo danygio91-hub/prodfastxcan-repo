@@ -9,6 +9,13 @@ import {
     computeRollbackSchedulePatch,
 } from '@/lib/early-completion-utils';
 import { requirePackingOperator } from '@/lib/server-auth';
+import { convertTimestampsToDates, serializeForClient } from '@/lib/utils';
+import { bumpMrpSyncVersion } from '@/lib/mrp-sync';
+import {
+    PACKING_ELIGIBLE_STATUSES,
+    assertJobsShippableForPacking,
+    isJobEligibleInPackingList,
+} from '@/lib/packing-utils';
 
 /**
  * Recupera tutte le commesse candidabili per la Packing List.
@@ -17,24 +24,28 @@ import { requirePackingOperator } from '@/lib/server-auth';
 export async function getAvailableJobsForPacking(): Promise<JobOrder[]> {
     try {
         await requirePackingOperator();
-        const snap = await adminDb.collection('jobOrders')
-            .where('status', 'not-in', ['SPEDITA', 'CHIUSO']) // Escludi già chiuse o spedite
-            .get();
-        
-        // Ulteriore filtro manuale per macroArea o specifici stati se necessario
-        // Il cliente vuole che siano candidabili dopo l'ultima fase produttiva.
-        const jobs = snap.docs.map(doc => ({
-            ...doc.data(),
-            id: doc.id
-        } as JobOrder));
+        const [macroAreaSnap, eligibleStatusSnap] = await Promise.all([
+            adminDb.collection('jobOrders')
+                .where('macroArea', '==', 'QLTY_PACK')
+                .get(),
+            adminDb.collection('jobOrders')
+                .where('status', 'in', [...PACKING_ELIGIBLE_STATUSES])
+                .get(),
+        ]);
 
-        // Filtriamo per macroArea o per chi ha terminato le fasi
-        return jobs.filter(j => 
-            j.macroArea === 'QLTY_PACK' || 
-            j.status === 'QLTY & PACK' || 
-            j.status === 'FINE PROD.' ||
-            j.status === 'PRONTO PROD.' // Inclusione conservativa per sicurezza
-        );
+        const byId = new Map<string, JobOrder>();
+        for (const doc of [...macroAreaSnap.docs, ...eligibleStatusSnap.docs]) {
+            if (byId.has(doc.id)) continue;
+            const job = {
+                ...convertTimestampsToDates(doc.data()),
+                id: doc.id,
+            } as JobOrder;
+            if (isJobEligibleInPackingList(job)) {
+                byId.set(doc.id, job);
+            }
+        }
+
+        return serializeForClient(Array.from(byId.values()));
     } catch (error) {
         console.error("Error fetching available jobs for packing:", error);
         return [];
@@ -42,33 +53,28 @@ export async function getAvailableJobsForPacking(): Promise<JobOrder[]> {
 }
 
 /**
- * Genera l'ID mnemonico incrementale PL-GGMMAAAA-XXX
+ * Calcola il prossimo ID incrementale PL-GGMMAAAA-XXX a partire da uno snapshot counter già letto in transazione.
  */
-async function generatePackingListId(transaction: admin.firestore.Transaction): Promise<string> {
+function buildNextPackingListIdFromCounter(
+    counterData: FirebaseFirestore.DocumentData | undefined
+): { plId: string; dateStr: string; nextCount: number } {
     const now = new Date();
     const gg = String(now.getDate()).padStart(2, '0');
     const mm = String(now.getMonth() + 1).padStart(2, '0');
     const aaaa = String(now.getFullYear());
     const dateStr = `${gg}${mm}${aaaa}`;
-    
-    const counterRef = adminDb.collection('counters').doc('packingLists');
-    const counterSnap = await transaction.get(counterRef);
-    
+
     let count = 1;
-    if (counterSnap.exists) {
-        const data = counterSnap.data();
-        if (data?.lastDate === dateStr) {
-            count = (data.lastCount || 0) + 1;
-        }
+    if (counterData && counterData.lastDate === dateStr) {
+        count = (counterData.lastCount || 0) + 1;
     }
-    
-    transaction.set(counterRef, {
-        lastDate: dateStr,
-        lastCount: count
-    }, { merge: true });
-    
+
     const countStr = String(count).padStart(3, '0');
-    return `PL-${dateStr}-${countStr}`;
+    return {
+        plId: `PL-${dateStr}-${countStr}`,
+        dateStr,
+        nextCount: count,
+    };
 }
 
 /**
@@ -83,22 +89,49 @@ export async function createPackingList(
         const verifiedOp = await requirePackingOperator();
         const effectiveOperatorId = verifiedOp.id;
         const effectiveOperatorName = verifiedOp.nome || operatorName || 'Operatore';
+        if (!Array.isArray(items) || items.length === 0) {
+            return { success: false, message: 'Seleziona almeno una commessa da spedire.' };
+        }
+
         const result = await adminDb.runTransaction(async (transaction) => {
-            const plId = await generatePackingListId(transaction);
+            const counterRef = adminDb.collection('counters').doc('packingLists');
+            const jobRefs = items.map((item) => adminDb.collection('jobOrders').doc(item.jobId));
+
+            // 1. TUTTE LE LETTURE PRIMA DI QUALSIASI SCRITTURA
+            const [counterSnap, ...jobSnaps] = await Promise.all([
+                transaction.get(counterRef),
+                ...jobRefs.map((ref) => transaction.get(ref)),
+            ]);
+
+            const loadedJobs: JobOrder[] = [];
+            for (let i = 0; i < items.length; i++) {
+                const jobSnap = jobSnaps[i];
+                const item = items[i];
+                if (!jobSnap.exists) {
+                    throw new Error(`Commessa ${item.jobId} non trovata.`);
+                }
+                loadedJobs.push({
+                    ...(jobSnap.data() as JobOrder),
+                    id: jobSnap.id,
+                });
+            }
+
+            // Blocca subito se almeno una commessa è già SPEDITA o ANNULLATA
+            assertJobsShippableForPacking(loadedJobs);
+
+            const { plId, dateStr, nextCount } = buildNextPackingListIdFromCounter(
+                counterSnap.exists ? counterSnap.data() : undefined
+            );
             const plRef = adminDb.collection('packingLists').doc(plId);
-            
+
             const packingListItems: PackingListItem[] = [];
-            
             const jobUpdatesToApply: { ref: admin.firestore.DocumentReference; updates: Record<string, any> }[] = [];
 
-            for (const item of items) {
-                const jobRef = adminDb.collection('jobOrders').doc(item.jobId);
-                const jobSnap = await transaction.get(jobRef);
-                
-                if (!jobSnap.exists) throw new Error(`Commessa ${item.jobId} non trovata.`);
-                const jobData = jobSnap.data() as JobOrder;
-                
-                // Salviamo le info necessarie per il report e il rollback
+            for (let i = 0; i < items.length; i++) {
+                const item = items[i];
+                const jobData = loadedJobs[i];
+                const jobRef = jobRefs[i];
+
                 packingListItems.push({
                     jobId: item.jobId,
                     orderPF: jobData.ordinePF,
@@ -106,7 +139,9 @@ export async function createPackingList(
                     articleCode: jobData.details,
                     client: jobData.cliente || 'Sconosciuto',
                     quantity: item.quantity,
-                    previousStatus: jobData.status
+                    weight: item.weight ?? 0,
+                    packages: item.packages ?? 0,
+                    previousStatus: jobData.status,
                 });
 
                 const earlyCompletion = computeEarlyCompletionSchedulePatch(jobData, 'SPEDITA');
@@ -116,6 +151,7 @@ export async function createPackingList(
                     updates: {
                         status: 'SPEDITA',
                         lastStatusChange: admin.firestore.FieldValue.serverTimestamp(),
+                        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
                         packingListId: plId,
                         actualWeightKg: item.weight || 0,
                         numberOfPackages: item.packages || 0,
@@ -124,24 +160,31 @@ export async function createPackingList(
                 });
             }
 
-            // Aggiorniamo le commesse dopo tutte le letture transazionali
+            // 2. TUTTE LE SCRITTURE DOPO LE LETTURE TRANSAZIONALI
+            transaction.set(
+                counterRef,
+                { lastDate: dateStr, lastCount: nextCount },
+                { merge: true }
+            );
+
             for (const op of jobUpdatesToApply) {
                 transaction.update(op.ref, op.updates);
             }
-            
+
             const newPL: PackingList = {
                 id: plId,
                 createdAt: admin.firestore.FieldValue.serverTimestamp(),
                 operatorId: effectiveOperatorId,
                 operatorName: effectiveOperatorName,
                 items: packingListItems,
-                status: 'active'
+                status: 'active',
             };
-            
+
             transaction.set(plRef, newPL);
             return { plId };
         });
 
+        await bumpMrpSyncVersion('jobsBom', 'packing:createPackingList');
         revalidatePath('/operator/packing');
         revalidatePath('/admin/programmazione');
         revalidatePath('/admin/resource-planning');
@@ -161,12 +204,18 @@ export async function createPackingList(
  * Recupera lo storico delle Packing List (attive)
  */
 export async function getPackingLists(): Promise<PackingList[]> {
+    await requirePackingOperator();
     const snap = await adminDb.collection('packingLists')
         .orderBy('createdAt', 'desc')
         .limit(50)
         .get();
         
-    return snap.docs.map(doc => doc.data() as PackingList);
+    return serializeForClient(
+        snap.docs.map(doc => ({
+            ...convertTimestampsToDates(doc.data()),
+            id: doc.id,
+        } as PackingList))
+    );
 }
 
 /**

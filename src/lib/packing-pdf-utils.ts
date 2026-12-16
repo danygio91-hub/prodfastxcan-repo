@@ -1,6 +1,7 @@
 import jsPDF from 'jspdf';
 import 'jspdf-autotable';
 import { PackingList } from '@/types';
+import { formatPackingDateOnly } from '@/lib/packing-utils';
 
 // Extend jsPDF with autotable types
 declare module 'jspdf' {
@@ -24,7 +25,7 @@ export const generatePackingListPDF = (pl: PackingList) => {
     doc.setFontSize(10);
     doc.setTextColor(100);
     doc.text(`ID Documento: ${pl.id}`, 14, 30);
-    doc.text(`Data: ${pl.createdAt ? new Date(pl.createdAt.seconds * 1000).toLocaleDateString('it-IT') : new Date().toLocaleDateString('it-IT')}`, 14, 35);
+    doc.text(`Data: ${formatPackingDateOnly(pl.createdAt) !== 'N/D' ? formatPackingDateOnly(pl.createdAt) : new Date().toLocaleDateString('it-IT')}`, 14, 35);
     
     doc.setDrawColor(200);
     doc.line(14, 40, pageWidth - 14, 40);
@@ -51,7 +52,7 @@ export const generatePackingListPDF = (pl: PackingList) => {
         item.articleCode,
         item.quantity.toLocaleString('it-IT'),
         item.weight ? item.weight.toFixed(2) : '-',
-        item.packages ? item.packages.toString() : '1',
+        typeof item.packages === 'number' ? item.packages.toString() : '-',
     ]);
 
     const totalWeight = pl.items.reduce((acc, i) => acc + (i.weight || 0), 0);

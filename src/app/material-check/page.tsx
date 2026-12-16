@@ -31,8 +31,7 @@ import { QrCode, AlertTriangle, SearchCheck, Send, Loader2, Keyboard, History, A
 import { useHardwareQrScanner, useScannerMode } from '@/hooks/useHardwareQrScanner';
 import { DualModeScannerPanel } from '@/components/scanner/DualModeScannerPanel';
 import { sanitizeHidScanFrame } from '@/lib/qr-scanner-utils';
-import { cn } from '@/lib/utils';
-import { formatDisplayStock } from '@/lib/utils';
+import { cn, formatDisplayStock, parseRobustDate } from '@/lib/utils';
 import { Separator } from '@/components/ui/separator';
 
 type Movement = {
@@ -41,6 +40,7 @@ type Movement = {
   description: string;
   quantity: number;
   unit: string;
+  secondaryWeightKg?: number;
   id: string;
 };
 
@@ -167,25 +167,39 @@ export default function MaterialCheckPage() {
         if (!foundMaterial) return;
         setIsHistoryDialogOpen(true);
         const withdrawals = await getMaterialWithdrawalsForMaterial(foundMaterial.id);
+        const uomLower = (foundMaterial.unitOfMeasure || 'kg').toLowerCase();
+        const uomUpper = uomLower.toUpperCase();
+        const isKgMaterial = uomLower === 'kg';
+
         const combinedMovements: Movement[] = [
             ...(foundMaterial.batches || []).map(b => ({
                 type: 'Carico' as const,
-                date: b.date,
+                date: parseRobustDate(b.date)?.toISOString() || String(b.date || ''),
                 description: `Lotto: ${b.lotto || 'N/D'} - DDT: ${b.ddt}`,
                 quantity: b.netQuantity,
-                unit: foundMaterial.unitOfMeasure.toUpperCase(),
+                unit: uomUpper,
+                secondaryWeightKg: !isKgMaterial && Number(b.grossWeight) > 0
+                    ? Number(Math.max(0, (b.grossWeight || 0) - (b.tareWeight || 0)).toFixed(3))
+                    : undefined,
                 id: b.id
             })),
-            ...withdrawals.map(w => ({
-                type: 'Scarico' as const,
-                date: w.withdrawalDate.toISOString(),
-                description: `Commesse: ${w.jobOrderPFs.join(', ')}`,
-                quantity: -w.consumedWeight,
-                unit: 'KG',
-                id: w.id
-            }))
+            ...withdrawals.map(w => {
+                const primaryUnits = isKgMaterial
+                    ? Number(w.consumedWeight || 0)
+                    : Number(w.consumedUnits ?? w.consumedWeight ?? 0);
+                const weightKg = Number(w.consumedWeight || 0);
+                return {
+                    type: 'Scarico' as const,
+                    date: parseRobustDate(w.withdrawalDate)?.toISOString() || new Date().toISOString(),
+                    description: `Commesse: ${(w.jobOrderPFs || []).join(', ')}`,
+                    quantity: -primaryUnits,
+                    unit: uomUpper,
+                    secondaryWeightKg: !isKgMaterial && weightKg > 0 ? weightKg : undefined,
+                    id: w.id
+                };
+            })
         ];
-        combinedMovements.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+        combinedMovements.sort((a, b) => (parseRobustDate(b.date)?.getTime() || 0) - (parseRobustDate(a.date)?.getTime() || 0));
         setMaterialMovements(combinedMovements);
     };
 
@@ -370,18 +384,26 @@ export default function MaterialCheckPage() {
                                     </TableRow>
                                 </TableHeader>
                                 <TableBody>
-                                    {materialMovements.map((mov, idx) => (
-                                        <TableRow key={idx}>
-                                            <TableCell>{format(parseISO(mov.date), 'dd/MM/yyyy HH:mm', { locale: it })}</TableCell>
+                                    {materialMovements.map((mov, idx) => {
+                                        const movDate = parseRobustDate(mov.date);
+                                        return (
+                                        <TableRow key={mov.id || idx}>
+                                            <TableCell>{movDate ? format(movDate, 'dd/MM/yyyy HH:mm', { locale: it }) : 'N/D'}</TableCell>
                                             <TableCell>
                                                 <UiBadge variant={mov.type === 'Carico' ? 'default' : 'destructive'}>{mov.type}</UiBadge>
                                             </TableCell>
                                             <TableCell className="text-xs truncate max-w-sm">{mov.description}</TableCell>
                                             <TableCell className={cn("text-right font-mono font-bold", mov.type === 'Carico' ? 'text-green-600' : 'text-destructive')}>
-                                                {formatDisplayStock(mov.quantity, mov.unit.toLowerCase() as any)} {mov.unit}
+                                                <div>{formatDisplayStock(mov.quantity, mov.unit.toLowerCase() as any)} {mov.unit}</div>
+                                                {mov.secondaryWeightKg !== undefined && (
+                                                    <div className="text-[11px] font-normal text-muted-foreground">
+                                                        ({mov.type === 'Scarico' ? '-' : ''}{mov.secondaryWeightKg.toFixed(2)} KG)
+                                                    </div>
+                                                )}
                                             </TableCell>
                                         </TableRow>
-                                    ))}
+                                        );
+                                    })}
                                 </TableBody>
                             </Table>
                         </ScrollArea>

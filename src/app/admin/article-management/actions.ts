@@ -1008,7 +1008,10 @@ export async function syncAllHistoricalToTargets(): Promise<{ success: boolean; 
             });
 
             if (articleModified) {
-                currentBatch.update(doc.ref, { phaseTimes });
+                currentBatch.update(doc.ref, {
+                    phaseTimes,
+                    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                });
                 batchCount++;
                 totalUpdated++;
 

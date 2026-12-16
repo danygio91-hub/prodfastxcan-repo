@@ -184,15 +184,18 @@ export async function confirmReturn(
     try {
         await ensureAdmin(uid);
 
-        const reportSnap = await reportRef.get();
-        if (!reportSnap.exists || reportSnap.data()?.status !== 'pending') {
-            throw new Error("Segnalazione non trovata o già processata.");
-        }
+        await adminDb.runTransaction(async (transaction) => {
+            const reportSnap = await transaction.get(reportRef);
+            if (!reportSnap.exists || reportSnap.data()?.status !== 'pending') {
+                throw new Error("Segnalazione non trovata o già processata.");
+            }
 
-        await reportRef.update({
-            status: 'returned',
-            returnedAt: new Date().toISOString(),
-            returnedBy: uid,
+            transaction.update(reportRef, {
+                status: 'returned',
+                returnedAt: new Date().toISOString(),
+                returnedBy: uid,
+                updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            });
         });
 
         revalidatePath('/admin/non-conformity-reports');
@@ -256,42 +259,37 @@ export async function resolveProductionProblemReport(
         await ensureAdmin(uid);
 
         const reportRef = adminDb.collection('productionProblemReports').doc(reportId);
-        const reportSnap = await reportRef.get();
-        if (!reportSnap.exists) {
-            return { success: false, message: 'Segnalazione di produzione non trovata.' };
-        }
+        const { unlockedJob } = await adminDb.runTransaction(async (transaction) => {
+            const reportSnap = await transaction.get(reportRef);
+            if (!reportSnap.exists) {
+                throw new Error('Segnalazione di produzione non trovata.');
+            }
 
-        const report = reportSnap.data() as ProductionProblemReport;
-        const resolvedAt = new Date().toISOString();
-        const updatePayload: Record<string, any> = {
-            status: 'resolved',
-            resolvedAt,
-            resolvedBy: uid,
-        };
-        if (resolutionNotes && resolutionNotes.trim()) {
-            updatePayload.resolutionNotes = resolutionNotes.trim();
-        }
+            const report = reportSnap.data() as ProductionProblemReport;
+            if (report.status === 'resolved') {
+                throw new Error('Segnalazione già risolta.');
+            }
 
-        await reportRef.update(updatePayload);
+            const resolvedAt = new Date().toISOString();
+            const updatePayload: Record<string, any> = {
+                status: 'resolved',
+                resolvedAt,
+                resolvedBy: uid,
+                updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            };
+            if (resolutionNotes && resolutionNotes.trim()) {
+                updatePayload.resolutionNotes = resolutionNotes.trim();
+            }
 
-        // Se la segnalazione è legata a una commessa/gruppo attualmente bloccato, sbloccala automaticamente
-        let unlockedJob = false;
-        const targetJobId = (report.jobId || '').trim();
-        if (targetJobId) {
-            try {
-                const { itemRef, itemSnap } = await getItemRefAndSnap(adminDb, targetJobId);
+            const targetJobId = (report.jobId || '').trim();
+            const refsToUnlock: admin.firestore.DocumentReference[] = [];
+
+            if (targetJobId) {
+                const { itemRef, itemSnap } = await getItemRefAndSnap(adminDb, targetJobId, transaction);
                 if (itemSnap.exists) {
                     const itemData = itemSnap.data() as any;
                     if (itemData?.isProblemReported === true) {
-                        const unlockData = {
-                            isProblemReported: false,
-                            isSuspended: false,
-                            problemType: admin.firestore.FieldValue.delete(),
-                            problemNotes: admin.firestore.FieldValue.delete(),
-                            problemReportedBy: admin.firestore.FieldValue.delete(),
-                        };
-                        await itemRef.update(unlockData);
-                        unlockedJob = true;
+                        refsToUnlock.push(itemRef);
 
                         const groupChildIds: string[] = Array.isArray(itemData?.jobOrderIds)
                             ? itemData.jobOrderIds
@@ -299,31 +297,38 @@ export async function resolveProductionProblemReport(
                             ? itemData.jobIds
                             : [];
                         if (targetJobId.startsWith('group-') && groupChildIds.length > 0) {
-                            const childBatch = adminDb.batch();
-                            let hasChildUpdates = false;
                             for (const childId of groupChildIds) {
                                 const { jobRef: childRef, jobSnap: childSnap } = await getJobOrderRefAndSnap(
                                     adminDb,
-                                    childId
+                                    childId,
+                                    transaction
                                 );
                                 if (childSnap.exists && childSnap.data()?.isProblemReported === true) {
-                                    childBatch.update(childRef, unlockData);
-                                    hasChildUpdates = true;
+                                    refsToUnlock.push(childRef);
                                 }
-                            }
-                            if (hasChildUpdates) {
-                                await childBatch.commit();
                             }
                         }
                     }
                 }
-            } catch (unlockErr) {
-                console.warn(
-                    '[resolveProductionProblemReport] Errore non bloccante nello sblocco commessa collegata:',
-                    unlockErr
-                );
             }
-        }
+
+            // Tutte le scritture dopo tutte le letture transazionali
+            transaction.update(reportRef, updatePayload);
+
+            const unlockData = {
+                isProblemReported: false,
+                isSuspended: false,
+                problemType: admin.firestore.FieldValue.delete(),
+                problemNotes: admin.firestore.FieldValue.delete(),
+                problemReportedBy: admin.firestore.FieldValue.delete(),
+                updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            };
+            for (const targetRef of refsToUnlock) {
+                transaction.update(targetRef, unlockData);
+            }
+
+            return { unlockedJob: refsToUnlock.length > 0 };
+        });
 
         revalidatePath('/admin/non-conformity-reports');
         revalidatePath('/admin/programmazione');
@@ -681,23 +686,31 @@ export async function resolveNcWithoutProduction(
         }
 
         const ncRef = adminDb.collection('ncCases').doc(ncId.trim());
-        const ncSnap = await ncRef.get();
-        if (!ncSnap.exists) {
-            return { success: false, message: 'Scheda NC non trovata.' };
-        }
+        await adminDb.runTransaction(async (transaction) => {
+            const ncSnap = await transaction.get(ncRef);
+            if (!ncSnap.exists) {
+                throw new Error('Scheda NC non trovata.');
+            }
+            const ncData = ncSnap.data() as NonConformityCase;
+            if (ncData.status === 'resolved') {
+                throw new Error('Scheda NC già risolta.');
+            }
 
-        const updatePayload: Record<string, any> = {
-            status: 'resolved',
-            resolutionType: 'administrative',
-            adminResolutionReason: reason,
-            resolvedAt: new Date().toISOString(),
-            resolvedBy: uid,
-        };
-        if (payload.resolutionNotes?.trim()) {
-            updatePayload.resolutionNotes = payload.resolutionNotes.trim();
-        }
+            const updatePayload: Record<string, any> = {
+                status: 'resolved',
+                resolutionType: 'administrative',
+                adminResolutionReason: reason,
+                resolvedAt: new Date().toISOString(),
+                resolvedBy: uid,
+                updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            };
+            if (payload.resolutionNotes?.trim()) {
+                updatePayload.resolutionNotes = payload.resolutionNotes.trim();
+            }
 
-        await ncRef.update(updatePayload);
+            transaction.update(ncRef, updatePayload);
+        });
+
         revalidatePath('/admin/non-conformity-reports');
         return { success: true, message: 'NC chiusa amministrativamente senza produzione.' };
     } catch (error) {
@@ -719,21 +732,29 @@ export async function closeNcCase(
             return { success: false, message: 'ID NC mancante.' };
         }
         const ncRef = adminDb.collection('ncCases').doc(ncId.trim());
-        const ncSnap = await ncRef.get();
-        if (!ncSnap.exists) {
-            return { success: false, message: 'Scheda NC non trovata.' };
-        }
+        await adminDb.runTransaction(async (transaction) => {
+            const ncSnap = await transaction.get(ncRef);
+            if (!ncSnap.exists) {
+                throw new Error('Scheda NC non trovata.');
+            }
+            const ncData = ncSnap.data() as NonConformityCase;
+            if (ncData.status === 'resolved') {
+                throw new Error('Scheda NC già risolta.');
+            }
 
-        const updatePayload: Record<string, any> = {
-            status: 'resolved',
-            resolvedAt: new Date().toISOString(),
-            resolvedBy: uid,
-        };
-        if (resolutionNotes?.trim()) {
-            updatePayload.resolutionNotes = resolutionNotes.trim();
-        }
+            const updatePayload: Record<string, any> = {
+                status: 'resolved',
+                resolvedAt: new Date().toISOString(),
+                resolvedBy: uid,
+                updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            };
+            if (resolutionNotes?.trim()) {
+                updatePayload.resolutionNotes = resolutionNotes.trim();
+            }
 
-        await ncRef.update(updatePayload);
+            transaction.update(ncRef, updatePayload);
+        });
+
         revalidatePath('/admin/non-conformity-reports');
         return { success: true, message: 'NC marcata come risolta.' };
     } catch (error) {

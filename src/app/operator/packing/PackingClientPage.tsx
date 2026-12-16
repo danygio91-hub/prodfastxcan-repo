@@ -21,6 +21,11 @@ import { createPackingList, getArticlesByCodes, getPackingLists, cancelPackingLi
 import { generatePackingListPDF } from '@/lib/packing-pdf-utils';
 import { useAuth } from '@/components/auth/AuthProvider';
 import { getNcShippingReasonLabel } from '@/lib/nc-utils';
+import {
+    allocatePackingRowItems,
+    formatPackingDateTime,
+    type PackingJobAllocation,
+} from '@/lib/packing-utils';
 import { cn } from '@/lib/utils';
 
 interface PackingRow {
@@ -35,6 +40,7 @@ interface PackingRow {
     actualWeightKg: number;
     theoreticalWeightKg: number;
     jobIds: string[];
+    jobAllocations: PackingJobAllocation[];
 }
 
 interface OrderGroup {
@@ -151,13 +157,16 @@ export default function PackingClientPage({ initialJobs }: PackingClientPageProp
                         numberOfPackages: 1,
                         actualWeightKg: 0,
                         theoreticalWeightKg: 0,
-                        jobIds: []
+                        jobIds: [],
+                        jobAllocations: [],
                     };
                 }
 
                 const row = groups[cliente].orders[orderNum].articles[artCode];
-                row.totalQty += job.qta;
+                const jobQty = Number(job.qta || 0);
+                row.totalQty += jobQty;
                 row.jobIds.push(job.id);
+                row.jobAllocations.push({ jobId: job.id, quantity: jobQty });
                 row.theoreticalWeightKg = (row.totalQty * row.unitWeightKg) + (row.numberOfPackages * row.packagingTareWeightKg);
                 row.actualWeightKg = Number(row.theoreticalWeightKg.toFixed(2));
             });
@@ -191,14 +200,12 @@ export default function PackingClientPage({ initialJobs }: PackingClientPageProp
         Object.values(packingData).forEach(c => {
             Object.values(c.orders).forEach(o => {
                 Object.values(o.articles).forEach(row => {
-                    row.jobIds.forEach(id => {
-                        itemsToSave.push({ 
-                            jobId: id, 
-                            quantity: row.totalQty / row.jobIds.length, // Approssimato se raggruppate
-                            weight: row.actualWeightKg, 
-                            packages: row.numberOfPackages 
-                        });
+                    const allocated = allocatePackingRowItems({
+                        jobAllocations: row.jobAllocations,
+                        actualWeightKg: row.actualWeightKg,
+                        numberOfPackages: row.numberOfPackages,
                     });
+                    itemsToSave.push(...allocated);
                 });
             });
         });
@@ -557,7 +564,7 @@ export default function PackingClientPage({ initialJobs }: PackingClientPageProp
                                                         <span className="font-black text-primary font-mono">{pl.id}</span>
                                                     </td>
                                                     <td className="p-4 text-muted-foreground">
-                                                        {pl.createdAt ? new Date(pl.createdAt.seconds * 1000).toLocaleString('it-IT') : 'N/D'}
+                                                        {formatPackingDateTime(pl.createdAt)}
                                                     </td>
                                                     <td className="p-4 font-medium">{pl.operatorName}</td>
                                                     <td className="p-4 text-center">

@@ -1357,117 +1357,6 @@ export async function updateJobOrder(jobId: string, data: {
     try {
         await ensureAdmin();
         const jobRef = adminDb.collection("jobOrders").doc(jobId);
-        const jobSnap = await jobRef.get();
-        if (!jobSnap.exists) throw new Error("Commessa non trovata.");
-
-        const job = jobSnap.data() as JobOrder;
-
-        // Normalizzazione date nel formato standard YYYY-MM-DD
-        const normalizedPrep = normalizeDateStr(data.dataFinePreparazione) || '';
-        const normalizedDelivery = normalizeDateStr(data.dataConsegnaFinale) || '';
-        const existingDelivery = normalizeDateStr(job.dataConsegnaFinale) || (job.dataConsegnaFinale || '').trim();
-        const deliveryChanged = normalizedDelivery !== existingDelivery;
-
-        // FASE 43 & FASE 123-BIS:
-        // - Completato Prod. / Spedito: bloccate completamente.
-        // - In Produzione: consente l'aggiornamento sicuro di dataConsegnaFinale, dataFinePreparazione (e note)
-        //   senza toccare campi strutturali (articolo, qta, ciclo, fasi, tempi).
-        const displayStatus = getJobDisplayStatus(job);
-        if (displayStatus === 'Completato Prod.' || displayStatus === 'Spedito') {
-            return {
-                success: false,
-                message: `La commessa si trova nello stato "${displayStatus}" e non può essere modificata.`
-            };
-        }
-
-        if (displayStatus === 'In Produzione') {
-            const saveNow = new Date();
-            const nowIso = saveNow.toISOString();
-            const inProdUpdate: Record<string, any> = {
-                dataFinePreparazione: normalizedPrep,
-                dataConsegnaFinale: normalizedDelivery,
-                updatedAt: admin.firestore.Timestamp.fromDate(saveNow),
-            };
-            const clientUpdatedFields: Partial<JobOrder> = {
-                id: jobId,
-                dataFinePreparazione: normalizedPrep,
-                dataConsegnaFinale: normalizedDelivery,
-                updatedAt: nowIso,
-            };
-
-            if (data.note !== undefined) {
-                inProdUpdate.note = data.note;
-                clientUpdatedFields.note = data.note;
-            }
-
-            if (deliveryChanged || Boolean(job.assignedDate && !job.isManualWeekOverride)) {
-                const { isoWeek, weekYear, targetWeek } = computeWeekFieldsFromDeliveryDate(normalizedDelivery);
-                inProdUpdate.isoWeek = isoWeek;
-                inProdUpdate.weekYear = weekYear;
-                inProdUpdate.targetWeek = targetWeek;
-                inProdUpdate.assignedDate = admin.firestore.FieldValue.delete();
-                inProdUpdate.isManualWeekOverride = false;
-
-                clientUpdatedFields.isoWeek = isoWeek;
-                clientUpdatedFields.weekYear = weekYear;
-                clientUpdatedFields.targetWeek = targetWeek;
-                clientUpdatedFields.assignedDate = undefined;
-                clientUpdatedFields.isManualWeekOverride = false;
-            }
-
-            await jobRef.update(inProdUpdate);
-            await bumpMrpSyncVersion('jobsBom', 'data-management:updateJobOrder:inProductionDates');
-            revalidatePath('/admin/data-management');
-            revalidatePath('/admin/programmazione');
-
-            return {
-                success: true,
-                message: 'Date commessa aggiornate con successo (campi strutturali protetti su commessa avviata).',
-                newJobId: jobId,
-                updatedFields: serializeForClient(clientUpdatedFields),
-            };
-        }
-
-        const finalArticle = (data.details || data.articleCode || '').trim().toUpperCase();
-        const oldArticle = (job.details || '').trim().toUpperCase();
-        const isArticleChanged = Boolean(finalArticle && finalArticle !== oldArticle);
-
-        const parsedQta = parseSafeDecimal(data.qta, 1);
-        const parsedExpectedMinutes = data.expectedMinutes !== undefined ? parseSafeDecimal(data.expectedMinutes, 0) : undefined;
-
-        // Logic: Only update phases if the work cycle has changed
-        const saveNow = new Date();
-        const saveNowIso = saveNow.toISOString();
-        const normalizedDept = normalizeDepartmentCode(data.department) || (data.department || '').trim();
-        const updatePayload: any = {
-            cliente: (data.cliente || '').trim(),
-            ordinePF: (data.ordinePF || '').trim(),
-            qta: parsedQta,
-            department: normalizedDept,
-            dataFinePreparazione: normalizedPrep,
-            dataConsegnaFinale: normalizedDelivery,
-            updatedAt: admin.firestore.Timestamp.fromDate(saveNow)
-        };
-
-        if (finalArticle) {
-            updatePayload.details = finalArticle;
-        }
-
-        const shouldResetManualWeek = deliveryChanged || Boolean(job.assignedDate && !job.isManualWeekOverride);
-        if (shouldResetManualWeek) {
-            const { isoWeek, weekYear, targetWeek } = computeWeekFieldsFromDeliveryDate(normalizedDelivery);
-            updatePayload.isoWeek = isoWeek;
-            updatePayload.weekYear = weekYear;
-            updatePayload.targetWeek = targetWeek;
-            updatePayload.isManualWeekOverride = false;
-        } else if (updatePayload.dataConsegnaFinale) {
-            const { isoWeek, weekYear, targetWeek } = computeWeekFieldsFromDeliveryDate(updatePayload.dataConsegnaFinale);
-            if (isoWeek !== null) {
-                updatePayload.isoWeek = isoWeek;
-                updatePayload.weekYear = weekYear;
-                updatePayload.targetWeek = targetWeek;
-            }
-        }
 
         const [globalSettingsSnap, deptsSnap] = await Promise.all([
             adminDb.collection("settings").doc("global").get(),
@@ -1477,171 +1366,287 @@ export async function updateJobOrder(jobId: string, data: {
         const departmentsList = deptsSnap.docs.map(d => ({ ...(d.data() as Department), id: d.id }));
         const phaseTypesList = (globalSettings as Partial<GlobalSettings> | null)?.phaseTypes as PhaseTypeConfig[] | undefined;
 
-        if (data.workCycleId && data.workCycleId !== job.workCycleId) {
-            console.log(`Cycle changed from ${job.workCycleId} to ${data.workCycleId}. Regenerating phases...`);
-            updatePayload.workCycleId = data.workCycleId;
-            updatePayload.phases = await createPhasesFromCycle(data.workCycleId, {
-                departmentCode: updatePayload.department || job.department,
-                departments: departmentsList,
-                phaseTypes: phaseTypesList,
-            });
-        }
+        const txResult = await adminDb.runTransaction(async (transaction) => {
+            const jobSnap = await transaction.get(jobRef);
+            if (!jobSnap.exists) throw new Error("Commessa non trovata.");
 
-        // SMART REMAINDER TRIGGER: If total time changed or phases were regenerated
-        const newExpectedMinutes = parsedExpectedMinutes !== undefined
-            ? parsedExpectedMinutes
-            : (job.expectedMinutesDefault !== undefined ? parseSafeDecimal(job.expectedMinutesDefault, 0) : undefined);
-        if (newExpectedMinutes !== undefined && (parsedExpectedMinutes !== undefined || (data.workCycleId && data.workCycleId !== job.workCycleId))) {
-            const targetArtCode = (finalArticle || oldArticle).toUpperCase().trim();
-            let article: Article | null = null;
-            if (targetArtCode) {
-                const articleRef = adminDb.collection("articles").doc(targetArtCode);
-                const articleSnap = await articleRef.get();
-                article = articleSnap.exists ? articleSnap.data() as Article : null;
+            const job = jobSnap.data() as JobOrder;
+
+            // Normalizzazione date nel formato standard YYYY-MM-DD
+            const normalizedPrep = normalizeDateStr(data.dataFinePreparazione) || '';
+            const normalizedDelivery = normalizeDateStr(data.dataConsegnaFinale) || '';
+            const existingDelivery = normalizeDateStr(job.dataConsegnaFinale) || (job.dataConsegnaFinale || '').trim();
+            const deliveryChanged = normalizedDelivery !== existingDelivery;
+
+            // FASE 43 & FASE 123-BIS:
+            // - Completato Prod. / Spedito: bloccate completamente.
+            // - In Produzione: consente l'aggiornamento sicuro di dataConsegnaFinale, dataFinePreparazione (e note)
+            //   senza toccare campi strutturali (articolo, qta, ciclo, fasi, tempi).
+            const displayStatus = getJobDisplayStatus(job);
+            if (displayStatus === 'Completato Prod.' || displayStatus === 'Spedito') {
+                return {
+                    earlyReturn: {
+                        success: false,
+                        message: `La commessa si trova nello stato "${displayStatus}" e non può essere modificata.`
+                    }
+                };
             }
-            const historicalAverages = article?.historicalTimes?.averagePhaseTimes || [];
 
-            const currentPhases = updatePayload.phases || job.phases || [];
-            if (currentPhases.length > 0) {
-                updatePayload.phases = distributeTheoreticalTimes(newExpectedMinutes, currentPhases, historicalAverages, updatePayload.qta);
+            if (displayStatus === 'In Produzione') {
+                const saveNow = new Date();
+                const nowIso = saveNow.toISOString();
+                const inProdUpdate: Record<string, any> = {
+                    dataFinePreparazione: normalizedPrep,
+                    dataConsegnaFinale: normalizedDelivery,
+                    updatedAt: admin.firestore.Timestamp.fromDate(saveNow),
+                };
+                const clientUpdatedFields: Partial<JobOrder> = {
+                    id: jobId,
+                    dataFinePreparazione: normalizedPrep,
+                    dataConsegnaFinale: normalizedDelivery,
+                    updatedAt: nowIso,
+                };
+
+                if (data.note !== undefined) {
+                    inProdUpdate.note = data.note;
+                    clientUpdatedFields.note = data.note;
+                }
+
+                if (deliveryChanged || Boolean(job.assignedDate && !job.isManualWeekOverride)) {
+                    const { isoWeek, weekYear, targetWeek } = computeWeekFieldsFromDeliveryDate(normalizedDelivery);
+                    inProdUpdate.isoWeek = isoWeek;
+                    inProdUpdate.weekYear = weekYear;
+                    inProdUpdate.targetWeek = targetWeek;
+                    inProdUpdate.assignedDate = admin.firestore.FieldValue.delete();
+                    inProdUpdate.isManualWeekOverride = false;
+
+                    clientUpdatedFields.isoWeek = isoWeek;
+                    clientUpdatedFields.weekYear = weekYear;
+                    clientUpdatedFields.targetWeek = targetWeek;
+                    clientUpdatedFields.assignedDate = undefined;
+                    clientUpdatedFields.isManualWeekOverride = false;
+                }
+
+                transaction.update(jobRef, inProdUpdate);
+                return {
+                    bumpScope: 'inProductionDates' as const,
+                    earlyReturn: {
+                        success: true,
+                        message: 'Date commessa aggiornate con successo (campi strutturali protetti su commessa avviata).',
+                        newJobId: jobId,
+                        updatedFields: serializeForClient(clientUpdatedFields),
+                    }
+                };
             }
-            updatePayload.expectedMinutesDefault = parseSafeDecimal(newExpectedMinutes, 0);
-        }
 
-        const phasesForReadiness = updatePayload.phases || (normalizedDept !== job.department ? job.phases : null);
-        if (Array.isArray(phasesForReadiness) && phasesForReadiness.length > 0) {
-            const dependsOnPrep = resolveDepartmentDependsOnPreparation(
-                updatePayload.department || job.department,
-                departmentsList
-            );
-            updatePayload.phases = updatePhasesMaterialReadiness(phasesForReadiness, {
-                dependsOnPreparation: dependsOnPrep,
-                phaseTypes: phaseTypesList,
-            });
-        }
+            const finalArticle = (data.details || data.articleCode || '').trim().toUpperCase();
+            const oldArticle = (job.details || '').trim().toUpperCase();
+            const isArticleChanged = Boolean(finalArticle && finalArticle !== oldArticle);
 
-        // Recalculate/Synchronize BOM when updating the job (to reflect new quantity or material settings)
+            const parsedQta = parseSafeDecimal(data.qta, 1);
+            const parsedExpectedMinutes = data.expectedMinutes !== undefined ? parseSafeDecimal(data.expectedMinutes, 0) : undefined;
 
-        const targetArtCodeForBOM = (finalArticle || oldArticle).toUpperCase().trim();
-        let articleForBOM: Article | null = null;
-        if (targetArtCodeForBOM) {
-            const articleRefForBOM = adminDb.collection("articles").doc(targetArtCodeForBOM);
-            const articleSnapForBOM = await articleRefForBOM.get();
-            if (articleSnapForBOM.exists) {
-                articleForBOM = articleSnapForBOM.data() as Article;
-            } else {
-                const fallbackArtSnap = await adminDb
-                    .collection("articles")
-                    .where("code", "==", targetArtCodeForBOM)
-                    .limit(1)
-                    .get();
-                if (!fallbackArtSnap.empty) {
-                    articleForBOM = fallbackArtSnap.docs[0].data() as Article;
+            const saveNow = new Date();
+            const saveNowIso = saveNow.toISOString();
+            const normalizedDept = normalizeDepartmentCode(data.department) || (data.department || '').trim();
+            const updatePayload: any = {
+                cliente: (data.cliente || '').trim(),
+                ordinePF: (data.ordinePF || '').trim(),
+                qta: parsedQta,
+                department: normalizedDept,
+                dataFinePreparazione: normalizedPrep,
+                dataConsegnaFinale: normalizedDelivery,
+                updatedAt: admin.firestore.Timestamp.fromDate(saveNow)
+            };
+
+            if (finalArticle) {
+                updatePayload.details = finalArticle;
+            }
+
+            const shouldResetManualWeek = deliveryChanged || Boolean(job.assignedDate && !job.isManualWeekOverride);
+            if (shouldResetManualWeek) {
+                const { isoWeek, weekYear, targetWeek } = computeWeekFieldsFromDeliveryDate(normalizedDelivery);
+                updatePayload.isoWeek = isoWeek;
+                updatePayload.weekYear = weekYear;
+                updatePayload.targetWeek = targetWeek;
+                updatePayload.isManualWeekOverride = false;
+            } else if (updatePayload.dataConsegnaFinale) {
+                const { isoWeek, weekYear, targetWeek } = computeWeekFieldsFromDeliveryDate(updatePayload.dataConsegnaFinale);
+                if (isoWeek !== null) {
+                    updatePayload.isoWeek = isoWeek;
+                    updatePayload.weekYear = weekYear;
+                    updatePayload.targetWeek = targetWeek;
                 }
             }
-        }
 
-        const hasArticleBOM = Boolean(articleForBOM?.billOfMaterials && articleForBOM.billOfMaterials.length > 0);
-        const baseBOM = isArticleChanged
-            ? (hasArticleBOM ? articleForBOM!.billOfMaterials : (job.billOfMaterials || []))
-            : (job.billOfMaterials && job.billOfMaterials.length > 0 ? job.billOfMaterials : (articleForBOM?.billOfMaterials || []));
-
-        const templateBOMForSync = hasArticleBOM ? articleForBOM!.billOfMaterials : baseBOM;
-
-        const compCodes = Array.from(new Set([
-            ...baseBOM.map((item: any) => item?.component?.toUpperCase()?.trim()),
-            ...templateBOMForSync.map((item: any) => item?.component?.toUpperCase()?.trim())
-        ].filter(Boolean)));
-
-        const rawMaterials = compCodes.length > 0 ? await fetchInChunks<RawMaterial>(
-            adminDb.collection("rawMaterials"),
-            "code",
-            compCodes
-        ) : [];
-
-        if (baseBOM.length > 0 || templateBOMForSync.length > 0) {
-            updatePayload.billOfMaterials = syncJobBOMItems(
-                Number(updatePayload.qta),
-                baseBOM,
-                templateBOMForSync,
-                rawMaterials,
-                globalSettings
-            );
-        }
-
-        // Deep Sanitization to prevent "undefined" Firestore errors
-        const sanitizedPayload = sanitizeFirestoreData(updatePayload);
-
-        const targetDeliveryDate = updatePayload.dataConsegnaFinale || job.dataConsegnaFinale;
-        const targetAnno = extractAnnoCompetenza(targetDeliveryDate);
-        const newJobId = generateJobDocumentId(updatePayload.ordinePF, targetAnno);
-        const batch = adminDb.batch();
-
-        if (newJobId !== jobId) {
-            console.log(`[UPDATE_JOB] Renaming document ID from "${jobId}" to "${newJobId}"`);
-
-            // Check if a document already exists for this order PF and year
-            const existsCheck = await checkJobOrderExists(adminDb, updatePayload.ordinePF, targetAnno);
-            if (existsCheck.exists && existsCheck.existingJobId !== jobId) {
-                return { success: false, message: `Esiste già una commessa con l'Ordine PF specificato per l'anno ${targetAnno}.` };
+            if (data.workCycleId && data.workCycleId !== job.workCycleId) {
+                console.log(`Cycle changed from ${job.workCycleId} to ${data.workCycleId}. Regenerating phases...`);
+                updatePayload.workCycleId = data.workCycleId;
+                updatePayload.phases = await createPhasesFromCycle(data.workCycleId, {
+                    departmentCode: updatePayload.department || job.department,
+                    departments: departmentsList,
+                    phaseTypes: phaseTypesList,
+                });
             }
 
-            const newDocRef = adminDb.collection("jobOrders").doc(newJobId);
-
-            // Create full migrated document data
-            const migratedJob: Record<string, any> = {
-                ...job,
-                ...sanitizedPayload,
-                id: newJobId,
-                ordinePF: updatePayload.ordinePF,
-                annoCompetenza: targetAnno
-            };
-            if (shouldResetManualWeek) {
-                delete migratedJob.assignedDate;
-                migratedJob.isManualWeekOverride = false;
+            const targetArtCode = (finalArticle || oldArticle).toUpperCase().trim();
+            let articleForTimesAndBOM: Article | null = null;
+            if (targetArtCode) {
+                const articleRef = adminDb.collection("articles").doc(targetArtCode);
+                const articleSnap = await transaction.get(articleRef);
+                if (articleSnap.exists) {
+                    articleForTimesAndBOM = articleSnap.data() as Article;
+                } else {
+                    const fallbackArtSnap = await transaction.get(
+                        adminDb.collection("articles").where("code", "==", targetArtCode).limit(1)
+                    );
+                    if (!fallbackArtSnap.empty) {
+                        articleForTimesAndBOM = fallbackArtSnap.docs[0].data() as Article;
+                    }
+                }
             }
 
-            const migratedJobSafe = sanitizeForFirestorePreservingTimestamps({
-                ...migratedJob,
-                ...(Array.isArray(migratedJob.phases) ? { phases: normalizePhasesForFirestore(migratedJob.phases) } : {}),
-            });
-            batch.set(newDocRef, migratedJobSafe);
-            batch.delete(jobRef);
+            const newExpectedMinutes = parsedExpectedMinutes !== undefined
+                ? parsedExpectedMinutes
+                : (job.expectedMinutesDefault !== undefined ? parseSafeDecimal(job.expectedMinutesDefault, 0) : undefined);
+            if (newExpectedMinutes !== undefined && (parsedExpectedMinutes !== undefined || (data.workCycleId && data.workCycleId !== job.workCycleId))) {
+                const historicalAverages = articleForTimesAndBOM?.historicalTimes?.averagePhaseTimes || [];
+                const currentPhases = updatePayload.phases || job.phases || [];
+                if (currentPhases.length > 0) {
+                    updatePayload.phases = distributeTheoreticalTimes(newExpectedMinutes, currentPhases, historicalAverages, updatePayload.qta);
+                }
+                updatePayload.expectedMinutesDefault = parseSafeDecimal(newExpectedMinutes, 0);
+            }
 
-            // Cascade updates to other collections referencing the old ID or old ordinePF
-            // 1. workGroups
-            const workGroupsSnap = await adminDb.collection("workGroups")
-                .where("jobOrderIds", "array-contains", jobId)
-                .get();
-            workGroupsSnap.forEach(wgDoc => {
-                const groupData = wgDoc.data();
-                const jobOrderIds = (groupData.jobOrderIds || []).map((id: string) => id === jobId ? newJobId : id);
-                const jobOrderPFs = (groupData.jobOrderPFs || []).map((pf: string) => pf === jobId || pf === job.ordinePF ? updatePayload.ordinePF : pf);
-                batch.update(wgDoc.ref, { jobOrderIds, jobOrderPFs });
+            const phasesForReadiness = updatePayload.phases || (normalizedDept !== job.department ? job.phases : null);
+            if (Array.isArray(phasesForReadiness) && phasesForReadiness.length > 0) {
+                const dependsOnPrep = resolveDepartmentDependsOnPreparation(
+                    updatePayload.department || job.department,
+                    departmentsList
+                );
+                updatePayload.phases = updatePhasesMaterialReadiness(phasesForReadiness, {
+                    dependsOnPreparation: dependsOnPrep,
+                    phaseTypes: phaseTypesList,
+                });
+            }
+
+            const hasArticleBOM = Boolean(articleForTimesAndBOM?.billOfMaterials && articleForTimesAndBOM.billOfMaterials.length > 0);
+            const baseBOM = isArticleChanged
+                ? (hasArticleBOM ? articleForTimesAndBOM!.billOfMaterials : (job.billOfMaterials || []))
+                : (job.billOfMaterials && job.billOfMaterials.length > 0 ? job.billOfMaterials : (articleForTimesAndBOM?.billOfMaterials || []));
+
+            const templateBOMForSync = hasArticleBOM ? articleForTimesAndBOM!.billOfMaterials : baseBOM;
+
+            const compCodes = Array.from(new Set([
+                ...baseBOM.map((item: any) => item?.component?.toUpperCase()?.trim()),
+                ...templateBOMForSync.map((item: any) => item?.component?.toUpperCase()?.trim())
+            ].filter(Boolean)));
+
+            const rawMaterials = compCodes.length > 0 ? await fetchInChunks<RawMaterial>(
+                adminDb.collection("rawMaterials"),
+                "code",
+                compCodes
+            ) : [];
+
+            if (baseBOM.length > 0 || templateBOMForSync.length > 0) {
+                updatePayload.billOfMaterials = syncJobBOMItems(
+                    Number(updatePayload.qta),
+                    baseBOM,
+                    templateBOMForSync,
+                    rawMaterials,
+                    globalSettings
+                );
+            }
+
+            const sanitizedPayload = sanitizeForFirestorePreservingTimestamps({
+                ...updatePayload,
+                ...(Array.isArray(updatePayload.phases)
+                    ? { phases: normalizePhasesForFirestore(updatePayload.phases) }
+                    : {}),
             });
 
-            // 2. materialWithdrawals
-            const withdrawalsSnap1 = await adminDb.collection("materialWithdrawals")
-                .where("jobIds", "array-contains", jobId)
-                .get();
-            withdrawalsSnap1.forEach(wDoc => {
-                const wData = wDoc.data();
-                const jobIds = (wData.jobIds || []).map((id: string) => id === jobId ? newJobId : id);
-                const jobOrderPFs = (wData.jobOrderPFs || []).map((pf: string) => pf === jobId || pf === job.ordinePF ? updatePayload.ordinePF : pf);
-                batch.update(wDoc.ref, { jobIds, jobOrderPFs });
-            });
+            const targetDeliveryDate = updatePayload.dataConsegnaFinale || job.dataConsegnaFinale;
+            const targetAnno = extractAnnoCompetenza(targetDeliveryDate);
+            const newJobId = generateJobDocumentId(updatePayload.ordinePF, targetAnno);
 
-            // 4. operators
-            const operatorsSnap = await adminDb.collection("operators")
-                .where("activeJobId", "==", jobId)
-                .get();
-            operatorsSnap.forEach(oDoc => {
-                batch.update(oDoc.ref, { activeJobId: newJobId });
-            });
+            if (newJobId !== jobId) {
+                console.log(`[UPDATE_JOB] Renaming document ID from "${jobId}" to "${newJobId}"`);
 
-            // 5. packingLists
-            try {
-                const packingListsSnap = await adminDb.collection("packingLists").get();
+                const newDocRef = adminDb.collection("jobOrders").doc(newJobId);
+                const legacyId = updatePayload.ordinePF.replace(/\//g, '-').trim();
+                const legacyDocRef = legacyId !== newJobId ? adminDb.collection("jobOrders").doc(legacyId) : null;
+
+                const [newDocSnap, samePfYearSnap, legacySnap, workGroupsSnap, withdrawalsSnap1, operatorsSnap, packingListsSnap] = await Promise.all([
+                    transaction.get(newDocRef),
+                    transaction.get(
+                        adminDb.collection('jobOrders')
+                            .where('ordinePF', '==', updatePayload.ordinePF)
+                            .where('annoCompetenza', '==', targetAnno)
+                            .limit(1)
+                    ),
+                    legacyDocRef ? transaction.get(legacyDocRef) : Promise.resolve(null),
+                    transaction.get(adminDb.collection("workGroups").where("jobOrderIds", "array-contains", jobId)),
+                    transaction.get(adminDb.collection("materialWithdrawals").where("jobIds", "array-contains", jobId)),
+                    transaction.get(adminDb.collection("operators").where("activeJobId", "==", jobId)),
+                    transaction.get(adminDb.collection("packingLists")),
+                ]);
+
+                const conflictByQuery = !samePfYearSnap.empty && samePfYearSnap.docs[0].id !== jobId;
+                const conflictByNewId = newDocSnap.exists && newDocSnap.id !== jobId;
+                const conflictByLegacy = Boolean(
+                    legacySnap &&
+                    legacySnap.exists &&
+                    legacySnap.id !== jobId &&
+                    (legacySnap.data()?.annoCompetenza ?? extractAnnoCompetenza(legacySnap.data()?.dataConsegnaFinale)) === targetAnno
+                );
+
+                if (conflictByQuery || conflictByNewId || conflictByLegacy) {
+                    return {
+                        earlyReturn: {
+                            success: false,
+                            message: `Esiste già una commessa con l'Ordine PF specificato per l'anno ${targetAnno}.`,
+                        },
+                    };
+                }
+
+                const migratedJob: Record<string, any> = {
+                    ...job,
+                    ...sanitizedPayload,
+                    id: newJobId,
+                    ordinePF: updatePayload.ordinePF,
+                    annoCompetenza: targetAnno,
+                    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                };
+                if (shouldResetManualWeek) {
+                    delete migratedJob.assignedDate;
+                    migratedJob.isManualWeekOverride = false;
+                }
+
+                const migratedJobSafe = sanitizeForFirestorePreservingTimestamps({
+                    ...migratedJob,
+                    ...(Array.isArray(migratedJob.phases) ? { phases: normalizePhasesForFirestore(migratedJob.phases) } : {}),
+                });
+                transaction.set(newDocRef, migratedJobSafe);
+                transaction.delete(jobRef);
+
+                workGroupsSnap.forEach(wgDoc => {
+                    const groupData = wgDoc.data();
+                    const jobOrderIds = (groupData.jobOrderIds || []).map((id: string) => id === jobId ? newJobId : id);
+                    const jobOrderPFs = (groupData.jobOrderPFs || []).map((pf: string) => pf === jobId || pf === job.ordinePF ? updatePayload.ordinePF : pf);
+                    transaction.update(wgDoc.ref, { jobOrderIds, jobOrderPFs });
+                });
+
+                withdrawalsSnap1.forEach(wDoc => {
+                    const wData = wDoc.data();
+                    const jobIds = (wData.jobIds || []).map((id: string) => id === jobId ? newJobId : id);
+                    const jobOrderPFs = (wData.jobOrderPFs || []).map((pf: string) => pf === jobId || pf === job.ordinePF ? updatePayload.ordinePF : pf);
+                    transaction.update(wDoc.ref, { jobIds, jobOrderPFs });
+                });
+
+                operatorsSnap.forEach(oDoc => {
+                    transaction.update(oDoc.ref, { activeJobId: newJobId });
+                });
+
                 packingListsSnap.forEach(plDoc => {
                     const plData = plDoc.data();
                     let modified = false;
@@ -1664,47 +1669,57 @@ export async function updateJobOrder(jobId: string, data: {
                         return item;
                     });
                     if (modified) {
-                        batch.update(plDoc.ref, { items });
+                        transaction.update(plDoc.ref, { items });
                     }
                 });
-            } catch (plCascadeErr) {
-                console.warn("[UPDATE_JOB] Error cascading packing lists update:", plCascadeErr);
+            } else {
+                const inPlacePayload: Record<string, any> = {
+                    ...sanitizedPayload,
+                    ...(shouldResetManualWeek ? { assignedDate: admin.firestore.FieldValue.delete(), isManualWeekOverride: false } : {}),
+                };
+                transaction.update(jobRef, inPlacePayload);
             }
-        } else {
-            // Document ID is not changing, just update in place
-            const inPlacePayload: Record<string, any> = {
+
+            console.log(`[UPDATE_JOB] Saved Job ${newJobId}. Phase[0] expectedMins/pc: ${sanitizedPayload.phases?.[0]?.expectedMinutesPerPiece}`);
+
+            const safeUpdatedFields = serializeForClient({
                 ...sanitizedPayload,
-                ...(shouldResetManualWeek ? { assignedDate: admin.firestore.FieldValue.delete(), isManualWeekOverride: false } : {}),
+                id: newJobId,
+                ordinePF: (data.ordinePF || '').trim(),
+                details: finalArticle || job.details,
+                ...(shouldResetManualWeek ? { isManualWeekOverride: false } : {}),
+                updatedAt: saveNowIso
+            });
+            if (shouldResetManualWeek) {
+                (safeUpdatedFields as any).assignedDate = undefined;
+            }
+
+            return {
+                bumpScope: 'full' as const,
+                result: {
+                    success: true,
+                    message: "Commessa aggiornata con successo.",
+                    newJobId: newJobId,
+                    updatedFields: safeUpdatedFields
+                }
             };
-            batch.update(jobRef, inPlacePayload);
+        });
+
+        if (txResult.bumpScope === 'inProductionDates' && txResult.earlyReturn) {
+            await bumpMrpSyncVersion('jobsBom', 'data-management:updateJobOrder:inProductionDates');
+            revalidatePath('/admin/data-management');
+            revalidatePath('/admin/programmazione');
+            return txResult.earlyReturn;
         }
 
-        await batch.commit();
-        console.log(`[UPDATE_JOB] Saved Job ${newJobId}. Phase[0] expectedMins/pc: ${sanitizedPayload.phases?.[0]?.expectedMinutesPerPiece}`);
+        if (txResult.earlyReturn) {
+            return txResult.earlyReturn;
+        }
 
         await bumpMrpSyncVersion('jobsBom', 'data-management:updateJobOrder');
         revalidatePath('/admin/data-management');
         revalidatePath('/admin/programmazione');
-
-        // FASE 59 & FASE 123-BIS: Serializzazione rigorosa al 100% + azzeramento assignedDate client
-        const safeUpdatedFields = serializeForClient({
-            ...sanitizedPayload,
-            id: newJobId,
-            ordinePF: (data.ordinePF || '').trim(),
-            details: finalArticle || job.details,
-            ...(shouldResetManualWeek ? { isManualWeekOverride: false } : {}),
-            updatedAt: saveNowIso
-        });
-        if (shouldResetManualWeek) {
-            (safeUpdatedFields as any).assignedDate = undefined;
-        }
-
-        return {
-            success: true,
-            message: "Commessa aggiornata con successo.",
-            newJobId: newJobId,
-            updatedFields: safeUpdatedFields
-        };
+        return txResult.result!;
     } catch (error) {
         console.error("Error updating job order:", error);
         return { success: false, message: error instanceof Error ? error.message : "Errore durante l'aggiornamento." };

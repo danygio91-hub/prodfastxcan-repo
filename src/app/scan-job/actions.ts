@@ -661,70 +661,27 @@ export async function abandonOperatorActiveJob(
         const opId = isSelf ? verifiedOp.id : rawOpId;
         const { phaseTypes, departments } = await loadPhaseRuntimeContext();
         const now = new Date();
-        const opDocSnap = await adminDb.collection('operators').doc(opId).get();
+        const opRef = adminDb.collection('operators').doc(opId);
+        const opDocSnap = await opRef.get();
         const opDocData = opDocSnap.exists ? (opDocSnap.data() as any) : null;
 
-        let healedAnyTargeted = false;
-
-        const healDocPhases = async (docRef: admin.firestore.DocumentReference, docData: any, isGroupDoc: boolean) => {
-            const phases = Array.isArray(docData.phases) ? [...docData.phases] : [];
-            let modified = false;
-
-            for (const p of phases) {
-                if (!Array.isArray(p.workPeriods)) continue;
-                let closedInPhase = false;
-                for (const wp of p.workPeriods) {
-                    if (wp && wp.operatorId === opId && wp.end === null) {
-                        wp.end = now;
-                        wp.reason = wp.reason || 'Abbandono Commessa';
-                        closedInPhase = true;
-                        modified = true;
-                    }
-                }
-                if (closedInPhase && !p.workPeriods.some((wp: any) => wp && wp.end === null)) {
-                    if (p.status === 'in-progress') {
-                        p.status = 'paused';
-                        p.pauseReason = p.pauseReason || 'Abbandono Commessa';
-                    }
-                }
-            }
-
-            if (modified) {
-                healedAnyTargeted = true;
-                const dependsOnPreparation = resolveDepartmentDependsOnPreparation(docData.department, departments);
-                const updatedPhases = updatePhasesMaterialReadiness(phases, { dependsOnPreparation, phaseTypes });
-                const newStatus = getOverallStatus({ ...docData, phases: updatedPhases }, phaseTypes);
-                const payload: any = {
-                    phases: normalizePhasesForFirestore(updatedPhases),
-                    status: newStatus,
-                    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-                };
-                await docRef.update(payload);
-
-                if (isGroupDoc && Array.isArray(docData.jobOrderIds)) {
-                    for (const childId of docData.jobOrderIds) {
-                        const lookup = await getJobOrderRefAndSnap(childId);
-                        if (lookup.jobSnap.exists) {
-                            await lookup.jobRef.update(payload);
-                        }
-                    }
-                }
-            }
-        };
-
-        // 1. Lookup mirato su currentJobId e activeJobDocId / activeJobId prima della scansione di fallback
+        // 1. Pre-scoperta candidati (lookup mirato prima del fallback ristretto)
         const targetedCandidateIds = Array.from(
             new Set([currentJobId, opDocData?.activeJobDocId, opDocData?.activeJobId].filter(Boolean) as string[])
         );
+        const candidateMap = new Map<string, { ref: admin.firestore.DocumentReference; isGroupDoc: boolean }>();
+
         for (const candidateId of targetedCandidateIds) {
             const { itemRef, itemSnap } = await getItemRefAndSnap(adminDb, candidateId);
             if (itemSnap.exists) {
-                await healDocPhases(itemRef, itemSnap.data(), candidateId.startsWith('group-'));
+                candidateMap.set(itemRef.path, {
+                    ref: itemRef,
+                    isGroupDoc: itemRef.parent.id === 'workGroups' || candidateId.startsWith('group-'),
+                });
             }
         }
 
-        // 2. Fallback ristretto ai soli stati che possono avere cronometri aperti (incluso QLTY_PACK)
-        if (!healedAnyTargeted && targetedCandidateIds.length === 0) {
+        if (candidateMap.size === 0 && targetedCandidateIds.length === 0) {
             const [activeJobsSnap, activeGroupsSnap] = await Promise.all([
                 adminDb.collection('jobOrders').where('status', 'in', ACTIVE_TIMER_STATUSES).get(),
                 adminDb.collection('workGroups').where('status', 'in', ACTIVE_TIMER_STATUSES).get(),
@@ -736,7 +693,7 @@ export async function abandonOperatorActiveJob(
                     (p.workPeriods || []).some((wp: any) => wp && wp.operatorId === opId && wp.end === null)
                 );
                 if (hasOpenWp) {
-                    await healDocPhases(doc.ref, jData, false);
+                    candidateMap.set(doc.ref.path, { ref: doc.ref, isGroupDoc: false });
                 }
             }
 
@@ -746,18 +703,105 @@ export async function abandonOperatorActiveJob(
                     (p.workPeriods || []).some((wp: any) => wp && wp.operatorId === opId && wp.end === null)
                 );
                 if (hasOpenWp) {
-                    await healDocPhases(doc.ref, gData, true);
+                    candidateMap.set(doc.ref.path, { ref: doc.ref, isGroupDoc: true });
                 }
             }
         }
 
-        // 3. Azzera stato operatore
-        await adminDb.collection('operators').doc(opId).update({
-            activeJobId: null,
-            activeJobDocId: null,
-            activePhaseName: null,
-            activeSessionStart: null,
-            stato: 'inattivo',
+        await adminDb.runTransaction(async (transaction) => {
+            const candidates = Array.from(candidateMap.values());
+            const [opTxSnap, ...candidateSnaps] = await Promise.all([
+                transaction.get(opRef),
+                ...candidates.map((c) => transaction.get(c.ref)),
+            ]);
+
+            const childRefMap = new Map<string, admin.firestore.DocumentReference>();
+            const pendingDocUpdates: Array<{
+                ref: admin.firestore.DocumentReference;
+                payload: Record<string, any>;
+                childIds: string[];
+            }> = [];
+
+            for (let i = 0; i < candidates.length; i++) {
+                const c = candidates[i];
+                const snap = candidateSnaps[i];
+                if (!snap.exists) continue;
+                const docData = snap.data() as any;
+                const phases = Array.isArray(docData.phases) ? [...docData.phases] : [];
+                let modified = false;
+
+                for (const p of phases) {
+                    if (!Array.isArray(p.workPeriods)) continue;
+                    let closedInPhase = false;
+                    for (const wp of p.workPeriods) {
+                        if (wp && wp.operatorId === opId && wp.end === null) {
+                            wp.end = now;
+                            wp.reason = wp.reason || 'Abbandono Commessa';
+                            closedInPhase = true;
+                            modified = true;
+                        }
+                    }
+                    if (closedInPhase && !p.workPeriods.some((wp: any) => wp && wp.end === null)) {
+                        if (p.status === 'in-progress') {
+                            p.status = 'paused';
+                            p.pauseReason = p.pauseReason || 'Abbandono Commessa';
+                        }
+                    }
+                }
+
+                if (modified) {
+                    const dependsOnPreparation = resolveDepartmentDependsOnPreparation(docData.department, departments);
+                    const updatedPhases = updatePhasesMaterialReadiness(phases, { dependsOnPreparation, phaseTypes });
+                    const newStatus = getOverallStatus({ ...docData, phases: updatedPhases }, phaseTypes);
+                    const payload: Record<string, any> = {
+                        phases: normalizePhasesForFirestore(updatedPhases),
+                        status: newStatus,
+                        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                    };
+                    const childIds =
+                        c.isGroupDoc && Array.isArray(docData.jobOrderIds)
+                            ? (docData.jobOrderIds as string[]).filter(Boolean)
+                            : [];
+                    for (const cid of childIds) {
+                        const childRef = adminDb.collection('jobOrders').doc(cid.replace(/\//g, '-'));
+                        childRefMap.set(childRef.path, childRef);
+                    }
+                    pendingDocUpdates.push({ ref: c.ref, payload, childIds });
+                }
+            }
+
+            // Tutte le letture dei figli di gruppo prima di qualsiasi scrittura
+            const childEntries = Array.from(childRefMap.values());
+            const childSnaps = childEntries.length > 0
+                ? await Promise.all(childEntries.map((r) => transaction.get(r)))
+                : [];
+            const existingChildPaths = new Set(
+                childEntries
+                    .filter((_, idx) => childSnaps[idx]?.exists)
+                    .map((r) => r.path)
+            );
+
+            // --- WRITES (solo dopo tutte le letture transazionali) ---
+            for (const entry of pendingDocUpdates) {
+                transaction.update(entry.ref, entry.payload);
+                for (const cid of entry.childIds) {
+                    const childRef = adminDb.collection('jobOrders').doc(cid.replace(/\//g, '-'));
+                    if (existingChildPaths.has(childRef.path)) {
+                        transaction.update(childRef, entry.payload);
+                    }
+                }
+            }
+
+            if (opTxSnap.exists) {
+                transaction.update(opRef, {
+                    activeJobId: null,
+                    activeJobDocId: null,
+                    activePhaseName: null,
+                    activeSessionStart: null,
+                    stato: 'inattivo',
+                    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                });
+            }
         });
 
         revalidatePath('/scan-job');
@@ -785,116 +829,135 @@ export async function handlePhaseScanResult(
         const opId = verifiedOp.id;
         const { globalSettings, phaseTypes, departments } = await loadPhaseRuntimeContext();
         if (!isCompletion) {
-            // FASE 129-BIS: Lookup mirato su activeJobDocId/activeJobId prima di fallback su ACTIVE_TIMER_STATUSES
-            const preOpSnap = await adminDb.collection('operators').doc(opId).get();
-            const preOpData = preOpSnap.exists ? (preOpSnap.data() as any) : null;
+            // FASE 129-BIS & 144-B2: Lookup mirato + verifica/auto-healing coordinato in runTransaction
+            const preOpRef = adminDb.collection('operators').doc(opId);
+            const preOpSnap = await preOpRef.get();
+            const preOpDataSnapshot = preOpSnap.exists ? (preOpSnap.data() as any) : null;
             const now = new Date();
 
-            const checkAndHealDocForOp = async (
-                docRef: admin.firestore.DocumentReference,
-                docData: any,
-                isGroupDoc: boolean
-            ): Promise<{ blockedError?: string }> => {
-                const isSameDoc =
-                    areJobIdsEquivalent(docRef.id, jobId) ||
-                    areJobIdsEquivalent(docData?.ordinePF, jobId);
-
-                let docModified = false;
-                const healedPhases = [...(docData?.phases || [])];
-
-                for (const p of healedPhases) {
-                    for (const wp of (p.workPeriods || [])) {
-                        if (wp && wp.operatorId === opId && wp.end === null) {
-                            if (isSameDoc && p.id === phaseId) continue;
-
-                            const isOperatorPausedOrIdle =
-                                !preOpData ||
-                                !preOpData.activePhaseName ||
-                                (!preOpData.activeJobId && !preOpData.activeJobDocId) ||
-                                preOpData.stato === 'in pausa' ||
-                                preOpData.stato === 'inattivo';
-
-                            const matchesOperatorActiveProfile =
-                                !isOperatorPausedOrIdle &&
-                                (areJobIdsEquivalent(preOpData.activeJobDocId, docRef.id) ||
-                                    areJobIdsEquivalent(preOpData.activeJobId, docRef.id) ||
-                                    areJobIdsEquivalent(preOpData.activeJobId, docData?.ordinePF)) &&
-                                preOpData.activePhaseName === p.name;
-
-                            if (isOperatorPausedOrIdle || isSameDoc || !matchesOperatorActiveProfile) {
-                                wp.end = now;
-                                wp.reason = wp.reason || 'Auto-Healing: chiusura periodo orfano';
-                                docModified = true;
-                            } else {
-                                const label = isGroupDoc
-                                    ? `sul gruppo ${docRef.id}`
-                                    : `sulla commessa ${docData?.ordinePF || docRef.id}`;
-                                return {
-                                    blockedError: `Impossibile iniziare: hai già un'attività in corso ${label} (Fase: ${p.name}). Devi prima metterla in pausa o concluderla.`,
-                                };
-                            }
-                        }
-                    }
-
-                    if (
-                        docModified &&
-                        p.status === 'in-progress' &&
-                        !(p.workPeriods || []).some((wp: any) => wp && wp.end === null)
-                    ) {
-                        p.status = 'paused';
-                        p.pauseReason = p.pauseReason || 'Auto-Healing';
-                    }
-                }
-
-                if (docModified) {
-                    const dependsOnPreparation = resolveDepartmentDependsOnPreparation(docData?.department, departments);
-                    const updatedPhases = updatePhasesMaterialReadiness(healedPhases, { dependsOnPreparation, phaseTypes });
-                    await docRef.update({
-                        phases: normalizePhasesForFirestore(updatedPhases),
-                        status: getOverallStatus({ ...(docData || {}), phases: updatedPhases }, phaseTypes),
-                        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-                    });
-                }
-
-                return {};
-            };
-
-            const targetedPrevId = preOpData?.activeJobDocId || preOpData?.activeJobId || null;
-            let resolvedTargetedDoc = false;
+            const targetedPrevId = preOpDataSnapshot?.activeJobDocId || preOpDataSnapshot?.activeJobId || null;
+            const healCandidateMap = new Map<string, { ref: admin.firestore.DocumentReference; isGroupDoc: boolean }>();
 
             if (targetedPrevId) {
                 const targetedLookup = await getItemRefAndSnap(adminDb, targetedPrevId);
                 if (targetedLookup.itemSnap.exists) {
-                    resolvedTargetedDoc = true;
-                    const res = await checkAndHealDocForOp(
-                        targetedLookup.itemRef,
-                        targetedLookup.itemSnap.data(),
-                        targetedLookup.itemRef.id.startsWith('group-')
-                    );
-                    if (res.blockedError) {
-                        return { success: false, error: res.blockedError, message: res.blockedError };
-                    }
+                    healCandidateMap.set(targetedLookup.itemRef.path, {
+                        ref: targetedLookup.itemRef,
+                        isGroupDoc:
+                            targetedLookup.itemRef.parent.id === 'workGroups' ||
+                            targetedLookup.itemRef.id.startsWith('group-'),
+                    });
                 }
             }
 
-            if (!resolvedTargetedDoc) {
+            if (healCandidateMap.size === 0) {
                 const [activeJobsQuery, activeGroupsQuery] = await Promise.all([
                     adminDb.collection('jobOrders').where('status', 'in', ACTIVE_TIMER_STATUSES).get(),
                     adminDb.collection('workGroups').where('status', 'in', ACTIVE_TIMER_STATUSES).get(),
                 ]);
 
                 for (const doc of activeJobsQuery.docs) {
-                    const res = await checkAndHealDocForOp(doc.ref, doc.data(), false);
-                    if (res.blockedError) {
-                        return { success: false, error: res.blockedError, message: res.blockedError };
-                    }
+                    healCandidateMap.set(doc.ref.path, { ref: doc.ref, isGroupDoc: false });
                 }
-
                 for (const doc of activeGroupsQuery.docs) {
-                    const res = await checkAndHealDocForOp(doc.ref, doc.data(), true);
-                    if (res.blockedError) {
-                        return { success: false, error: res.blockedError, message: res.blockedError };
+                    healCandidateMap.set(doc.ref.path, { ref: doc.ref, isGroupDoc: true });
+                }
+            }
+
+            if (healCandidateMap.size > 0) {
+                const preHealOutcome = await adminDb.runTransaction(async (transaction) => {
+                    const candidates = Array.from(healCandidateMap.values());
+                    const [freshOpSnap, ...candidateSnaps] = await Promise.all([
+                        transaction.get(preOpRef),
+                        ...candidates.map((c) => transaction.get(c.ref)),
+                    ]);
+                    const preOpData = freshOpSnap.exists ? (freshOpSnap.data() as any) : null;
+
+                    const pendingHealUpdates: Array<{
+                        ref: admin.firestore.DocumentReference;
+                        payload: Record<string, any>;
+                    }> = [];
+
+                    for (let i = 0; i < candidates.length; i++) {
+                        const c = candidates[i];
+                        const docSnap = candidateSnaps[i];
+                        if (!docSnap.exists) continue;
+                        const docData = docSnap.data() as any;
+
+                        const isSameDoc =
+                            areJobIdsEquivalent(c.ref.id, jobId) ||
+                            areJobIdsEquivalent(docData?.ordinePF, jobId);
+
+                        let docModified = false;
+                        const healedPhases = [...(docData?.phases || [])];
+
+                        for (const p of healedPhases) {
+                            for (const wp of (p.workPeriods || [])) {
+                                if (wp && wp.operatorId === opId && wp.end === null) {
+                                    if (isSameDoc && p.id === phaseId) continue;
+
+                                    const isOperatorPausedOrIdle =
+                                        !preOpData ||
+                                        !preOpData.activePhaseName ||
+                                        (!preOpData.activeJobId && !preOpData.activeJobDocId) ||
+                                        preOpData.stato === 'in pausa' ||
+                                        preOpData.stato === 'inattivo';
+
+                                    const matchesOperatorActiveProfile =
+                                        !isOperatorPausedOrIdle &&
+                                        (areJobIdsEquivalent(preOpData.activeJobDocId, c.ref.id) ||
+                                            areJobIdsEquivalent(preOpData.activeJobId, c.ref.id) ||
+                                            areJobIdsEquivalent(preOpData.activeJobId, docData?.ordinePF)) &&
+                                        preOpData.activePhaseName === p.name;
+
+                                    if (isOperatorPausedOrIdle || isSameDoc || !matchesOperatorActiveProfile) {
+                                        wp.end = now;
+                                        wp.reason = wp.reason || 'Auto-Healing: chiusura periodo orfano';
+                                        docModified = true;
+                                    } else {
+                                        const label = c.isGroupDoc
+                                            ? `sul gruppo ${c.ref.id}`
+                                            : `sulla commessa ${docData?.ordinePF || c.ref.id}`;
+                                        return {
+                                            blockedError: `Impossibile iniziare: hai già un'attività in corso ${label} (Fase: ${p.name}). Devi prima metterla in pausa o concluderla.`,
+                                        };
+                                    }
+                                }
+                            }
+
+                            if (
+                                docModified &&
+                                p.status === 'in-progress' &&
+                                !(p.workPeriods || []).some((wp: any) => wp && wp.end === null)
+                            ) {
+                                p.status = 'paused';
+                                p.pauseReason = p.pauseReason || 'Auto-Healing';
+                            }
+                        }
+
+                        if (docModified) {
+                            const dependsOnPreparation = resolveDepartmentDependsOnPreparation(docData?.department, departments);
+                            const updatedPhases = updatePhasesMaterialReadiness(healedPhases, { dependsOnPreparation, phaseTypes });
+                            pendingHealUpdates.push({
+                                ref: c.ref,
+                                payload: {
+                                    phases: normalizePhasesForFirestore(updatedPhases),
+                                    status: getOverallStatus({ ...(docData || {}), phases: updatedPhases }, phaseTypes),
+                                    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                                },
+                            });
+                        }
                     }
+
+                    for (const upd of pendingHealUpdates) {
+                        transaction.update(upd.ref, upd.payload);
+                    }
+
+                    return {} as { blockedError?: string };
+                });
+
+                if (preHealOutcome.blockedError) {
+                    return { success: false, error: preHealOutcome.blockedError, message: preHealOutcome.blockedError };
                 }
             }
         }

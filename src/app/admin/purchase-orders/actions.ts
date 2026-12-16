@@ -119,16 +119,22 @@ export async function closePurchaseOrder(id: string, uid: string): Promise<{ suc
     try {
         await ensureAdmin(uid);
         const poRef = adminDb.collection("purchaseOrders").doc(id);
-        const poSnap = await poRef.get();
-        if (!poSnap.exists) throw new Error("Ordine non trovato.");
-        
-        const data = poSnap.data() as PurchaseOrder;
-        const finalQty = data.receivedQuantity || 0;
 
-        await poRef.update({
-            quantity: finalQty,
-            status: 'received',
-            updatedAt: admin.firestore.Timestamp.now()
+        await adminDb.runTransaction(async (transaction) => {
+            const poSnap = await transaction.get(poRef);
+            if (!poSnap.exists) throw new Error("Ordine non trovato.");
+
+            const data = poSnap.data() as PurchaseOrder;
+            if (data.status === 'received' || data.status === 'cancelled') {
+                throw new Error("Ordine già chiuso o annullato.");
+            }
+            const finalQty = data.receivedQuantity || 0;
+
+            transaction.update(poRef, {
+                quantity: finalQty,
+                status: 'received',
+                updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            });
         });
 
         await bumpMrpSyncVersion('po', 'purchase-orders:closePurchaseOrder');
