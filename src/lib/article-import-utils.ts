@@ -329,6 +329,28 @@ export function parseUnifiedArticlesWorkbook(workbook: XLSX.WorkBook): ParsedUni
 
 export type UnifiedArticleSectionTag = 'BOM' | 'REPARTO' | 'CICLI_TEMPI';
 
+export interface UnifiedArticleImportDraftBomRow {
+  component: string;
+  unit?: 'n' | 'mt' | 'kg';
+  quantityRaw: unknown;
+  cutLengthRaw?: unknown;
+  scrapRaw?: unknown;
+  note?: string;
+}
+
+export interface UnifiedArticleImportDraft {
+  isNew: boolean;
+  targetDocId: string;
+  departmentRaw?: string;
+  primaryCycleRaw?: string;
+  primaryMinutesRaw?: unknown;
+  existingDepartmentCode?: string | null;
+  existingWorkCycleId?: string | null;
+  existingExpectedMinutesDefault?: number;
+  existingBom?: BillOfMaterialsItem[];
+  bomRows: UnifiedArticleImportDraftBomRow[];
+}
+
 export interface ValidatedUnifiedArticleItem {
   targetDocId: string;
   code: string;
@@ -344,12 +366,14 @@ export interface ValidatedUnifiedArticleItem {
     primaryCycleName?: string | null;
     expectedMinutesDefault?: number;
   };
+  draft?: UnifiedArticleImportDraft;
 }
 
 export interface InvalidUnifiedArticleItem {
   code: string;
   errors: string[];
   warnings: string[];
+  draft?: UnifiedArticleImportDraft;
 }
 
 export interface UnifiedArticlesValidationReport {
@@ -669,7 +693,39 @@ export function validateUnifiedArticlesImportData(
     }
 
     if (errors.length > 0) {
-      invalidArticles.push({ code: cleanCode, errors, warnings });
+      const existingDept = existing
+        ? normalizeDepartmentCode(
+            existing.defaultDepartmentId ?? existing.defaultDepartmentCode ?? existing.department,
+            catalogs.departments
+          ) || null
+        : undefined;
+      invalidArticles.push({
+        code: cleanCode,
+        errors,
+        warnings,
+        draft: {
+          isNew,
+          targetDocId,
+          departmentRaw: header?.departmentRaw,
+          primaryCycleRaw: header?.primaryCycleRaw,
+          primaryMinutesRaw: header?.primaryMinutesRaw,
+          existingDepartmentCode: existingDept,
+          existingWorkCycleId: existing?.workCycleId ?? null,
+          existingExpectedMinutesDefault: existing?.expectedMinutesDefault,
+          existingBom: existing?.billOfMaterials || [],
+          bomRows: bomRows.map((br) => {
+            const matchedMat = rawMaterialsByCode.get((br.componentCode || '').trim().toUpperCase());
+            return {
+              component: br.componentCode || '',
+              unit: (matchedMat?.unitOfMeasure as 'n' | 'mt' | 'kg') || 'n',
+              quantityRaw: br.quantityRaw,
+              cutLengthRaw: br.cutLengthRaw,
+              scrapRaw: br.scrapRaw,
+              note: br.noteRaw || '',
+            };
+          }),
+        },
+      });
       continue;
     }
 
@@ -677,6 +733,13 @@ export function validateUnifiedArticlesImportData(
     const effectivePrimaryCycleObj =
       resolvedPrimaryCycleObj ??
       (existing?.workCycleId && existing.workCycleId !== 'manual' ? cyclesById.get(existing.workCycleId) ?? null : null);
+
+    const existingDeptForValid = existing
+      ? normalizeDepartmentCode(
+          existing.defaultDepartmentId ?? existing.defaultDepartmentCode ?? existing.department,
+          catalogs.departments
+        ) || null
+      : undefined;
 
     const item: ValidatedUnifiedArticleItem = {
       targetDocId,
@@ -694,6 +757,34 @@ export function validateUnifiedArticlesImportData(
           resolvedPrimaryCycleObj?.name ||
           (resolvedPrimaryCycleId === 'manual' ? 'Manuale' : effectivePrimaryCycleObj?.name),
         expectedMinutesDefault: resolvedExpectedDefault ?? existing?.expectedMinutesDefault,
+      },
+      draft: {
+        isNew,
+        targetDocId,
+        departmentRaw: header?.departmentRaw,
+        primaryCycleRaw: header?.primaryCycleRaw,
+        primaryMinutesRaw: header?.primaryMinutesRaw,
+        existingDepartmentCode: existingDeptForValid,
+        existingWorkCycleId: existing?.workCycleId ?? null,
+        existingExpectedMinutesDefault: existing?.expectedMinutesDefault,
+        existingBom: existing?.billOfMaterials || [],
+        bomRows: bomTouched
+          ? normalizedBom.map((b) => ({
+              component: b.component,
+              unit: b.unit,
+              quantityRaw: b.quantity,
+              cutLengthRaw: b.lunghezzaTaglioMm ?? '',
+              scrapRaw: b.scrapPercentage ?? '',
+              note: b.note || '',
+            }))
+          : (existing?.billOfMaterials || []).map((b) => ({
+              component: b.component,
+              unit: b.unit,
+              quantityRaw: b.quantity,
+              cutLengthRaw: b.lunghezzaTaglioMm ?? '',
+              scrapRaw: b.scrapPercentage ?? '',
+              note: b.note || '',
+            })),
       },
     };
 

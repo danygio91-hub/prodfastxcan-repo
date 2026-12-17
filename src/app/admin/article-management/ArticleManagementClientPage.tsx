@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import * as XLSX from 'xlsx';
 import { useToast } from '@/hooks/use-toast';
 import { useAuth } from '@/components/auth/AuthProvider';
@@ -20,13 +20,10 @@ import {
   Loader2,
   BarChart3,
   Copy,
-  XCircle,
   RefreshCcw,
   Timer,
-  Save,
   FileSpreadsheet,
   Download,
-  AlertTriangle,
 } from 'lucide-react';
 import {
   ContextMenu,
@@ -45,19 +42,16 @@ import {
   AlertDialogTitle,
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
-import {
-  Dialog,
-  DialogContent,
-  DialogHeader,
-  DialogTitle,
-  DialogFooter,
-} from "@/components/ui/dialog";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { ScrollArea } from '@/components/ui/scroll-area';
-import { Badge } from '@/components/ui/badge';
 import type { Article, Department, WorkCycle, WorkPhaseTemplate } from '@/types';
 import type { GlobalSettings } from '@/lib/settings-types';
 import QuickArticleEditDrawer from '@/components/mrp/QuickArticleEditDrawer';
+import ArticleImportPreviewDialog from '@/components/mrp/ArticleImportPreviewDialog';
+import {
+  initEditableImportItems,
+  type ArticleImportPreviewCatalogs,
+  type EditableArticleImportItem,
+} from '@/lib/article-import-preview-utils';
+import type { ValidatedUnifiedArticleItem } from '@/lib/article-import-utils';
 import {
   deleteArticle,
   getArticleImportTemplateData,
@@ -75,6 +69,8 @@ import {
 import { quickArticleCache } from '@/lib/quick-article-cache';
 import { useDebounce } from '../../../hooks/use-debounce';
 
+import { Badge } from '@/components/ui/badge';
+
 interface ArticleManagementClientPageProps {
   initialArticles: Article[];
   initialDepartments?: Department[];
@@ -82,12 +78,6 @@ interface ArticleManagementClientPageProps {
   initialPhaseTemplates?: WorkPhaseTemplate[];
   initialGlobalSettings?: GlobalSettings | null;
 }
-
-const SECTION_BADGE_LABELS: Record<string, string> = {
-  BOM: 'BOM',
-  REPARTO: 'Reparto',
-  CICLI_TEMPI: 'Ciclo/Tempo',
-};
 
 export default function ArticleManagementClientPage({
   initialArticles,
@@ -114,11 +104,28 @@ export default function ArticleManagementClientPage({
   const [isSyncing, setIsSyncing] = useState(false);
 
   const { user, operator } = useAuth();
-  const { globalSettings: masterGlobalSettings, refreshMasterData } = useMasterData();
+  const {
+    globalSettings: masterGlobalSettings,
+    rawMaterials: masterRawMaterials,
+    ensureRawMaterialsLoaded,
+    refreshMasterData,
+  } = useMasterData();
   const isAdmin = operator?.role === 'admin';
   const effectiveGlobalSettings = masterGlobalSettings ?? initialGlobalSettings;
 
   const [importReport, setImportReport] = useState<UnifiedArticlesValidationReport | null>(null);
+  const [editableImportItems, setEditableImportItems] = useState<EditableArticleImportItem[]>([]);
+  const [isLoadingImportMaterials, setIsLoadingImportMaterials] = useState(false);
+
+  const previewCatalogs = useMemo<ArticleImportPreviewCatalogs>(
+    () => ({
+      departments: initialDepartments,
+      workCycles: initialWorkCycles,
+      rawMaterials: masterRawMaterials,
+      globalSettings: effectiveGlobalSettings,
+    }),
+    [initialDepartments, initialWorkCycles, masterRawMaterials, effectiveGlobalSettings]
+  );
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const { toast } = useToast();
@@ -348,7 +355,11 @@ export default function ArticleManagementClientPage({
         }
       }
 
-      const report = await validateUnifiedArticlesImport(sheetsData);
+      setIsLoadingImportMaterials(true);
+      const [report, loadedMats] = await Promise.all([
+        validateUnifiedArticlesImport(sheetsData),
+        ensureRawMaterialsLoaded().finally(() => setIsLoadingImportMaterials(false)),
+      ]);
       if (
         report.newArticles.length === 0 &&
         report.updatedArticles.length === 0 &&
@@ -360,24 +371,39 @@ export default function ArticleManagementClientPage({
           description: "Controlla i nomi delle colonne o scarica il Template Articoli.",
         });
       } else {
+        const catalogsWithMats: ArticleImportPreviewCatalogs = {
+          departments: initialDepartments,
+          workCycles: initialWorkCycles,
+          rawMaterials: loadedMats,
+          globalSettings: effectiveGlobalSettings,
+        };
+        setEditableImportItems(initEditableImportItems(report, catalogsWithMats));
         setImportReport(report);
       }
     } catch {
       toast({ variant: "destructive", title: "Errore File", description: "Impossibile leggere il file Excel." });
     } finally {
       setIsImportingUnified(false);
+      setIsLoadingImportMaterials(false);
       if (fileInputRef.current) fileInputRef.current.value = "";
     }
   };
 
-  const handleConfirmUnifiedImport = async () => {
-    if (!importReport || !user) return;
-    const allValid = [...importReport.newArticles, ...importReport.updatedArticles];
-    if (allValid.length === 0) return;
+  const handleUpdatePreviewItem = useCallback(
+    (key: string, updater: (item: EditableArticleImportItem) => EditableArticleImportItem) => {
+      setEditableImportItems((prev) =>
+        prev.map((it) => (it.key === key ? updater(it) : it))
+      );
+    },
+    []
+  );
+
+  const handleConfirmUnifiedImport = async (readyToCommitItems: ValidatedUnifiedArticleItem[]) => {
+    if (!importReport || !user || readyToCommitItems.length === 0) return;
 
     setIsSavingBulk(true);
     try {
-      const result = await commitUnifiedArticlesImport(allValid, user.uid);
+      const result = await commitUnifiedArticlesImport(readyToCommitItems, user.uid);
       toast({
         title: result.success ? "Importazione Unificata Completata" : "Errore",
         description: result.message,
@@ -385,6 +411,7 @@ export default function ArticleManagementClientPage({
       });
       if (result.success) {
         setImportReport(null);
+        setEditableImportItems([]);
         quickArticleCache.invalidate();
         await Promise.all([refreshData(), refreshMasterData()]);
         router.refresh();
@@ -415,12 +442,6 @@ export default function ArticleManagementClientPage({
       setIsSyncing(false);
     }
   };
-
-  const totalWarningsCount = importReport
-    ? [...importReport.newArticles, ...importReport.updatedArticles, ...importReport.invalidArticles].filter(
-      (x) => x.warnings.length > 0
-    ).length
-    : 0;
 
   return (
     <>
@@ -631,159 +652,20 @@ export default function ArticleManagementClientPage({
         onArticleUpdated={handleDrawerUpdated}
       />
 
-      <Dialog open={!!importReport} onOpenChange={(o) => !o && setImportReport(null)}>
-        <DialogContent className="max-w-4xl max-h-[90vh] flex flex-col">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              <ClipboardList className="h-6 w-6 text-primary" />
-              Analisi Importazione Articoli
-              {importReport?.detectedFormat === 'legacy_bom_flat' && (
-                <Badge variant="secondary" className="text-xs ml-2">Modalità BOM Flat</Badge>
-              )}
-            </DialogTitle>
-          </DialogHeader>
-          <Tabs defaultValue={importReport?.invalidArticles.length ? 'errors' : 'new'} className="flex-1 overflow-hidden flex flex-col mt-4">
-            <TabsList className="grid w-full grid-cols-3">
-              <TabsTrigger value="new">
-                <PlusCircle className="h-4 w-4 text-green-500 mr-2" /> Nuovi ({importReport?.newArticles.length || 0})
-              </TabsTrigger>
-              <TabsTrigger value="update">
-                <RefreshCcw className="h-4 w-4 text-blue-500 mr-2" /> Aggiornati ({importReport?.updatedArticles.length || 0})
-              </TabsTrigger>
-              <TabsTrigger value="errors">
-                <XCircle className="h-4 w-4 text-destructive mr-2" /> Errori / Avvisi ({(importReport?.invalidArticles.length || 0) + (totalWarningsCount > 0 && !(importReport?.invalidArticles.length) ? totalWarningsCount : 0)})
-              </TabsTrigger>
-            </TabsList>
-
-            <TabsContent value="new" className="flex-1 overflow-hidden pt-4">
-              <ScrollArea className="h-[400px] border rounded-md p-2">
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>Codice</TableHead>
-                      <TableHead>Sezioni Create</TableHead>
-                      <TableHead>Dettagli</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {importReport?.newArticles.map((art, idx) => (
-                      <TableRow key={idx}>
-                        <TableCell className="font-mono font-bold">{art.code}</TableCell>
-                        <TableCell>
-                          <div className="flex flex-wrap gap-1">
-                            {art.sectionsTouched.map((s) => (
-                              <Badge key={s} variant="secondary" className="text-[10px]">
-                                {SECTION_BADGE_LABELS[s] || s}
-                              </Badge>
-                            ))}
-                          </div>
-                        </TableCell>
-                        <TableCell className="text-xs text-muted-foreground space-y-0.5">
-                          <div>
-                            BOM: <strong>{art.summary.bomCount}</strong> comp.
-                            {art.summary.departmentLabel ? ` | Rep: ${art.summary.departmentLabel}` : ''}
-                            {art.summary.primaryCycleName ? ` | Ciclo: ${art.summary.primaryCycleName}` : ''}
-                            {art.summary.expectedMinutesDefault !== undefined ? ` (${art.summary.expectedMinutesDefault} min/pz)` : ''}
-                          </div>
-                          {art.warnings.length > 0 && (
-                            <div className="text-amber-600 flex items-center gap-1">
-                              <AlertTriangle className="h-3 w-3 shrink-0" />
-                              <span>{art.warnings.join(' | ')}</span>
-                            </div>
-                          )}
-                        </TableCell>
-                      </TableRow>
-                    ))}
-                  </TableBody>
-                </Table>
-              </ScrollArea>
-            </TabsContent>
-
-            <TabsContent value="update" className="flex-1 overflow-hidden pt-4">
-              <ScrollArea className="h-[400px] border rounded-md p-2">
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>Codice Esistente</TableHead>
-                      <TableHead>Sezioni Aggiornate</TableHead>
-                      <TableHead>Dettagli (Preservazione Selettiva)</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {importReport?.updatedArticles.map((art, idx) => (
-                      <TableRow key={idx} className="bg-blue-500/5">
-                        <TableCell className="font-mono font-bold text-blue-700">{art.code}</TableCell>
-                        <TableCell>
-                          <div className="flex flex-wrap gap-1">
-                            {art.sectionsTouched.map((s) => (
-                              <Badge key={s} variant="outline" className="text-[10px] border-blue-400 text-blue-700 dark:text-blue-300">
-                                {SECTION_BADGE_LABELS[s] || s}
-                              </Badge>
-                            ))}
-                          </div>
-                        </TableCell>
-                        <TableCell className="text-xs text-muted-foreground space-y-0.5">
-                          <div>
-                            {art.bomTouched ? `BOM aggiornata (${art.summary.bomCount} comp.)` : 'BOM esistente preservata'}
-                            {art.summary.departmentLabel !== undefined ? ` | Rep: ${art.summary.departmentLabel || 'Nessuno'}` : ''}
-                            {art.summary.primaryCycleName ? ` | Ciclo: ${art.summary.primaryCycleName}` : ''}
-                            {art.summary.expectedMinutesDefault !== undefined ? ` (${art.summary.expectedMinutesDefault} min/pz)` : ''}
-                          </div>
-                          {art.warnings.length > 0 && (
-                            <div className="text-amber-600 flex items-center gap-1">
-                              <AlertTriangle className="h-3 w-3 shrink-0" />
-                              <span>{art.warnings.join(' | ')}</span>
-                            </div>
-                          )}
-                        </TableCell>
-                      </TableRow>
-                    ))}
-                  </TableBody>
-                </Table>
-              </ScrollArea>
-            </TabsContent>
-
-            <TabsContent value="errors" className="flex-1 overflow-hidden pt-4">
-              <ScrollArea className="h-[400px] border rounded-md p-2">
-                <div className="space-y-3">
-                  {importReport?.invalidArticles.map((item, idx) => (
-                    <div key={idx} className="p-3 border-l-4 border-destructive bg-destructive/5">
-                      <p className="font-bold text-destructive font-mono">{item.code} (Bloccato)</p>
-                      <ul className="text-xs mt-1 space-y-0.5">
-                        {item.errors.map((err, eIdx) => <li key={eIdx}>• {err}</li>)}
-                      </ul>
-                    </div>
-                  ))}
-                  {[...(importReport?.newArticles || []), ...(importReport?.updatedArticles || [])]
-                    .filter((a) => a.warnings.length > 0)
-                    .map((item, idx) => (
-                      <div key={`w-${idx}`} className="p-3 border-l-4 border-amber-500 bg-amber-500/5">
-                        <p className="font-bold text-amber-700 font-mono">{item.code} (Avviso non bloccante)</p>
-                        <ul className="text-xs mt-1 space-y-0.5 text-amber-700 dark:text-amber-400">
-                          {item.warnings.map((w, wIdx) => <li key={wIdx}>• {w}</li>)}
-                        </ul>
-                      </div>
-                    ))}
-                  {!importReport?.invalidArticles.length && totalWarningsCount === 0 && (
-                    <p className="text-sm text-muted-foreground text-center py-8">Nessun errore o avviso rilevato.</p>
-                  )}
-                </div>
-              </ScrollArea>
-            </TabsContent>
-          </Tabs>
-          <DialogFooter className="mt-6 border-t pt-4">
-            <Button variant="outline" onClick={() => setImportReport(null)}>Annulla tutto</Button>
-            <Button
-              onClick={handleConfirmUnifiedImport}
-              disabled={isSavingBulk || (!importReport?.newArticles.length && !importReport?.updatedArticles.length)}
-              className="bg-green-600 hover:bg-green-700 text-white"
-            >
-              {isSavingBulk ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Save className="mr-2 h-4 w-4" />}
-              Conferma Caricamento ({(importReport?.newArticles.length || 0) + (importReport?.updatedArticles.length || 0)} validi)
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <ArticleImportPreviewDialog
+        open={!!importReport}
+        detectedFormat={importReport?.detectedFormat}
+        editableItems={editableImportItems}
+        catalogs={previewCatalogs}
+        isLoadingRawMaterials={isLoadingImportMaterials}
+        isSavingBulk={isSavingBulk}
+        onUpdateItem={handleUpdatePreviewItem}
+        onClose={() => {
+          setImportReport(null);
+          setEditableImportItems([]);
+        }}
+        onConfirm={handleConfirmUnifiedImport}
+      />
     </>
   );
 }

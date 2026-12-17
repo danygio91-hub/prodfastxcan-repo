@@ -542,10 +542,21 @@ export async function commitUnifiedArticlesImport(
                 });
 
                 if (item.isNew) {
-                    batch.set(docRef, cleanPayload, { merge: true });
+                    batch.set(
+                        docRef,
+                        {
+                            ...cleanPayload,
+                            createdAt: admin.firestore.FieldValue.serverTimestamp(),
+                            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                        },
+                        { merge: true }
+                    );
                 } else {
                     // batch.update sostituisce esattamente i campi modificati preservando BOM o phaseTimes non toccati
-                    batch.update(docRef, cleanPayload);
+                    batch.update(docRef, {
+                        ...cleanPayload,
+                        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                    });
                 }
             });
 
