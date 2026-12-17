@@ -9,7 +9,13 @@ import type {
 } from '@/types';
 import { findMaterialTypeConfig, type GlobalSettings } from './settings-types';
 import { normalizeDepartmentCode } from './department-utils';
-import { parseStrictCutLengthMm } from './bom-import-utils';
+import {
+  CUT_LENGTH_MAX_THRESHOLD_MM,
+  CUT_LENGTH_WARNING_THRESHOLD_MM,
+  doesMaterialRequireCutLength,
+  isAmbiguousDotThousandsString,
+  parseStrictCutLengthMm,
+} from './bom-import-utils';
 
 export interface ParsedDecimalResult {
   valid: boolean;
@@ -596,11 +602,19 @@ export function validateUnifiedArticlesImportData(
         }
 
         const typeConfig = findMaterialTypeConfig(mat.type, catalogs.globalSettings);
-        const requiresCut = typeConfig ? typeConfig.requiresCutLength === true : mat.unitOfMeasure !== 'n';
+        const requiresCut = doesMaterialRequireCutLength(mat, typeConfig, mat.unitOfMeasure);
         const enableScrap = typeConfig?.enableScrap === true;
 
         // L. Taglio (mm): bloccante se requiresCutLength === true e unitOfMeasure !== 'n'
         let validCutLength: number | null = null;
+
+        if (requiresCut && isAmbiguousDotThousandsString(brow.cutLengthRaw)) {
+          errors.push(
+            `Distinta_Base_BOM riga ${brow.rowNumber} (${comp}): L. Taglio (mm) "${String(brow.cutLengthRaw).trim()}" in formato ambiguo. Usa un numero pulito senza separatore migliaia (es. 1500 oppure 100,5).`
+          );
+          continue;
+        }
+
         const cutDec = parseItalianDecimal(brow.cutLengthRaw);
 
         if (!requiresCut) {
@@ -629,6 +643,10 @@ export function validateUnifiedArticlesImportData(
             validCutLength = cutDec.value;
           } else {
             const strictCut = parseStrictCutLengthMm(brow.cutLengthRaw);
+            if (strictCut.error) {
+              errors.push(`Distinta_Base_BOM riga ${brow.rowNumber} (${comp}): ${strictCut.error}`);
+              continue;
+            }
             if (strictCut.lengthMm !== undefined && strictCut.lengthMm > 0) {
               validCutLength = strictCut.lengthMm;
             } else {
@@ -636,6 +654,21 @@ export function validateUnifiedArticlesImportData(
                 `Distinta_Base_BOM riga ${brow.rowNumber} (${comp}): L. Taglio (mm) non valido ("${String(brow.cutLengthRaw).trim()}").`
               );
               continue;
+            }
+          }
+
+          if (validCutLength !== null) {
+            if (validCutLength > CUT_LENGTH_MAX_THRESHOLD_MM) {
+              errors.push(
+                `Distinta_Base_BOM riga ${brow.rowNumber} (${comp}): Valore fuori scala (> 15 m): verifica se hai inserito millimetri corretti (${validCutLength} mm).`
+              );
+              continue;
+            }
+            if (validCutLength > CUT_LENGTH_WARNING_THRESHOLD_MM) {
+              const metersStr = (validCutLength / 1000).toFixed(2).replace('.', ',');
+              warnings.push(
+                `Riga BOM ${brow.rowNumber} (${comp}): L. Taglio (mm) elevata (${validCutLength} mm = ${metersStr} metri) — verifica misura.`
+              );
             }
           }
         }
@@ -695,9 +728,9 @@ export function validateUnifiedArticlesImportData(
     if (errors.length > 0) {
       const existingDept = existing
         ? normalizeDepartmentCode(
-            existing.defaultDepartmentId ?? existing.defaultDepartmentCode ?? existing.department,
-            catalogs.departments
-          ) || null
+          existing.defaultDepartmentId ?? existing.defaultDepartmentCode ?? existing.department,
+          catalogs.departments
+        ) || null
         : undefined;
       invalidArticles.push({
         code: cleanCode,
@@ -736,9 +769,9 @@ export function validateUnifiedArticlesImportData(
 
     const existingDeptForValid = existing
       ? normalizeDepartmentCode(
-          existing.defaultDepartmentId ?? existing.defaultDepartmentCode ?? existing.department,
-          catalogs.departments
-        ) || null
+        existing.defaultDepartmentId ?? existing.defaultDepartmentCode ?? existing.department,
+        catalogs.departments
+      ) || null
       : undefined;
 
     const item: ValidatedUnifiedArticleItem = {
@@ -770,21 +803,21 @@ export function validateUnifiedArticlesImportData(
         existingBom: existing?.billOfMaterials || [],
         bomRows: bomTouched
           ? normalizedBom.map((b) => ({
-              component: b.component,
-              unit: b.unit,
-              quantityRaw: b.quantity,
-              cutLengthRaw: b.lunghezzaTaglioMm ?? '',
-              scrapRaw: b.scrapPercentage ?? '',
-              note: b.note || '',
-            }))
+            component: b.component,
+            unit: b.unit,
+            quantityRaw: b.quantity,
+            cutLengthRaw: b.lunghezzaTaglioMm ?? '',
+            scrapRaw: b.scrapPercentage ?? '',
+            note: b.note || '',
+          }))
           : (existing?.billOfMaterials || []).map((b) => ({
-              component: b.component,
-              unit: b.unit,
-              quantityRaw: b.quantity,
-              cutLengthRaw: b.lunghezzaTaglioMm ?? '',
-              scrapRaw: b.scrapPercentage ?? '',
-              note: b.note || '',
-            })),
+            component: b.component,
+            unit: b.unit,
+            quantityRaw: b.quantity,
+            cutLengthRaw: b.lunghezzaTaglioMm ?? '',
+            scrapRaw: b.scrapPercentage ?? '',
+            note: b.note || '',
+          })),
       },
     };
 

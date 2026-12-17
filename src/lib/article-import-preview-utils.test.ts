@@ -289,5 +289,80 @@ describe('FASE 145: article-import-preview-utils', () => {
     expect(part.readyToCommitItems[0].payload.defaultDepartmentCode).toBe('CG');
     expect(part.readyToCommitItems[0].payload.billOfMaterials[0].component).toBe('CONN-A');
   });
+
+  it('FASE 147: rifiuta "100.000" ambiguo, consente 7000 mm con warning, blocca 100000 mm e riga BOB (kg/mt) senza L. Taglio', () => {
+    const bobMaterial: RawMaterial = {
+      id: 'm-bob',
+      code: '50X020X28FT',
+      description: 'Treccia piatta BOB kg/mt',
+      type: 'BOB',
+      unitOfMeasure: 'kg',
+      rapportoKgMt: 0.5,
+      conversionFactor: 0.5,
+      currentStockUnits: 100,
+      currentWeightKg: 100,
+      details: {},
+      batches: [],
+    };
+    const previewCatalogs: ArticleImportPreviewCatalogs = {
+      ...catalogs,
+      rawMaterials: [...rawMaterials, bobMaterial],
+      globalSettings: {
+        ...globalSettings,
+        rawMaterialTypes: [
+          ...globalSettings.rawMaterialTypes,
+          {
+            id: 'BOB',
+            label: 'Bobina',
+            defaultUnit: 'kg',
+            hasConversion: true,
+            conversionType: 'kg/mt',
+            requiresCutLength: true,
+            enableScrap: false,
+          },
+        ],
+      },
+    };
+
+    const parsed = parseUnifiedArticlesSheets({
+      Articoli: [{ 'Codice Articolo*': '550.330.45FTS', 'Reparto Predefinito': 'CG' }],
+      Distinta_Base_BOM: [
+        {
+          'Codice Articolo*': '550.330.45FTS',
+          'Componente*': '50X020X28FT',
+          'Q.tà per Pz*': '1',
+          'L. Taglio (mm)': '',
+        },
+      ],
+    });
+
+    const report = validateUnifiedArticlesImportData(parsed, {
+      ...previewCatalogs,
+      existingArticles: [],
+    });
+
+    let item = initEditableImportItems(report, previewCatalogs)[0];
+    const rowId = item.bomRows[0].rowId;
+
+    // 1. Riga BOB (kg/mt) senza L. Taglio -> bloccata
+    expect(item.isValid).toBe(false);
+    expect(item.errors.some((e) => e.includes('L. Taglio'))).toBe(true);
+
+    // 2. "100.000" ambiguo -> rifiutato (mai convertito a 100000)
+    item = updateEditableItemBomRow(item, rowId, { cutLengthInput: '100.000' }, previewCatalogs);
+    expect(item.isValid).toBe(false);
+    expect(item.errors.some((e) => /ambiguo/i.test(e))).toBe(true);
+
+    // 3. 100000 mm -> bloccato (> 15000 mm)
+    item = updateEditableItemBomRow(item, rowId, { cutLengthInput: '100000' }, previewCatalogs);
+    expect(item.isValid).toBe(false);
+    expect(item.errors.some((e) => /fuori scala/i.test(e))).toBe(true);
+
+    // 4. 7000 mm -> consentito con warning (> 5000 mm)
+    item = updateEditableItemBomRow(item, rowId, { cutLengthInput: '7000' }, previewCatalogs);
+    expect(item.isValid).toBe(true);
+    expect(item.payload.billOfMaterials[0].lunghezzaTaglioMm).toBe(7000);
+    expect(item.warnings.some((w) => w.includes('7,00 metri'))).toBe(true);
+  });
 });
 

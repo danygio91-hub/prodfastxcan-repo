@@ -38,11 +38,16 @@ describe('FASE 105-BIS: BOM Integrity, Cut Lengths & ODL Print Precedence', () =
             });
         });
 
-        it('handles Italian thousands separator format ("1.500" -> 1500)', () => {
-            expect(parseStrictCutLengthMm('1.500')).toEqual({
-                lengthMm: 1500,
-                isAmbiguousThousands: true,
-            });
+        it('rejects ambiguous dot-thousands format ("1.500", "100.000") instead of multiplying by 1000', () => {
+            const res1500 = parseStrictCutLengthMm('1.500');
+            expect(res1500.lengthMm).toBeUndefined();
+            expect(res1500.isAmbiguousThousands).toBe(true);
+            expect(res1500.error).toMatch(/ambiguo/i);
+
+            const res100k = parseStrictCutLengthMm('100.000');
+            expect(res100k.lengthMm).toBeUndefined();
+            expect(res100k.isAmbiguousThousands).toBe(true);
+            expect(res100k.error).toMatch(/ambiguo/i);
         });
 
         it('returns lengthMm: undefined for empty string, null, undefined, or zero', () => {

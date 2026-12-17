@@ -15,7 +15,13 @@ import {
 } from './article-import-utils';
 import { normalizeDepartmentCode } from './department-utils';
 import { findMaterialTypeConfig, type GlobalSettings } from './settings-types';
-import { parseStrictCutLengthMm } from './bom-import-utils';
+import {
+  CUT_LENGTH_MAX_THRESHOLD_MM,
+  CUT_LENGTH_WARNING_THRESHOLD_MM,
+  doesMaterialRequireCutLength,
+  isAmbiguousDotThousandsString,
+  parseStrictCutLengthMm,
+} from './bom-import-utils';
 
 export const IMPORT_DEPT_KEEP = '__KEEP__';
 export const IMPORT_DEPT_NONE = '__NONE__';
@@ -465,10 +471,17 @@ export function revalidateEditableImportItem(
       }
 
       const typeConfig = findMaterialTypeConfig(mat.type, catalogs.globalSettings);
-      const requiresCut = typeConfig ? typeConfig.requiresCutLength === true : mat.unitOfMeasure !== 'n';
+      const requiresCut = doesMaterialRequireCutLength(mat, typeConfig, mat.unitOfMeasure);
       const enableScrap = typeConfig?.enableScrap === true;
 
       let validCutLength: number | null = null;
+      if (requiresCut && isAmbiguousDotThousandsString(row.cutLengthInput)) {
+        errors.push(
+          `BOM riga ${rowNum} (${comp}): L. Taglio (mm) "${String(row.cutLengthInput).trim()}" in formato ambiguo. Usa un numero pulito senza separatore migliaia (es. 1500 oppure 100,5).`
+        );
+        return;
+      }
+
       const cutDec = parseItalianDecimal(row.cutLengthInput);
       if (!requiresCut) {
         if (!cutDec.isEmpty) {
@@ -492,11 +505,30 @@ export function revalidateEditableImportItem(
         validCutLength = cutDec.value;
       } else {
         const strictCut = parseStrictCutLengthMm(row.cutLengthInput);
+        if (strictCut.error) {
+          errors.push(`BOM riga ${rowNum} (${comp}): ${strictCut.error}`);
+          return;
+        }
         if (strictCut.lengthMm !== undefined && strictCut.lengthMm > 0) {
           validCutLength = strictCut.lengthMm;
         } else {
           errors.push(`BOM riga ${rowNum} (${comp}): L. Taglio (mm) non valido.`);
           return;
+        }
+      }
+
+      if (requiresCut && validCutLength !== null) {
+        if (validCutLength > CUT_LENGTH_MAX_THRESHOLD_MM) {
+          errors.push(
+            `BOM riga ${rowNum} (${comp}): Valore fuori scala (> 15 m): verifica se hai inserito millimetri corretti (${validCutLength} mm).`
+          );
+          return;
+        }
+        if (validCutLength > CUT_LENGTH_WARNING_THRESHOLD_MM) {
+          const metersStr = (validCutLength / 1000).toFixed(2).replace('.', ',');
+          warnings.push(
+            `BOM riga ${rowNum} (${comp}): L. Taglio (mm) elevata (${validCutLength} mm = ${metersStr} metri) — verifica misura.`
+          );
         }
       }
 

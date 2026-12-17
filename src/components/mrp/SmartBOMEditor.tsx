@@ -13,6 +13,7 @@ import { Separator } from '@/components/ui/separator';
 import { useMasterData } from '@/contexts/MasterDataProvider';
 import { findMaterialTypeConfig } from '@/lib/settings-types';
 import { calculateBOMRequirement } from '@/lib/inventory-utils';
+import { doesMaterialRequireCutLength, getCutLengthGuardrailStatus } from '@/lib/bom-import-utils';
 
 interface SmartBOMEditorProps {
   bom: BillOfMaterialsItem[];
@@ -169,9 +170,10 @@ export default function SmartBOMEditor({ bom, onChange }: SmartBOMEditorProps) {
             const typeConfig = material && globalSettings
               ? findMaterialTypeConfig(material.type, globalSettings)
               : null;
-            const requiresCut = typeConfig
-              ? typeConfig.requiresCutLength !== false
-              : (material ? material.unitOfMeasure !== 'n' : item.unit !== 'n');
+            const requiresCut = doesMaterialRequireCutLength(material, typeConfig, item.unit);
+            const rowCut = Number(item.lunghezzaTaglioMm) || 0;
+            const cutGuardrail = getCutLengthGuardrailStatus(rowCut);
+            const isMissingRequiredCut = requiresCut && (!rowCut || rowCut <= 0);
             const enableScrap = typeConfig?.enableScrap === true;
             const rowKey = rowIdsRef.current[idx] || `smart-bom-row-fallback-${idx}`;
             
@@ -219,7 +221,9 @@ export default function SmartBOMEditor({ bom, onChange }: SmartBOMEditorProps) {
                 {/* Cut Length */}
                 {requiresCut && (
                   <div className="col-span-4 md:col-span-2 space-y-1.5">
-                    <Label className="text-[10px] uppercase font-bold text-slate-500">L. Taglio (mm)</Label>
+                    <Label className={cn("text-[10px] uppercase font-bold", isMissingRequiredCut ? "text-red-400" : "text-slate-500")}>
+                      L. Taglio (mm) *
+                    </Label>
                     <Input 
                       type="number"
                       step="any"
@@ -227,9 +231,22 @@ export default function SmartBOMEditor({ bom, onChange }: SmartBOMEditorProps) {
                       onChange={(e) => updateItem(idx, { lunghezzaTaglioMm: e.target.value ? Number(e.target.value) : undefined })}
                       onWheel={(e) => e.currentTarget.blur()}
                       disabled={(material?.unitOfMeasure || item.unit) === 'n'}
-                      className="bg-slate-950 border-slate-800 h-9 text-xs disabled:opacity-30"
+                      className={cn(
+                        "bg-slate-950 border-slate-800 h-9 text-xs disabled:opacity-30",
+                        (isMissingRequiredCut || cutGuardrail.level === 'error') && "border-red-500 focus-visible:ring-red-500",
+                        !isMissingRequiredCut && cutGuardrail.level === 'warning' && "border-amber-500 focus-visible:ring-amber-500"
+                      )}
                       placeholder="-"
                     />
+                    {isMissingRequiredCut && (
+                      <p className="text-[10px] font-medium text-red-400">Obbligatorio per calcolare i kg</p>
+                    )}
+                    {cutGuardrail.level === 'error' && (
+                      <p className="text-[10px] font-medium text-red-400">{cutGuardrail.message}</p>
+                    )}
+                    {cutGuardrail.level === 'warning' && (
+                      <p className="text-[10px] font-medium text-amber-400">{cutGuardrail.message}</p>
+                    )}
                   </div>
                 )}
 

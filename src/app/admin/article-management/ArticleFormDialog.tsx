@@ -45,7 +45,13 @@ import {
   mapArticleToQuickEditForm,
   resolveArticleRoutingFieldsForSave,
 } from '@/lib/article-quick-edit-utils';
-import { optionalCutLengthMmSchema, optionalScrapPercentageSchema } from '@/lib/bom-import-utils';
+import {
+  CUT_LENGTH_MAX_THRESHOLD_MM,
+  doesMaterialRequireCutLength,
+  getCutLengthGuardrailStatus,
+  optionalCutLengthMmSchema,
+  optionalScrapPercentageSchema,
+} from '@/lib/bom-import-utils';
 
 const bomItemSchema = z.object({
   component: z.string().optional(),
@@ -129,7 +135,7 @@ export default function ArticleFormDialog({
         .then((cycles) => {
           if (!isCancelled) setAvailableWorkCycles(cycles);
         })
-        .catch(() => {})
+        .catch(() => { })
         .finally(() => {
           if (!isCancelled) setCyclesReady(true);
         });
@@ -144,7 +150,7 @@ export default function ArticleFormDialog({
         .then((depts) => {
           if (!isCancelled) setAvailableDepartments(depts);
         })
-        .catch(() => {})
+        .catch(() => { })
         .finally(() => {
           if (!isCancelled) setDepartmentsReady(true);
         });
@@ -155,7 +161,7 @@ export default function ArticleFormDialog({
     } else {
       getGlobalSettings().then((s) => {
         if (!isCancelled) setGlobalSettings(s);
-      }).catch(() => {});
+      }).catch(() => { });
     }
 
     const preloadedSet = new Set<string>();
@@ -190,7 +196,7 @@ export default function ArticleFormDialog({
             });
             return newC;
           });
-        }).catch(() => {});
+        }).catch(() => { });
       }
     }
 
@@ -473,9 +479,10 @@ export default function ArticleFormDialog({
           secondaryWorkCycleId: Boolean(form.formState.dirtyFields.secondaryWorkCycleId),
         },
       });
-      const nonEmptyRows = (data.billOfMaterials || []).filter(
-        (item) => item.component && item.component.trim() !== ''
-      );
+      const indexedNonEmptyRows = (data.billOfMaterials || [])
+        .map((item, origIdx) => ({ item, origIdx }))
+        .filter(({ item }) => item.component && item.component.trim() !== '');
+      const nonEmptyRows = indexedNonEmptyRows.map(({ item }) => item);
 
       // FASE 105-BIS: Risolve eventuali componenti non ancora presenti in materialCache prima del salvataggio
       const effectiveMaterialCache: Record<string, RawMaterial> = { ...materialCache };
@@ -498,6 +505,44 @@ export default function ArticleFormDialog({
         }
       }
 
+      // FASE 147: Guardrail obbligatorietà L. Taglio su materiali a lunghezza (kg/mt / BOB) e soglia max > 15000 mm
+      let hasBomCutLengthError = false;
+      for (const { item, origIdx } of indexedNonEmptyRows) {
+        const compCode = (item.component || '').trim().toUpperCase();
+        const material = effectiveMaterialCache[compCode];
+        const typeConfig =
+          material && globalSettings
+            ? findMaterialTypeConfig(material.type, globalSettings)
+            : null;
+        const resolvedUnit = (material?.unitOfMeasure as 'n' | 'mt' | 'kg') || item.unit;
+        const requiresMandatoryCut = doesMaterialRequireCutLength(material, typeConfig, resolvedUnit);
+        const cutVal = typeof item.lunghezzaTaglioMm === 'number' ? item.lunghezzaTaglioMm : 0;
+
+        if (requiresMandatoryCut && (!Number.isFinite(cutVal) || cutVal <= 0)) {
+          form.setError(`billOfMaterials.${origIdx}.lunghezzaTaglioMm`, {
+            type: 'manual',
+            message: 'Obbligatorio per calcolare i kg',
+          });
+          hasBomCutLengthError = true;
+        } else if (Number.isFinite(cutVal) && cutVal > CUT_LENGTH_MAX_THRESHOLD_MM) {
+          form.setError(`billOfMaterials.${origIdx}.lunghezzaTaglioMm`, {
+            type: 'manual',
+            message: 'Valore fuori scala (> 15 m): verifica se hai inserito millimetri corretti',
+          });
+          hasBomCutLengthError = true;
+        }
+      }
+
+      if (hasBomCutLengthError) {
+        toast({
+          title: "Verifica Distinta Base",
+          description: "Compila la L. Taglio (mm) obbligatoria per i materiali a lunghezza o correggi i valori fuori scala (> 15 m).",
+          variant: "destructive",
+        });
+        setIsPending(false);
+        return;
+      }
+
       // Filter out empty rows and ensure codes are uppercase before sending to server
       const filteredData = {
         ...data,
@@ -514,9 +559,9 @@ export default function ArticleFormDialog({
             material && globalSettings
               ? findMaterialTypeConfig(material.type, globalSettings)
               : null;
-          const requiresCut = typeConfig ? typeConfig.requiresCutLength !== false : true;
-          const enableScrap = typeConfig?.enableScrap === true;
           const resolvedUnit = (material?.unitOfMeasure as 'n' | 'mt' | 'kg') || item.unit;
+          const requiresCut = doesMaterialRequireCutLength(material, typeConfig, resolvedUnit);
+          const enableScrap = typeConfig?.enableScrap === true;
           const validCutLength =
             requiresCut && typeof item.lunghezzaTaglioMm === 'number' && item.lunghezzaTaglioMm > 0
               ? item.lunghezzaTaglioMm
@@ -725,6 +770,11 @@ export default function ArticleFormDialog({
                   ? findMaterialTypeConfig(componentMaterial.type, globalSettings)
                   : null;
                 const requiresCut = typeConfig ? typeConfig.requiresCutLength !== false : true;
+                const requiresMandatoryCut =
+                  Boolean(componentMaterial) &&
+                  doesMaterialRequireCutLength(componentMaterial, typeConfig, rowUnit);
+                const cutGuardrail = getCutLengthGuardrailStatus(rowCut);
+                const isMissingRequiredCut = requiresMandatoryCut && (!rowCut || rowCut <= 0);
                 const enableScrap = typeConfig?.enableScrap === true;
 
                 return (
@@ -781,6 +831,7 @@ export default function ArticleFormDialog({
                                 ref={(el) => { field.ref(el); if (el) bomRefs.current[`${index}-quantity`] = el; }}
                                 type="number"
                                 step="any"
+                                onWheel={(e) => e.currentTarget.blur()}
                                 onKeyDown={(e) => handleKeyDown(e, index, 'quantity')}
                               />
                             </FormControl>
@@ -795,9 +846,11 @@ export default function ArticleFormDialog({
                         <FormField
                           control={form.control}
                           name={`billOfMaterials.${index}.lunghezzaTaglioMm`}
-                          render={({ field }) => (
+                          render={({ field, fieldState }) => (
                             <FormItem>
-                              <FormLabel>L. Taglio (mm)</FormLabel>
+                              <FormLabel className={cn(isMissingRequiredCut && "text-destructive font-semibold")}>
+                                L. Taglio (mm){requiresMandatoryCut ? ' *' : ''}
+                              </FormLabel>
                               <FormControl>
                                 <Input
                                   {...(() => { const { ref: fieldRef, ...rest } = field; return rest; })()}
@@ -807,10 +860,34 @@ export default function ArticleFormDialog({
                                   placeholder="-"
                                   value={field.value ?? ''}
                                   disabled={componentMaterial?.unitOfMeasure === 'n'}
+                                  onWheel={(e) => e.currentTarget.blur()}
                                   onKeyDown={(e) => handleKeyDown(e, index, 'lunghezzaTaglioMm')}
+                                  className={cn(
+                                    (isMissingRequiredCut || cutGuardrail.level === 'error' || fieldState.error) &&
+                                    "border-destructive focus-visible:ring-destructive",
+                                    !isMissingRequiredCut &&
+                                    !fieldState.error &&
+                                    cutGuardrail.level === 'warning' &&
+                                    "border-amber-500 focus-visible:ring-amber-500"
+                                  )}
                                 />
                               </FormControl>
                               <FormMessage />
+                              {!fieldState.error && isMissingRequiredCut && (
+                                <p className="text-[11px] font-medium text-destructive">
+                                  Obbligatorio per calcolare i kg
+                                </p>
+                              )}
+                              {!fieldState.error && cutGuardrail.level === 'error' && (
+                                <p className="text-[11px] font-medium text-destructive">
+                                  {cutGuardrail.message}
+                                </p>
+                              )}
+                              {!fieldState.error && cutGuardrail.level === 'warning' && (
+                                <p className="text-[11px] font-medium text-amber-600 dark:text-amber-400">
+                                  {cutGuardrail.message}
+                                </p>
+                              )}
                             </FormItem>
                           )}
                         />

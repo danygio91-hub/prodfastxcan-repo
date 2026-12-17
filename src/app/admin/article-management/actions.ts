@@ -15,7 +15,12 @@ import { isJobEligibleForArticleSync, computeArticleCycleSyncForJob } from '@/li
 import type { PhaseTypeConfig } from '@/lib/phase-utils';
 import { bumpMrpSyncVersion } from '@/lib/mrp-sync';
 import { normalizeDepartmentCode } from '@/lib/department-utils';
-import { optionalCutLengthMmSchema, optionalScrapPercentageSchema } from '@/lib/bom-import-utils';
+import {
+    CUT_LENGTH_MAX_THRESHOLD_MM,
+    doesMaterialRequireCutLength,
+    optionalCutLengthMmSchema,
+    optionalScrapPercentageSchema,
+} from '@/lib/bom-import-utils';
 import {
     parseUnifiedArticlesSheets,
     stripUndefinedDeep,
@@ -191,12 +196,36 @@ export async function saveArticle(data: any): Promise<{ success: boolean; messag
         }
 
         const globalSettings = await getGlobalSettings();
+
+        // FASE 147: Guardrail lato server su L. Taglio (mm) obbligatoria per kg/mt (es. BOB) e soglia fuori scala > 15000 mm
+        for (const item of billOfMaterials) {
+            const compUpper = item.component.toUpperCase().trim();
+            const mat = materialByCodeMap.get(compUpper);
+            const typeConfig = findMaterialTypeConfig(mat?.type, globalSettings);
+            const resolvedUnit = (mat?.unitOfMeasure as 'n' | 'mt' | 'kg') || item.unit;
+            const requiresCut = doesMaterialRequireCutLength(mat, typeConfig, resolvedUnit);
+            const cutVal = typeof item.lunghezzaTaglioMm === 'number' ? item.lunghezzaTaglioMm : 0;
+
+            if (requiresCut && (!Number.isFinite(cutVal) || cutVal <= 0)) {
+                return {
+                    success: false,
+                    message: `Componente ${compUpper}: L. Taglio (mm) obbligatoria per calcolare i kg.`,
+                };
+            }
+            if (Number.isFinite(cutVal) && cutVal > CUT_LENGTH_MAX_THRESHOLD_MM) {
+                return {
+                    success: false,
+                    message: `Componente ${compUpper}: Valore fuori scala (> 15 m): verifica se hai inserito millimetri corretti.`,
+                };
+            }
+        }
+
         const normalizedBillOfMaterials = billOfMaterials.map((item) => {
             const compUpper = item.component.toUpperCase().trim();
             const mat = materialByCodeMap.get(compUpper);
             const typeConfig = findMaterialTypeConfig(mat?.type, globalSettings);
             const resolvedUnit = (mat?.unitOfMeasure as 'n' | 'mt' | 'kg') || item.unit;
-            const requiresCut = typeConfig ? typeConfig.requiresCutLength !== false : true;
+            const requiresCut = doesMaterialRequireCutLength(mat, typeConfig, resolvedUnit);
             const validCut =
                 requiresCut && typeof item.lunghezzaTaglioMm === 'number' && item.lunghezzaTaglioMm > 0
                     ? item.lunghezzaTaglioMm

@@ -1,18 +1,18 @@
 'use client';
 
 import React, { useState, useEffect, useMemo, useRef, useTransition } from 'react';
-import { 
-  Dialog, DialogContent, DialogDescription, DialogHeader, 
-  DialogTitle, DialogFooter 
+import {
+  Dialog, DialogContent, DialogDescription, DialogHeader,
+  DialogTitle, DialogFooter
 } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
-import { 
-  Select, SelectContent, SelectItem, SelectTrigger, SelectValue 
+import {
+  Select, SelectContent, SelectItem, SelectTrigger, SelectValue
 } from '@/components/ui/select';
-import { 
-  Combine, Loader2, Save, X, Info, 
+import {
+  Combine, Loader2, Save, X, Info,
   AlertCircle, CheckCircle2, History, PackagePlus, Timer,
   ExternalLink, Layers, PlusCircle, Lock, ShieldCheck
 } from 'lucide-react';
@@ -20,10 +20,10 @@ import { useToast } from '@/hooks/use-toast';
 import type { Department, BillOfMaterialsItem, Client, WorkCycle } from '@/types';
 import { GlobalSettings, SmartCodeField } from '@/lib/settings-types';
 import { getCustomerPrefix } from '@/lib/customer-utils';
-import { 
-  saveSmartJobOrder, 
-  getClients, 
-  getWorkCycles, 
+import {
+  saveSmartJobOrder,
+  getClients,
+  getWorkCycles,
   getDepartments,
   getArticlePreviewByCode,
 } from '@/app/admin/data-management/actions';
@@ -38,6 +38,7 @@ import { Separator } from '@/components/ui/separator';
 import { cn } from '@/lib/utils';
 import SmartBOMEditor from './SmartBOMEditor';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { CUT_LENGTH_MAX_THRESHOLD_MM } from '@/lib/bom-import-utils';
 
 interface SmartJobModalProps {
   isOpen: boolean;
@@ -54,7 +55,7 @@ export function SmartJobModal({ isOpen, onClose, settings: globalSettings, initi
   const [loading, setLoading] = useState(false);
   const [fetchingData, setFetchingData] = useState(true);
   const [cycles, setCycles] = useState<WorkCycle[]>([]);
-  
+
   // Form State
   const [clienteName, setClienteName] = useState('');
   const [ordinePF, setOrdinePF] = useState('');
@@ -64,7 +65,7 @@ export function SmartJobModal({ isOpen, onClose, settings: globalSettings, initi
   const [selectedCycleId, setSelectedCycleId] = useState('');
   const [selectedDept, setSelectedDept] = useState('');
   const [fieldValues, setFieldValues] = useState<Record<string, string>>({});
-  
+
   // Master Data State
   const [departments, setDepartments] = useState<Department[]>([]);
   const [bom, setBom] = useState<BillOfMaterialsItem[]>([]);
@@ -87,7 +88,7 @@ export function SmartJobModal({ isOpen, onClose, settings: globalSettings, initi
         .then(([cyclesRes, deptsRes]) => {
           setCycles(cyclesRes);
           if (cyclesRes.length > 0 && !selectedCycleId) setSelectedCycleId(cyclesRes[0].id);
-          
+
           setDepartments(deptsRes);
           if (deptsRes.length > 0 && !selectedDept) {
             // Priority to "CORE" departments if possible
@@ -104,7 +105,7 @@ export function SmartJobModal({ isOpen, onClose, settings: globalSettings, initi
     const prefix = clienteName.trim() ? getCustomerPrefix(clienteName) : "??";
     const parts = smart.pattern
       .map(fieldId => fieldValues[fieldId]?.toUpperCase().trim())
-      .filter(Boolean); 
+      .filter(Boolean);
 
     return [prefix, ...parts].join(smart.separator);
   }, [clienteName, fieldValues, smart]);
@@ -120,10 +121,10 @@ export function SmartJobModal({ isOpen, onClose, settings: globalSettings, initi
       setSelectedCycleId(initialJob.workCycleId || "");
       setFieldValues(initialJob.smartCodeParams || {});
       setBom(initialJob.billOfMaterials || []);
-      
+
       const deptCode = normalizeDepartmentCode(initialJob.department, departments) || initialJob.department || '';
       setSelectedDept(deptCode);
-      
+
       // If we have article-level data to fetch, we could do it here.
       // But for basic fields, this is enough.
     } else if (!isOpen) {
@@ -183,6 +184,18 @@ export function SmartJobModal({ isOpen, onClose, settings: globalSettings, initi
 
     if (!expectedMinutes || Number(expectedMinutes) <= 0) {
       toast({ variant: "destructive", title: "Tempo Mancante", description: "Inserisci il Tempo Previsto (minuti) per procedere." });
+      return;
+    }
+
+    const outOfScaleItem = (bom || []).find(
+      (b) => typeof b.lunghezzaTaglioMm === 'number' && b.lunghezzaTaglioMm > CUT_LENGTH_MAX_THRESHOLD_MM
+    );
+    if (outOfScaleItem) {
+      toast({
+        variant: "destructive",
+        title: "Lunghezza di taglio fuori scala",
+        description: `Componente ${outOfScaleItem.component}: Valore fuori scala (> 15 m): verifica se hai inserito millimetri corretti.`,
+      });
       return;
     }
 
@@ -252,7 +265,7 @@ export function SmartJobModal({ isOpen, onClose, settings: globalSettings, initi
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
             <div className="space-y-2">
               <Label className="text-slate-300 font-semibold">Cliente (Libero)</Label>
-              <Input 
+              <Input
                 value={clienteName}
                 onChange={(e) => setClienteName(e.target.value)}
                 placeholder="Es. Zucchini"
@@ -262,7 +275,7 @@ export function SmartJobModal({ isOpen, onClose, settings: globalSettings, initi
 
             <div className="space-y-2">
               <Label className="text-slate-300 font-semibold">Ordine PF (Identificativo Univoco)</Label>
-              <Input 
+              <Input
                 value={ordinePF}
                 onChange={(e) => setOrdinePF(e.target.value)}
                 placeholder="Es. PF24-001"
@@ -280,7 +293,7 @@ export function SmartJobModal({ isOpen, onClose, settings: globalSettings, initi
                 {smart?.separator === '' ? 'Nessun Separatore' : `Separatore: "${smart?.separator}"`}
               </Badge>
             </div>
-            
+
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
               {smart?.pattern.map(fieldId => {
                 const field = smart.fields.find(f => f.id === fieldId);
@@ -289,10 +302,10 @@ export function SmartJobModal({ isOpen, onClose, settings: globalSettings, initi
                 return (
                   <div key={fieldId} className="space-y-1.5 p-3 bg-white/5 rounded-xl border border-white/5 hover:border-primary/30 transition-all">
                     <Label className="text-[10px] uppercase font-bold text-slate-400 ml-1">{field.name}</Label>
-                    
+
                     {field.type === 'dropdown' ? (
-                      <Select 
-                        onValueChange={(val) => setFieldValues(prev => ({ ...prev, [field.id]: val === " " ? "" : val }))} 
+                      <Select
+                        onValueChange={(val) => setFieldValues(prev => ({ ...prev, [field.id]: val === " " ? "" : val }))}
                         value={fieldValues[field.id] || ""}
                         disabled={!!initialJob}
                       >
@@ -309,7 +322,7 @@ export function SmartJobModal({ isOpen, onClose, settings: globalSettings, initi
                         </SelectContent>
                       </Select>
                     ) : (
-                      <Input 
+                      <Input
                         placeholder={`Digita ${field.name}...`}
                         value={fieldValues[field.id] || ""}
                         onChange={(e) => setFieldValues(prev => ({ ...prev, [field.id]: e.target.value }))}
@@ -374,8 +387,8 @@ export function SmartJobModal({ isOpen, onClose, settings: globalSettings, initi
               {/* BOM Section */}
               <div className="space-y-2">
                 <div className="flex items-center gap-3">
-                  <Button 
-                    variant="outline" 
+                  <Button
+                    variant="outline"
                     onClick={() => setIsBOMDialogOpen(true)}
                     className={cn(
                       "flex-1 justify-between h-12 border-slate-800 hover:border-primary/50 transition-all",
@@ -413,7 +426,23 @@ export function SmartJobModal({ isOpen, onClose, settings: globalSettings, initi
                       <SmartBOMEditor bom={bom} onChange={setBom} />
                     </div>
                     <DialogFooter className="p-4 bg-slate-900 border-t border-white/5">
-                      <Button onClick={() => setIsBOMDialogOpen(false)} className="bg-emerald-600 hover:bg-emerald-500 text-white gap-2">
+                      <Button
+                        onClick={() => {
+                          const invalidRow = (bom || []).find(
+                            (b) => typeof b.lunghezzaTaglioMm === 'number' && b.lunghezzaTaglioMm > CUT_LENGTH_MAX_THRESHOLD_MM
+                          );
+                          if (invalidRow) {
+                            toast({
+                              variant: "destructive",
+                              title: "Lunghezza di taglio fuori scala",
+                              description: `Componente ${invalidRow.component}: Valore fuori scala (> 15 m): verifica se hai inserito millimetri corretti.`,
+                            });
+                            return;
+                          }
+                          setIsBOMDialogOpen(false);
+                        }}
+                        className="bg-emerald-600 hover:bg-emerald-500 text-white gap-2"
+                      >
                         <CheckCircle2 className="h-4 w-4" />
                         Salva Distinta Base
                       </Button>
@@ -426,8 +455,8 @@ export function SmartJobModal({ isOpen, onClose, settings: globalSettings, initi
               <div className="space-y-2">
                 <Popover>
                   <PopoverTrigger asChild>
-                    <Button 
-                      variant="outline" 
+                    <Button
+                      variant="outline"
                       className={cn(
                         "w-full justify-between h-12 border-slate-800 hover:border-primary/50 transition-all",
                         expectedMinutes && "border-amber-500/30 bg-amber-500/5 text-amber-400"
@@ -445,7 +474,7 @@ export function SmartJobModal({ isOpen, onClose, settings: globalSettings, initi
                     <div className="space-y-4">
                       <div className="space-y-2">
                         <Label className="text-xs font-bold uppercase text-slate-400">Tempo Totale (minuti)</Label>
-                        <Input 
+                        <Input
                           type="number"
                           value={expectedMinutes}
                           onChange={(e) => setExpectedMinutes(e.target.value)}
@@ -468,9 +497,9 @@ export function SmartJobModal({ isOpen, onClose, settings: globalSettings, initi
           {/* Production Data */}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
             <div className="space-y-4">
-               <div className="space-y-2">
+              <div className="space-y-2">
                 <Label className="text-slate-300 font-semibold">Quantità Ordine</Label>
-                <Input 
+                <Input
                   type="number"
                   value={qta}
                   onChange={(e) => setQta(e.target.value)}
@@ -508,7 +537,7 @@ export function SmartJobModal({ isOpen, onClose, settings: globalSettings, initi
             <div className="space-y-4">
               <div className="space-y-2">
                 <Label className="text-amber-500 font-black uppercase text-[10px] tracking-widest">Data Fine Preparazione (Magazzino)</Label>
-                <Input 
+                <Input
                   type="date"
                   value={dataPrep}
                   onChange={(e) => setDataPrep(e.target.value)}
@@ -517,7 +546,7 @@ export function SmartJobModal({ isOpen, onClose, settings: globalSettings, initi
               </div>
               <div className="space-y-2">
                 <Label className="text-emerald-500 font-black uppercase text-[10px] tracking-widest">Data Consegna Finale (Cliente)</Label>
-                <Input 
+                <Input
                   type="date"
                   value={dataConsegna}
                   onChange={(e) => setDataConsegna(e.target.value)}
@@ -532,8 +561,8 @@ export function SmartJobModal({ isOpen, onClose, settings: globalSettings, initi
           <Button variant="ghost" onClick={onClose} disabled={loading} className="text-slate-400 hover:text-white hover:bg-white/5">
             Annulla
           </Button>
-          <Button 
-            onClick={handleSave} 
+          <Button
+            onClick={handleSave}
             disabled={loading || !isFormValid}
             className="bg-primary hover:bg-primary/80 text-white min-w-[200px] gap-2 shadow-lg shadow-primary/20"
           >

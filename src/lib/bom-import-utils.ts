@@ -1,9 +1,84 @@
 import * as z from 'zod';
 import type { Article, BillOfMaterialsItem } from '@/types';
 
+export const CUT_LENGTH_WARNING_THRESHOLD_MM = 5000;
+export const CUT_LENGTH_MAX_THRESHOLD_MM = 15000;
+
+const AMBIGUOUS_DOT_THOUSANDS_REGEX = /^[+-]?\d{1,3}(\.\d{3})+$/;
+
+/**
+ * Rileva stringhe con separatore a punto seguito da blocchi esatti di 3 cifre senza virgola
+ * (es. "100.000", "1.500", "100.000 mm"), ambigue tra decimale a 3 cifre e separatore migliaia.
+ */
+export function isAmbiguousDotThousandsString(raw: unknown): boolean {
+    if (typeof raw !== 'string') return false;
+    const trimmed = raw.trim();
+    if (!trimmed) return false;
+    const mmMatch = trimmed.match(/^([+-]?\d+(?:[.,]\d+)*)\s*mm$/i);
+    const candidate = (mmMatch ? mmMatch[1] : trimmed).replace(/\s+/g, '');
+    if (candidate.includes(',')) return false;
+    return AMBIGUOUS_DOT_THOUSANDS_REGEX.test(candidate);
+}
+
+/**
+ * Determina in modo deterministico se un componente BOM richiede una lunghezza di taglio (`lunghezzaTaglioMm > 0`),
+ * in particolare per materiali a lunghezza/bobina con conversione `kg/mt` (es. `BOB`, `BARRA`, `GUAINA`).
+ * Componenti a pezzi (`unitOfMeasure === 'n'`) o di tipo `kg/unit` (es. `TUBI`, `PF3V0`, `SEMILAVORATI`) restituiscono `false`.
+ */
+export function doesMaterialRequireCutLength(
+    material?: { unitOfMeasure?: string | null } | null,
+    typeConfig?: { requiresCutLength?: boolean; conversionType?: string } | null,
+    fallbackUnit?: string | null
+): boolean {
+    const unit = String(material?.unitOfMeasure || fallbackUnit || 'n').trim().toLowerCase();
+    if (unit === 'n') return false;
+    if (typeConfig) {
+        if (typeConfig.requiresCutLength === true) return true;
+        if (typeConfig.requiresCutLength === false) return false;
+        if (typeConfig.conversionType === 'kg/mt') return true;
+        if (typeConfig.conversionType === 'kg/unit') return false;
+    }
+    return unit === 'mt' || unit === 'm' || unit === 'kg';
+}
+
+export interface CutLengthGuardrailStatus {
+    level: 'none' | 'ok' | 'warning' | 'error';
+    meters?: number;
+    message?: string;
+}
+
+/**
+ * Valuta le soglie di guardia su `lunghezzaTaglioMm`:
+ * - <= 5000 mm: ok
+ * - 5001..15000 mm: warning visivo ("Verifica misura: X,XX metri")
+ * - > 15000 mm: errore bloccante ("Valore fuori scala (> 15 m): verifica se hai inserito millimetri corretti")
+ */
+export function getCutLengthGuardrailStatus(lengthMm?: number | null): CutLengthGuardrailStatus {
+    if (lengthMm === null || lengthMm === undefined || !Number.isFinite(lengthMm) || lengthMm <= 0) {
+        return { level: 'none' };
+    }
+    if (lengthMm > CUT_LENGTH_MAX_THRESHOLD_MM) {
+        return {
+            level: 'error',
+            meters: lengthMm / 1000,
+            message: 'Valore fuori scala (> 15 m): verifica se hai inserito millimetri corretti',
+        };
+    }
+    if (lengthMm > CUT_LENGTH_WARNING_THRESHOLD_MM) {
+        const meters = lengthMm / 1000;
+        return {
+            level: 'warning',
+            meters,
+            message: `Verifica misura: ${meters.toFixed(2).replace('.', ',')} metri`,
+        };
+    }
+    return { level: 'ok', meters: lengthMm / 1000 };
+}
+
 /**
  * Normalizza un valore opzionale per `lunghezzaTaglioMm` nei form e nelle Server Action (Zod).
  * - `""`, `null`, `undefined`, `0`, `"0"` -> `undefined` (MAI coerciti silenziosamente a `0`).
+ * - Stringhe ambigue tipo `"100.000"` / `"1.500"` -> NON convertite (restituite grezze per fallire la validazione Zod).
  * - Stringhe numeriche con virgola decimale (es. `"82,5"`) -> `82.5`.
  */
 export function normalizeOptionalCutLengthMm(raw: unknown): unknown {
@@ -17,6 +92,9 @@ export function normalizeOptionalCutLengthMm(raw: unknown): unknown {
     if (typeof raw === 'string') {
         const trimmed = raw.trim();
         if (!trimmed) return undefined;
+        if (isAmbiguousDotThousandsString(trimmed)) {
+            return raw;
+        }
         const normalized = trimmed.replace(',', '.');
         const parsed = Number(normalized);
         if (!Number.isFinite(parsed)) return raw;
@@ -28,7 +106,18 @@ export function normalizeOptionalCutLengthMm(raw: unknown): unknown {
 
 export const optionalCutLengthMmSchema = z.preprocess(
     normalizeOptionalCutLengthMm,
-    z.number().positive('La lunghezza di taglio deve essere maggiore di 0.').optional().nullable()
+    z
+        .number({
+            invalid_type_error:
+                'L. Taglio (mm) non valida: usa un numero pulito senza separatore migliaia (es. 1500 oppure 100,5).',
+        })
+        .positive('La lunghezza di taglio deve essere maggiore di 0.')
+        .max(
+            CUT_LENGTH_MAX_THRESHOLD_MM,
+            'Valore fuori scala (> 15 m): verifica se hai inserito millimetri corretti'
+        )
+        .optional()
+        .nullable()
 );
 
 /**
@@ -63,13 +152,15 @@ export interface StrictCutLengthParseResult {
     lengthMm?: number;
     noteFromCutField?: string;
     isAmbiguousThousands?: boolean;
+    error?: string;
 }
 
 /**
  * Parser rigoroso per il campo `L. Taglio (mm)` / `Lunghezza Taglio (mm)` / `Numero/Misura`
  * durante l'importazione Excel BOM.
  * - Accetta valori numerici puri (`82`, `82.5`, `"82,5"`, `"82 mm"`, `"82,5mm"`).
- * - Riconosce il formato italiano con punto separatore delle migliaia (`"1.500"` -> `1500`).
+ * - RIFIUTA il formato ambiguo con punto a gruppi di 3 cifre senza virgola (es. `"100.000"`, `"1.500"`),
+ *   impedendo la conversione silente `"100.000" -> 100000`.
  * - Rifiuta stringhe miste alfanumeriche o note tecniche (`"45° TAGLIO OBLIQUO"`, `"10X2"`, `"2 VIE"`),
  *   dirottandole in `noteFromCutField` senza mai estrarre il prefisso numerico tramite `parseFloat`.
  */
@@ -94,16 +185,13 @@ export function parseStrictCutLengthMm(raw: unknown): StrictCutLengthParseResult
     const mmMatch = originalStr.match(/^([+-]?\d+(?:[.,]\d+)*)\s*mm$/i);
     const candidate = mmMatch ? mmMatch[1].trim() : originalStr;
 
-    // Caso 1: Formato migliaia italiano esplicito (es. "1.500", "12.000")
-    if (/^\d{1,3}(\.\d{3})+$/.test(candidate)) {
-        const parsedThousands = Number(candidate.replace(/\./g, ''));
-        if (Number.isFinite(parsedThousands) && parsedThousands > 0) {
-            return {
-                lengthMm: parsedThousands,
-                isAmbiguousThousands: true,
-            };
-        }
-        return { lengthMm: undefined };
+    // Caso 1: Formato ambiguo con punto separatore a gruppi di 3 cifre senza virgola (es. "100.000", "1.500")
+    if (AMBIGUOUS_DOT_THOUSANDS_REGEX.test(candidate)) {
+        return {
+            lengthMm: undefined,
+            isAmbiguousThousands: true,
+            error: `Formato ambiguo ("${originalStr}"): usa un numero pulito senza separatore delle migliaia (es. 1500 oppure 100,5).`,
+        };
     }
 
     // Caso 2: Numero intero o decimale puro con punto o virgola (es. "82", "120,5", "120.5")
@@ -214,7 +302,7 @@ export function parseExcelBomRows(rows: Record<string, any>[]): Omit<Article, 'i
         if (explicitUnit) {
             bomItem._hasExplicitUnit = true;
         }
-        if (cutParsed.lengthMm !== undefined) {
+        if (cutParsed.lengthMm !== undefined && cutParsed.lengthMm <= CUT_LENGTH_MAX_THRESHOLD_MM) {
             bomItem.lunghezzaTaglioMm = cutParsed.lengthMm;
         }
         if (mergedNote) {
