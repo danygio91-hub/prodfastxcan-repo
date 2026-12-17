@@ -16,6 +16,7 @@ import PurchaseOrderDrawer from '@/components/admin/PurchaseOrderDrawer';
 import { useMasterData } from '@/contexts/MasterDataProvider';
 
 import {
+  type InventoryRecord,
   type MaterialWithdrawal,
   type RawMaterial,
   type RawMaterialType,
@@ -29,6 +30,7 @@ import {
   saveRawMaterial,
   deleteRawMaterial,
   getMaterialWithdrawalsForMaterial,
+  getMaterialInventoryChecks,
   getScrapsForMaterial,
   searchMaterialsAndGetStatus,
   type MaterialStatus,
@@ -330,6 +332,7 @@ export default function RawMaterialManagementClientPage({
   const [isReturnDialogOpen, setIsReturnDialogOpen] = useState(false);
   const [selectedMaterial, setSelectedMaterial] = useState<RawMaterial | null>(null);
   const [historyWithdrawals, setHistoryWithdrawals] = useState<MaterialWithdrawal[]>([]);
+  const [historyInventoryRecords, setHistoryInventoryRecords] = useState<InventoryRecord[]>([]);
   const [isHistoryLoading, setIsHistoryLoading] = useState(false);
   const [showCancelledHistory, setShowCancelledHistory] = useState(false);
   const [importReport, setImportReport] = useState<RawMaterialsValidationReport | null>(null);
@@ -523,12 +526,17 @@ export default function RawMaterialManagementClientPage({
   const handleOpenHistoryDialog = async (material: RawMaterial) => {
     setSelectedMaterial(material);
     setHistoryWithdrawals([]);
+    setHistoryInventoryRecords([]);
     setShowCancelledHistory(false);
     setIsHistoryDialogOpen(true);
     setIsHistoryLoading(true);
     try {
-      const withdrawals = await getMaterialWithdrawalsForMaterial(material.id);
+      const [withdrawals, invChecks] = await Promise.all([
+        getMaterialWithdrawalsForMaterial(material.id),
+        getMaterialInventoryChecks(material.id),
+      ]);
       setHistoryWithdrawals(withdrawals);
+      setHistoryInventoryRecords(invChecks);
     } catch (error) {
       toast({ variant: 'destructive', title: 'Errore storico' });
     } finally {
@@ -541,6 +549,7 @@ export default function RawMaterialManagementClientPage({
     return buildMaterialHistoryMovements({
       batches: selectedMaterial.batches,
       withdrawals: historyWithdrawals,
+      inventoryRecords: historyInventoryRecords,
       unitOfMeasure: selectedMaterial.unitOfMeasure,
       materialType: selectedMaterial.type,
       conversionFactor: selectedMaterial.conversionFactor,
@@ -548,7 +557,7 @@ export default function RawMaterialManagementClientPage({
       globalSettings: effectiveGlobalSettings,
       includeCancelled: showCancelledHistory,
     });
-  }, [selectedMaterial, isHistoryDialogOpen, historyWithdrawals, effectiveGlobalSettings, showCancelledHistory]);
+  }, [selectedMaterial, isHistoryDialogOpen, historyWithdrawals, historyInventoryRecords, effectiveGlobalSettings, showCancelledHistory]);
 
   const handleOpenCommitmentDetails = async (code: string, uom?: string) => {
     setActiveMaterialForDetails(code);
@@ -1006,17 +1015,20 @@ export default function RawMaterialManagementClientPage({
                 ) : materialHistorySummary && materialHistorySummary.movements.length > 0 ? (
                   materialHistorySummary.movements.map((mov) => {
                     const parsedDate = parseRobustDate(mov.dateIso);
+                    const isCheck = mov.kind === 'INVENTORY_CHECK';
                     const isPositive = mov.signedQuantity >= 0;
                     const badgeClass =
-                      mov.kind === 'RIENTRO'
-                        ? 'bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-950 dark:text-amber-300'
-                        : mov.kind === 'RETTIFICA_INVENTARIO_POS' || mov.kind === 'RETTIFICA_INVENTARIO_NEG'
-                          ? 'bg-indigo-100 text-indigo-800 border-indigo-300 dark:bg-indigo-950 dark:text-indigo-300'
-                          : mov.kind === 'AGGIUSTAMENTO_POS' || mov.kind === 'AGGIUSTAMENTO_NEG'
-                            ? 'bg-sky-100 text-sky-800 border-sky-300 dark:bg-sky-950 dark:text-sky-300'
-                            : '';
+                      isCheck
+                        ? 'bg-cyan-100 text-cyan-800 border-cyan-300 dark:bg-cyan-950 dark:text-cyan-300'
+                        : mov.kind === 'RIENTRO'
+                          ? 'bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-950 dark:text-amber-300'
+                          : mov.kind === 'RETTIFICA_INVENTARIO_POS' || mov.kind === 'RETTIFICA_INVENTARIO_NEG'
+                            ? 'bg-indigo-100 text-indigo-800 border-indigo-300 dark:bg-indigo-950 dark:text-indigo-300'
+                            : mov.kind === 'AGGIUSTAMENTO_POS' || mov.kind === 'AGGIUSTAMENTO_NEG'
+                              ? 'bg-sky-100 text-sky-800 border-sky-300 dark:bg-sky-950 dark:text-sky-300'
+                              : '';
                     return (
-                      <TableRow key={`${mov.sourceType}-${mov.id}`} className={cn(mov.isCancelled && "opacity-50 line-through")}>
+                      <TableRow key={`${mov.sourceType}-${mov.id}`} className={cn(mov.isCancelled && "opacity-50 line-through", isCheck && "bg-cyan-500/5")}>
                         <TableCell className="text-xs whitespace-nowrap">
                           {parsedDate ? format(parsedDate, 'dd/MM/yy HH:mm') : 'N/D'}
                         </TableCell>
@@ -1029,14 +1041,17 @@ export default function RawMaterialManagementClientPage({
                             >
                               {mov.badgeLabel}
                             </Badge>
+                            {isCheck && (
+                              <Badge variant="outline" className="text-[10px] border-cyan-400/50 text-cyan-700 dark:text-cyan-300">Allineato</Badge>
+                            )}
                             {mov.isCancelled && (
                               <Badge variant="outline" className="text-[10px]">Stornato</Badge>
                             )}
                           </div>
                         </TableCell>
                         <TableCell className="text-xs truncate max-w-sm" title={mov.description}>{mov.description}</TableCell>
-                        <TableCell className={cn("text-right font-mono font-semibold whitespace-nowrap", isPositive ? 'text-green-600' : 'text-destructive')}>
-                          {isPositive ? '+' : ''}{formatDisplayStock(mov.signedQuantity, mov.unit.toLowerCase())} {mov.unit}
+                        <TableCell className={cn("text-right font-mono font-semibold whitespace-nowrap", isCheck ? 'text-cyan-700 dark:text-cyan-300' : isPositive ? 'text-green-600' : 'text-destructive')}>
+                          {!isCheck && isPositive ? '+' : ''}{formatDisplayStock(mov.signedQuantity, mov.unit.toLowerCase())} {mov.unit}
                         </TableCell>
                       </TableRow>
                     );

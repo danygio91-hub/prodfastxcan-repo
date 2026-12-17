@@ -753,6 +753,20 @@ export async function getMaterialWithdrawalsForMaterial(
     return withdrawals;
 }
 
+export async function getMaterialInventoryChecks(
+    materialId: string
+): Promise<InventoryRecord[]> {
+    await ensureAdmin();
+    const snap = await adminDb
+        .collection("inventoryRecords")
+        .where("materialId", "==", materialId)
+        .get();
+    const records = snap.docs
+        .map(doc => ({ id: doc.id, ...convertTimestampsToDates(doc.data()) }) as InventoryRecord)
+        .filter(r => r.status === 'approved');
+    return JSON.parse(JSON.stringify(records));
+}
+
 export type MaterialStatus = { id: string; code: string; description: string; stock: number; impegnato: number; disponibile: number; ordinato: number; unitOfMeasure: string; };
 
 export type MaterialLiveMetrics = {

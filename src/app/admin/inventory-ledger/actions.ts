@@ -8,6 +8,8 @@ import { hydrateMaterialWithWithdrawals, stripDerivedBatchFields } from '@/lib/s
 import { recalculateMaterialStock } from '@/lib/stock-sync';
 import { bumpMrpSyncVersion } from '@/lib/mrp-sync';
 import { getGlobalSettings } from '@/lib/settings-actions';
+import { parseRobustDate } from '@/lib/utils';
+import { toFirestoreTimestampOrNull } from '@/lib/firestore-timestamp-server-utils';
 import {
   applyPackagingUpdateToLotBatches,
   computeInventoryMetrics,
@@ -498,6 +500,15 @@ export async function approveLedgerInventoryRecord(
         throw new Error('Materia prima associata non trovata.');
       }
 
+      const rawDetectionDate =
+        (record as any).timestamp ??
+        (record as any).countedAt ??
+        record.recordedAt;
+      const detectionDate = parseRobustDate(rawDetectionDate) ?? new Date();
+      const detectionTimestamp =
+        toFirestoreTimestampOrNull(rawDetectionDate) ??
+        admin.firestore.Timestamp.fromDate(detectionDate);
+
       // 2. SSoT LIVE HYDRATION & DELTA CALCULATION
       const rawMaterial = { ...(materialDoc.data() as RawMaterial), id: materialDoc.id };
       const withdrawals: MaterialWithdrawal[] = withdrawalsSnap.docs.map((d) => ({
@@ -660,7 +671,7 @@ export async function approveLedgerInventoryRecord(
         const newBatch: RawMaterialBatch = {
           id: newBatchId,
           inventoryRecordId: record.id,
-          date: new Date().toISOString(),
+          date: detectionDate.toISOString(),
           ddt: 'RETTIFICA-INV',
           type: 'RETTIFICA_INVENTARIO',
           isReturn: true,
@@ -725,7 +736,7 @@ export async function approveLedgerInventoryRecord(
           status: 'completed',
           operatorId: adminUid,
           operatorName: 'Rettifica Inventario SSoT',
-          withdrawalDate: admin.firestore.Timestamp.now(),
+          withdrawalDate: detectionTimestamp,
           jobIds: [],
           jobOrderPFs: [],
           notes: `Rettifica Inventario SSoT: da ${theoreticalUnitsLive} a ${countedUnits} ${uom.toUpperCase()}`,

@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { buildMaterialHistoryMovements } from './material-history-utils';
-import type { MaterialWithdrawal, RawMaterialBatch } from '@/types';
+import type { InventoryRecord, MaterialWithdrawal, RawMaterialBatch } from '@/types';
 
 describe('FASE 145-B: material-history-utils', () => {
   const sampleBatches: RawMaterialBatch[] = [
@@ -203,6 +203,138 @@ describe('FASE 145-B: material-history-utils', () => {
     expect(legacyRes.totalWithdrawn).toBe(14);
     expect(legacyRes.balance).toBe(-4);
     expect(legacyRes.hasFifoDeficit).toBe(true);
+  });
+
+  it('classifica un vecchio batch con ddt: "INVENTARIO" (senza marcatori SSoT) come Carico e non Rettifica Inventario (+)', () => {
+    const legacyInitialBatch: RawMaterialBatch = {
+      id: 'batch-1766000000',
+      lotto: 'L-2025-OLD',
+      date: '2025-12-18T08:00:00.000Z',
+      ddt: 'INVENTARIO',
+      netQuantity: 25,
+      grossWeight: 25,
+      tareWeight: 0,
+      type: 'CARICO',
+      isReturn: false,
+    };
+
+    const res = buildMaterialHistoryMovements({
+      batches: [legacyInitialBatch],
+      withdrawals: [],
+      unitOfMeasure: 'kg',
+    });
+
+    expect(res.movements).toHaveLength(1);
+    expect(res.movements[0].kind).toBe('CARICO');
+    expect(res.movements[0].badgeLabel).toBe('Carico');
+    expect(res.movements[0].description).toContain('DDT: INVENTARIO');
+    expect(res.movements[0].canDelete).toBe(true);
+  });
+
+  it('genera la riga punto fermo Verifica Inventario per record approvati Delta = 0 senza alterare Carico/Scarico/Saldo, e non duplica i Delta != 0', () => {
+    const batches: RawMaterialBatch[] = [
+      {
+        id: 'b-init',
+        lotto: 'L-CHK',
+        date: '2026-10-01T08:00:00.000Z',
+        ddt: 'DDT-1',
+        netQuantity: 10,
+        grossWeight: 10,
+        tareWeight: 0,
+      },
+      {
+        id: 'batch-inv-ssot-rec-pos',
+        inventoryRecordId: 'rec-pos',
+        type: 'RETTIFICA_INVENTARIO',
+        lotto: 'L-CHK',
+        date: '2026-10-20T09:00:00.000Z',
+        ddt: 'RETTIFICA-INV',
+        netQuantity: 2,
+        grossWeight: 2,
+        tareWeight: 0,
+      },
+    ];
+    const withdrawals: MaterialWithdrawal[] = [
+      {
+        id: 'w-1',
+        materialId: 'm1',
+        materialCode: 'C1',
+        lotto: 'L-CHK',
+        consumedUnits: 0.4,
+        consumedWeight: 0.4,
+        operatorId: 'op1',
+        withdrawalDate: '2026-10-05T10:00:00.000Z',
+        jobIds: ['j1'],
+        jobOrderPFs: ['10/PF'],
+      },
+    ];
+
+    const invRecords: Partial<InventoryRecord>[] = [
+      {
+        id: 'rec-zero',
+        materialId: 'm1',
+        lotto: 'L-CHK',
+        status: 'approved',
+        ledgerActionType: 'NONE',
+        deltaApplied: 0,
+        countedUnits: 9.6,
+        recordedAt: '2026-10-12T14:30:00.000Z',
+        approvedAt: '2026-10-13T08:00:00.000Z',
+        operatorName: 'Claudio',
+        sessionName: 'Inventario Ottobre 2026',
+      },
+      {
+        id: 'rec-pos',
+        materialId: 'm1',
+        lotto: 'L-CHK',
+        status: 'approved',
+        ledgerActionType: 'ADD_BATCH',
+        deltaApplied: 2,
+        countedUnits: 11.6,
+        recordedAt: '2026-10-20T09:00:00.000Z',
+        operatorName: 'Claudio',
+      },
+      {
+        id: 'rec-pending-ignored',
+        materialId: 'm1',
+        lotto: 'L-CHK',
+        status: 'pending',
+        ledgerActionType: 'NONE',
+        deltaApplied: 0,
+        countedUnits: 9.6,
+        recordedAt: '2026-10-22T09:00:00.000Z',
+      },
+    ];
+
+    const res = buildMaterialHistoryMovements({
+      batches,
+      withdrawals,
+      inventoryRecords: invRecords,
+      unitOfMeasure: 'kg',
+    });
+
+    // 4 righe: Rettifica(+), Verifica Inventario (in mezzo cronologicamente!), Scarico, Carico
+    expect(res.movements.map((m) => m.id)).toEqual([
+      'batch-inv-ssot-rec-pos',
+      'rec-zero',
+      'w-1',
+      'b-init',
+    ]);
+
+    const checkRow = res.movements[1];
+    expect(checkRow.kind).toBe('INVENTORY_CHECK');
+    expect(checkRow.badgeLabel).toBe('Verifica Inventario');
+    expect(checkRow.signedQuantity).toBe(0);
+    expect(checkRow.canDelete).toBe(false);
+    expect(checkRow.dateIso).toBe('2026-10-12T14:30:00.000Z');
+    expect(checkRow.description).toContain('9.60 KG');
+    expect(checkRow.description).toContain('Claudio');
+    expect(checkRow.description).toContain('Inventario Ottobre 2026');
+
+    // Totali invariati (Verifica Inventario = 0)
+    expect(res.totalLoaded).toBe(12);
+    expect(res.totalWithdrawn).toBe(0.4);
+    expect(res.balance).toBe(11.6);
   });
 });
 

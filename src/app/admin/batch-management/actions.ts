@@ -3,7 +3,7 @@
 
 import { adminDb } from '@/lib/firebase-admin';
 import * as admin from 'firebase-admin';
-import type { RawMaterial, RawMaterialBatch, MaterialWithdrawal } from '@/types';
+import type { InventoryRecord, RawMaterial, RawMaterialBatch, MaterialWithdrawal } from '@/types';
 import { hydrateMaterialWithWithdrawals, stripDerivedBatchFields } from '@/lib/stock-logic';
 import { ensureAdmin, requireAuthenticatedOperator } from '@/lib/server-auth';
 import { getGlobalSettings } from '@/lib/settings-actions';
@@ -292,6 +292,7 @@ function convertTimestampsToDates(obj: any): any {
 export type MaterialHistoryPayload = {
   batches: RawMaterialBatch[];
   withdrawals: MaterialWithdrawal[];
+  inventoryRecords: InventoryRecord[];
   unitOfMeasure: string;
   materialType?: string;
   conversionFactor?: number | null;
@@ -300,7 +301,7 @@ export type MaterialHistoryPayload = {
 };
 
 /**
- * Carica in modo mirato i soli dati del singolo materiale (1 doc rawMaterials + suoi materialWithdrawals)
+ * Carica in modo mirato i soli dati del singolo materiale (1 doc rawMaterials + suoi materialWithdrawals + inventoryRecords approvati)
  * evitando la doppia chiamata a getAllGroupedBatches all'apertura dello Storico Lotto.
  */
 export async function getMaterialHistoryData(
@@ -308,9 +309,10 @@ export async function getMaterialHistoryData(
   lotto?: string | null
 ): Promise<MaterialHistoryPayload | null> {
   await requireAuthenticatedOperator();
-  const [matDoc, withdrawalsSnap, globalSettings] = await Promise.all([
+  const [matDoc, withdrawalsSnap, invSnap, globalSettings] = await Promise.all([
     adminDb.collection('rawMaterials').doc(materialId).get(),
     adminDb.collection('materialWithdrawals').where('materialId', '==', materialId).get(),
+    adminDb.collection('inventoryRecords').where('materialId', '==', materialId).get(),
     getGlobalSettings(),
   ]);
 
@@ -319,16 +321,21 @@ export async function getMaterialHistoryData(
   let withdrawals = withdrawalsSnap.docs.map(
     (doc) => ({ id: doc.id, ...convertTimestampsToDates(doc.data()) }) as MaterialWithdrawal
   );
+  let inventoryRecords = invSnap.docs
+    .map((doc) => ({ id: doc.id, ...convertTimestampsToDates(doc.data()) }) as InventoryRecord)
+    .filter((r) => r.status === 'approved');
 
   if (lotto) {
     const target = normBatchLot(lotto);
     withdrawals = withdrawals.filter((w) => normBatchLot(w.lotto) === target);
+    inventoryRecords = inventoryRecords.filter((r) => normBatchLot(r.lotto) === target);
   }
 
   return JSON.parse(
     JSON.stringify({
       batches: stripDerivedBatchFields(mat.batches || []),
       withdrawals,
+      inventoryRecords,
       unitOfMeasure: mat.unitOfMeasure,
       materialType: mat.type,
       conversionFactor: mat.conversionFactor ?? null,

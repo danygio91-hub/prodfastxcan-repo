@@ -1,4 +1,4 @@
-import type { MaterialWithdrawal, RawMaterialBatch } from '@/types';
+import type { InventoryRecord, MaterialWithdrawal, RawMaterialBatch } from '@/types';
 import type { GlobalSettings } from './settings-types';
 import {
   isInventoryManagedBatch,
@@ -6,7 +6,7 @@ import {
   normBatchLot,
 } from './batch-mutation-guards';
 import { resolveStrictWeightFactor } from './stock-logic';
-import { parseRobustDate } from './utils';
+import { formatDisplayStock, parseRobustDate } from './utils';
 
 export type MaterialHistoryMovementKind =
   | 'CARICO'
@@ -15,11 +15,12 @@ export type MaterialHistoryMovementKind =
   | 'RETTIFICA_INVENTARIO_NEG'
   | 'AGGIUSTAMENTO_POS'
   | 'AGGIUSTAMENTO_NEG'
-  | 'SCARICO';
+  | 'SCARICO'
+  | 'INVENTORY_CHECK';
 
 export interface MaterialHistoryMovement {
   id: string;
-  sourceType: 'batch' | 'withdrawal';
+  sourceType: 'batch' | 'withdrawal' | 'inventory_check';
   kind: MaterialHistoryMovementKind;
   badgeLabel: string;
   dateIso: string;
@@ -124,6 +125,9 @@ function toSafeDateInfo(rawDate: unknown): { dateIso: string; dateMs: number } {
 export function buildMaterialHistoryMovements(params: {
   batches?: RawMaterialBatch[] | null;
   withdrawals?: MaterialWithdrawal[] | null;
+  inventoryRecords?: Array<
+    Partial<InventoryRecord> & { timestamp?: any; countedAt?: any; delta?: number }
+  > | null;
   unitOfMeasure?: string;
   materialType?: string;
   conversionFactor?: number | null;
@@ -278,6 +282,52 @@ export function buildMaterialHistoryMovements(params: {
         canDelete: !isCancelled && !isInv,
       });
     }
+  }
+
+  const safeInventoryRecords = (
+    Array.isArray(params.inventoryRecords) ? params.inventoryRecords : []
+  ).filter((r) => (targetLotNorm ? normBatchLot(r?.lotto) === targetLotNorm : true));
+
+  for (const r of safeInventoryRecords) {
+    if (!r || r.status !== 'approved') continue;
+
+    // Solo i record approvati con Delta = 0 (NONE) generano la riga punto fermo "Verifica Inventario":
+    // quelli con Delta != 0 sono già rappresentati dal sub-batch o dallo scarico SSoT.
+    const actionType = r.ledgerActionType;
+    const isZeroDelta =
+      actionType === 'NONE' ||
+      (!actionType && Math.abs(Number(r.deltaApplied ?? (r as any).delta ?? 0)) <= 0.0001);
+    if (!isZeroDelta) continue;
+
+    const rawCheckDate =
+      (r as any).timestamp ??
+      (r as any).countedAt ??
+      r.recordedAt ??
+      r.approvedAt ??
+      (r as any).updatedAt;
+    const { dateIso, dateMs } = toSafeDateInfo(rawCheckDate);
+    const lottoLabel = String(r.lotto || '').trim() || 'SENZA_LOTTO';
+    const countedVal = Number(r.countedUnits ?? r.inputQuantity ?? 0);
+    const countedText = formatDisplayStock(countedVal, baseUom);
+    const sessionPart = r.sessionName ? ` (${r.sessionName})` : '';
+    const opPart = r.operatorName ? ` • Op: ${r.operatorName}` : '';
+
+    allMovements.push({
+      id: String(r.id || `inv-check-${lottoLabel}-${dateMs}`),
+      sourceType: 'inventory_check',
+      kind: 'INVENTORY_CHECK',
+      badgeLabel: 'Verifica Inventario',
+      dateIso,
+      dateMs,
+      lotto: lottoLabel,
+      description: `Verifica fisica allineata a ${countedText} ${baseUomUpper}${sessionPart}${opPart}`,
+      signedQuantity: 0,
+      signedBaseUnits: 0,
+      unit: baseUomUpper,
+      isCancelled: false,
+      isInventoryManaged: true,
+      canDelete: false,
+    });
   }
 
   allMovements.sort((a, b) => b.dateMs - a.dateMs);

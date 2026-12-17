@@ -121,6 +121,7 @@ export default function BatchManagementClientPage({ initialGroupedBatches }: Bat
     return buildMaterialHistoryMovements({
       batches: historyPayload.batches,
       withdrawals: historyPayload.withdrawals,
+      inventoryRecords: historyPayload.inventoryRecords,
       unitOfMeasure: historyPayload.unitOfMeasure,
       materialType: historyPayload.materialType,
       conversionFactor: historyPayload.conversionFactor,
@@ -555,17 +556,20 @@ export default function BatchManagementClientPage({ initialGroupedBatches }: Bat
                 ) : historySummary && historySummary.movements.length > 0 ? (
                   historySummary.movements.map(mov => {
                     const parsedDate = parseRobustDate(mov.dateIso);
+                    const isCheck = mov.kind === 'INVENTORY_CHECK';
                     const isPositive = mov.signedQuantity >= 0;
                     const badgeClass =
-                      mov.kind === 'RIENTRO'
-                        ? 'bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-950 dark:text-amber-300'
-                        : mov.kind === 'RETTIFICA_INVENTARIO_POS' || mov.kind === 'RETTIFICA_INVENTARIO_NEG'
-                          ? 'bg-indigo-100 text-indigo-800 border-indigo-300 dark:bg-indigo-950 dark:text-indigo-300'
-                          : mov.kind === 'AGGIUSTAMENTO_POS' || mov.kind === 'AGGIUSTAMENTO_NEG'
-                            ? 'bg-sky-100 text-sky-800 border-sky-300 dark:bg-sky-950 dark:text-sky-300'
-                            : '';
+                      isCheck
+                        ? 'bg-cyan-100 text-cyan-800 border-cyan-300 dark:bg-cyan-950 dark:text-cyan-300'
+                        : mov.kind === 'RIENTRO'
+                          ? 'bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-950 dark:text-amber-300'
+                          : mov.kind === 'RETTIFICA_INVENTARIO_POS' || mov.kind === 'RETTIFICA_INVENTARIO_NEG'
+                            ? 'bg-indigo-100 text-indigo-800 border-indigo-300 dark:bg-indigo-950 dark:text-indigo-300'
+                            : mov.kind === 'AGGIUSTAMENTO_POS' || mov.kind === 'AGGIUSTAMENTO_NEG'
+                              ? 'bg-sky-100 text-sky-800 border-sky-300 dark:bg-sky-950 dark:text-sky-300'
+                              : '';
                     return (
-                      <TableRow key={`${mov.sourceType}-${mov.id}`} className={cn(mov.isCancelled && "opacity-50 line-through")}>
+                      <TableRow key={`${mov.sourceType}-${mov.id}`} className={cn(mov.isCancelled && "opacity-50 line-through", isCheck && "bg-cyan-500/5")}>
                         <TableCell className="text-xs whitespace-nowrap">
                           {parsedDate ? format(parsedDate, 'dd/MM/yyyy HH:mm', { locale: it }) : 'N/D'}
                         </TableCell>
@@ -577,14 +581,17 @@ export default function BatchManagementClientPage({ initialGroupedBatches }: Bat
                             >
                               {mov.badgeLabel}
                             </Badge>
+                            {isCheck && (
+                              <Badge variant="outline" className="text-[10px] border-cyan-400/50 text-cyan-700 dark:text-cyan-300">Allineato</Badge>
+                            )}
                             {mov.isCancelled && (
                               <Badge variant="outline" className="text-[10px]">Stornato</Badge>
                             )}
                           </div>
                         </TableCell>
                         <TableCell className="text-xs truncate max-w-xs" title={mov.description}>{mov.description}</TableCell>
-                        <TableCell className={cn("text-right font-mono font-bold whitespace-nowrap", isPositive ? 'text-green-600' : 'text-destructive')}>
-                          {isPositive ? '+' : ''}{formatDisplayStock(mov.signedQuantity, mov.unit.toLowerCase())} {mov.unit}
+                        <TableCell className={cn("text-right font-mono font-bold whitespace-nowrap", isCheck ? 'text-cyan-700 dark:text-cyan-300' : isPositive ? 'text-green-600' : 'text-destructive')}>
+                          {!isCheck && isPositive ? '+' : ''}{formatDisplayStock(mov.signedQuantity, mov.unit.toLowerCase())} {mov.unit}
                         </TableCell>
                         <TableCell className="text-right">
                           {mov.canDelete && (
