@@ -6,6 +6,7 @@ import * as admin from 'firebase-admin';
 import type { RawMaterial, RawMaterialBatch, MaterialWithdrawal } from '@/types';
 import { hydrateMaterialWithWithdrawals } from '@/lib/stock-logic';
 import { ensureAdmin, requireAuthenticatedOperator } from '@/lib/server-auth';
+import { getGlobalSettings } from '@/lib/settings-actions';
 
 export type EnrichedBatch = RawMaterialBatch & {
     materialId: string;
@@ -130,12 +131,13 @@ export async function getAllGroupedBatches(searchTerm?: string): Promise<Grouped
     });
 
     const allGroupedBatches: GroupedBatches[] = [];
+    const globalSettings = await getGlobalSettings();
 
     materials.forEach(rawMaterial => {
         const materialWithdrawals = withdrawalsByMaterial[rawMaterial.id] || [];
         
         // Hydrate the material with live residual quantities (SSoT Logic)
-        const material = hydrateMaterialWithWithdrawals(rawMaterial, materialWithdrawals);
+        const material = hydrateMaterialWithWithdrawals(rawMaterial, materialWithdrawals, globalSettings);
 
         const normLot = (l?: string | null) => (l || 'SENZA_LOTTO').trim().toUpperCase();
 

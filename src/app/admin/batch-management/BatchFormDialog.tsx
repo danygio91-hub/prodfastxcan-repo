@@ -1,18 +1,19 @@
 
 "use client";
 
-import React, { useState, useEffect } from 'react';
-import { useForm, useWatch } from 'react-hook-form';
+import React, { useState, useEffect, useCallback } from 'react';
+import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import * as z from 'zod';
 import { format } from 'date-fns';
 import { useToast } from '@/hooks/use-toast';
+import { useMasterData } from '@/contexts/MasterDataProvider';
+import { convertBatchQuantityStrictly } from '@/lib/batch-mutation-guards';
 
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Form, FormControl, FormField, FormItem, FormLabel, FormMessage } from "@/components/ui/form";
 import { Input } from '@/components/ui/input';
-import { calculateInventoryMovement } from '@/lib/inventory-utils';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Loader2, Save, Weight, PackagePlus, Scale } from 'lucide-react';
 import { type EnrichedBatch, type GroupedBatches } from './actions';
@@ -41,8 +42,10 @@ interface BatchFormDialogProps {
 
 export default function BatchFormDialog({ isOpen, onClose, material, batch }: BatchFormDialogProps) {
   const { toast } = useToast();
+  const { globalSettings } = useMasterData();
   const [isPending, setIsPending] = useState(false);
   const [packagingItems, setPackagingItems] = useState<Packaging[]>([]);
+  const [conversionNotice, setConversionNotice] = useState<string | null>(null);
 
   const form = useForm<BatchFormValues>({
     resolver: zodResolver(batchFormSchema),
@@ -51,28 +54,38 @@ export default function BatchFormDialog({ isOpen, onClose, material, batch }: Ba
     },
   });
 
-  const watchedGross = useWatch({ control: form.control, name: 'grossWeight' });
-  const watchedPackagingId = useWatch({ control: form.control, name: 'packagingId' });
+  // Ricalcola il netto SOLO quando l'utente modifica manualmente Lordo o Tara (mai al montaggio/apertura)
+  const recomputeNetFromGrossAndPackaging = useCallback(
+    (grossVal: number, pkgId: string | undefined) => {
+      if (!material || !Number.isFinite(grossVal) || grossVal < 0) return;
+      const tareWeight =
+        pkgId && pkgId !== 'none'
+          ? packagingItems.find((p) => p.id === pkgId)?.weightKg || 0
+          : 0;
+      const netWeightKg = Math.max(0, grossVal - tareWeight);
 
-  // Reattività: Calcola il netto quando cambia lordo o tara
-  useEffect(() => {
-    if (watchedGross !== undefined && material) {
-        const tareWeight = packagingItems.find(p => p.id === watchedPackagingId)?.weightKg || 0;
-        const netWeightKg = Math.max(0, watchedGross - tareWeight);
-        
-        // Use the centralized logic to determine Net Quantity in Base UOM from Net Weight in KG
-        // We pass the netWeightKg as the quantity and 'kg' as the inputUom
-        const { unitsToChange: calculatedNet } = calculateInventoryMovement(
-            { ...material, unitOfMeasure: material.unitOfMeasure } as any,
-            { defaultUnit: material.unitOfMeasure, hasConversion: true },
-            netWeightKg,
-            'kg',
-            true // isAddition
-        );
+      const convRes = convertBatchQuantityStrictly({
+        material: {
+          id: material.materialId,
+          code: material.materialCode,
+          unitOfMeasure: material.unitOfMeasure as any,
+          conversionFactor: material.conversionFactor,
+          rapportoKgMt: material.rapportoKgMt,
+        },
+        globalSettings,
+        quantity: netWeightKg,
+        inputUom: 'kg',
+      });
 
-        form.setValue('netQuantity', Number(calculatedNet.toFixed(3)));
-    }
-  }, [watchedGross, watchedPackagingId, packagingItems, form, material]);
+      if (convRes.ok) {
+        setConversionNotice(null);
+        form.setValue('netQuantity', convRes.unitsInBaseUom);
+      } else {
+        setConversionNotice(convRes.error);
+      }
+    },
+    [material, packagingItems, globalSettings, form]
+  );
 
   useEffect(() => {
     if (isOpen) {
@@ -82,16 +95,29 @@ export default function BatchFormDialog({ isOpen, onClose, material, batch }: Ba
 
   useEffect(() => {
     if (material && isOpen) {
+      setConversionNotice(null);
       if (batch) {
+        const parsedDate = new Date(batch.date);
+        const safeDateStr = !Number.isNaN(parsedDate.getTime())
+          ? format(parsedDate, 'yyyy-MM-dd')
+          : format(new Date(), 'yyyy-MM-dd');
         form.reset({
           materialId: material.materialId,
           batchId: batch.id,
           lotto: batch.lotto || '',
-          date: format(new Date(batch.date), 'yyyy-MM-dd'),
+          date: safeDateStr,
           ddt: batch.ddt,
-          grossWeight: batch.grossWeight || batch.netQuantity, // Fallback se manca lordo
+          grossWeight:
+            batch.grossWeight !== undefined && batch.grossWeight !== null
+              ? batch.grossWeight
+              : material.unitOfMeasure === 'kg'
+                ? batch.netQuantity
+                : 0,
           netQuantity: batch.netQuantity,
-          packagingId: batch.packagingId || 'none'
+          packagingId:
+            batch.packagingId && batch.packagingId !== 'none'
+              ? batch.packagingId
+              : 'none',
         });
       } else {
         form.reset({
@@ -112,15 +138,16 @@ export default function BatchFormDialog({ isOpen, onClose, material, batch }: Ba
     setIsPending(true);
     const formData = new FormData();
     
-    // Add all values from form
     Object.entries(values).forEach(([key, value]) => {
+      if (key === 'packagingId') return;
       if (value !== undefined && value !== null) formData.append(key, String(value));
     });
 
-    // Add traceability extra info
-    const pkg = packagingItems.find(p => p.id === values.packagingId);
+    const isNonePkg = !values.packagingId || values.packagingId === 'none';
+    const pkg = !isNonePkg ? packagingItems.find(p => p.id === values.packagingId) : undefined;
+    formData.append('packagingId', pkg ? pkg.id : '');
     formData.append('tareWeight', String(pkg?.weightKg || 0));
-    formData.append('tareName', pkg?.name || 'Nessuna Tara');
+    formData.append('tareName', pkg?.name || '');
 
     const result = batch
       ? await updateBatchInRawMaterial(formData)
@@ -148,7 +175,7 @@ export default function BatchFormDialog({ isOpen, onClose, material, batch }: Ba
           </DialogDescription>
           {batch && (
             <p className="text-[11px] text-muted-foreground bg-blue-50/60 dark:bg-blue-950/20 p-2.5 rounded-md border border-blue-200 dark:border-blue-900 mt-2">
-              ℹ️ <strong>Safe Mode Ledger:</strong> Se su questo lotto sono già stati registrati prelievi (es. invio a terzista), il salvataggio registrerà la nuova pesata come rientro/ricarico, preservando il carico originario nello storico.
+              ℹ️ <strong>Modifica SSoT in-place:</strong> aggiorna tara, imballo, DDT o correggi peso/quantità senza duplicare lo stock. Non è consentito rinominare un lotto o ridurlo sotto le quantità già scaricate.
             </p>
           )}
         </DialogHeader>
@@ -172,7 +199,16 @@ export default function BatchFormDialog({ isOpen, onClose, material, batch }: Ba
                     render={({ field }) => (
                         <FormItem>
                             <FormLabel>Tara Predefinita (Imballo)</FormLabel>
-                            <Select onValueChange={field.onChange} value={field.value}>
+                            <Select
+                              onValueChange={(val) => {
+                                field.onChange(val);
+                                const currentGross = Number(form.getValues('grossWeight'));
+                                if (Number.isFinite(currentGross) && currentGross > 0) {
+                                  recomputeNetFromGrossAndPackaging(currentGross, val);
+                                }
+                              }}
+                              value={field.value}
+                            >
                                 <FormControl>
                                     <SelectTrigger>
                                         <SelectValue placeholder="Seleziona una tara" />
@@ -196,7 +232,23 @@ export default function BatchFormDialog({ isOpen, onClose, material, batch }: Ba
                     <FormField control={form.control} name="grossWeight" render={({ field }) => (
                         <FormItem>
                             <FormLabel>Peso Lordo (KG)</FormLabel>
-                            <FormControl><Input type="number" step="any" {...field} /></FormControl>
+                            <FormControl>
+                              <Input
+                                type="number"
+                                step="any"
+                                {...field}
+                                onChange={(e) => {
+                                  field.onChange(e);
+                                  const raw = e.target.value;
+                                  if (raw !== '') {
+                                    const num = Number(raw);
+                                    if (Number.isFinite(num) && num >= 0) {
+                                      recomputeNetFromGrossAndPackaging(num, form.getValues('packagingId'));
+                                    }
+                                  }
+                                }}
+                              />
+                            </FormControl>
                             <FormMessage />
                         </FormItem>
                     )} />
@@ -212,8 +264,13 @@ export default function BatchFormDialog({ isOpen, onClose, material, batch }: Ba
                     )} />
                 </div>
                 <p className="text-[10px] text-muted-foreground italic text-center">
-                    Il campo Netto viene calcolato automaticamente sottraendo la tara dal peso lordo.
+                    Modificando Peso Lordo o Tara, il campo Netto viene ricalcolato automaticamente se la conversione è configurata.
                 </p>
+                {conversionNotice && (
+                  <p className="text-[11px] text-amber-600 dark:text-amber-400 bg-amber-500/10 border border-amber-500/30 rounded p-2 text-center">
+                    {conversionNotice} Inserisci manualmente il Netto in {material.unitOfMeasure.toUpperCase()}.
+                  </p>
+                )}
             </div>
             
             <DialogFooter>

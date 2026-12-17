@@ -241,13 +241,15 @@ function ReturnMaterialDialog({ isOpen, onOpenChange, material, onConfirm }: { i
           
           <div className="space-y-2">
             <Label>Seleziona Lotto da Rimpinguare</Label>
-            <Select name="batchId" required>
+            <Select name="lotto" required>
               <SelectTrigger>
                 <SelectValue placeholder={isLoadingLots ? "Caricamento lotti..." : "Scegli lotto..."} />
               </SelectTrigger>
               <SelectContent>
                 {lots.map(l => (
-                  <SelectItem key={l.lotto} value={l.lotto}>{l.lottoLabel} (Disp: {l.available.toFixed(2)})</SelectItem>
+                  <SelectItem key={l.lotto} value={l.lotto}>
+                    {l.lottoLabel} (Residuo: {formatDisplayStock(l.available, material?.unitOfMeasure || 'n')} {(material?.unitOfMeasure || '').toUpperCase()})
+                  </SelectItem>
                 ))}
               </SelectContent>
             </Select>
@@ -525,8 +527,28 @@ export default function RawMaterialManagementClientPage({
     try {
       const withdrawals = await getMaterialWithdrawalsForMaterial(material.id);
       const combined: Movement[] = [
-        ...(material.batches || []).map((b): Movement => ({ type: 'Carico', date: b.date, description: b.inventoryRecordId ? `Inventario` : `Carico - Lotto: ${b.lotto || 'N/D'}`, quantity: b.netQuantity, unit: material.unitOfMeasure.toUpperCase(), id: b.id })),
-        ...withdrawals.map((w): Movement => ({ type: 'Scarico', date: w.withdrawalDate.toISOString(), description: w.jobOrderPFs?.join(', ') || 'Scarico', quantity: -(w.consumedUnits || w.consumedWeight || 0), unit: w.consumedUnits ? material.unitOfMeasure.toUpperCase() : 'KG', id: w.id }))
+        ...(material.batches || []).map((b): Movement => ({
+          type: 'Carico',
+          date: b.date,
+          description: b.inventoryRecordId ? `Inventario - Lotto: ${b.lotto || 'N/D'}` : `${b.isReturn ? 'Rientro' : 'Carico'} - Lotto: ${b.lotto || 'N/D'}`,
+          quantity: b.netQuantity,
+          unit: material.unitOfMeasure.toUpperCase(),
+          id: b.id,
+        })),
+        ...withdrawals
+          .filter((w) => w.status !== 'cancelled')
+          .map((w): Movement => {
+            const parsedDate = parseRobustDate(w.withdrawalDate);
+            const isoDate = parsedDate ? parsedDate.toISOString() : new Date().toISOString();
+            return {
+              type: 'Scarico',
+              date: isoDate,
+              description: w.jobOrderPFs?.length ? w.jobOrderPFs.join(', ') : (w.notes || 'Scarico'),
+              quantity: -(w.consumedUnits || w.consumedWeight || 0),
+              unit: w.consumedUnits ? material.unitOfMeasure.toUpperCase() : 'KG',
+              id: w.id,
+            };
+          }),
       ];
       setMaterialMovements(combined.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime()));
     } catch (error) { toast({ variant: 'destructive', title: 'Errore storico' }); }

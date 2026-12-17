@@ -3,13 +3,16 @@
 import { revalidatePath } from 'next/cache';
 import { adminDb } from '@/lib/firebase-admin';
 import * as admin from 'firebase-admin';
-import { hydrateMaterialWithWithdrawals, stripDerivedBatchFields } from '@/lib/stock-logic';
+import {
+    hydrateMaterialWithWithdrawals,
+    resolveStrictWeightFactor,
+    stripDerivedBatchFields,
+} from '@/lib/stock-logic';
 import type {
     RawMaterial,
     RawMaterialBatch,
     RawMaterialType,
     MaterialWithdrawal,
-    Department,
     Article,
     ScrapRecord,
     JobOrder,
@@ -20,12 +23,25 @@ import type {
 import { ensureAdmin, requireAuthenticatedOperator } from '@/lib/server-auth';
 import { getGlobalSettings } from '@/lib/settings-actions';
 import { findMaterialTypeConfig } from '@/lib/settings-types';
-import { calculateBOMRequirement, calculateInventoryMovement } from '@/lib/inventory-utils';
+import { calculateBOMRequirement } from '@/lib/inventory-utils';
 import { recalculateMaterialStock } from '@/lib/stock-sync';
 import { fetchInChunks } from '@/lib/firestore-utils';
 import { getDerivedJobStatus } from '@/lib/job-status';
 import { bumpMrpSyncVersion } from '@/lib/mrp-sync';
 import { resolvePurchaseOrderDate, resolvePurchaseOrderYear } from '@/lib/purchase-order-utils';
+import { parseRobustDate } from '@/lib/utils';
+import {
+    applySubBatchUpdateWithGuards,
+    buildAggregatedReturnBatchOptions,
+    buildAppendOnlyReturnBatch,
+    convertBatchQuantityStrictly,
+    normBatchLot,
+    normalizeBatchPackagingFields,
+    parseStrictFiniteNumber,
+    validateDeleteBatchGuard,
+    validateDeleteWithdrawalGuard,
+    validateRawMaterialDeletionReferences,
+} from '@/lib/batch-mutation-guards';
 import {
     validateRawMaterialsImportData,
     type RawMaterialsValidationReport,
@@ -116,7 +132,14 @@ export async function bulkUpdateRawMaterials(items: any[], uid: string): Promise
                     if (uomChanged || ratioChanged || entry.needsStockRecalc) {
                         recalcIds.add(existing.id);
                     }
-                    batch.set(materialsCol.doc(existing.id), cleanData, { merge: true });
+                    batch.set(
+                        materialsCol.doc(existing.id),
+                        {
+                            ...cleanData,
+                            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                        },
+                        { merge: true }
+                    );
                 } else {
                     const newRef = materialsCol.doc();
                     batch.set(newRef, {
@@ -125,6 +148,8 @@ export async function bulkUpdateRawMaterials(items: any[], uid: string): Promise
                         currentStockUnits: 0,
                         currentWeightKg: 0,
                         batches: [],
+                        createdAt: admin.firestore.FieldValue.serverTimestamp(),
+                        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
                     });
                 }
             }
@@ -134,7 +159,7 @@ export async function bulkUpdateRawMaterials(items: any[], uid: string): Promise
 
         // Fix prestazionale critico: ricalcola lo stock ESCLUSIVAMENTE sui materiali esistenti con variazione UOM/fattore
         for (const mid of recalcIds) {
-            await recalculateMaterialStock(mid);
+            await recalculateMaterialStock(mid, undefined, undefined, globalSettings);
         }
 
         await bumpMrpSyncVersion('stock', 'raw-material-management:bulkUpdateRawMaterials');
@@ -157,11 +182,6 @@ function convertTimestampsToDates(obj: any): any {
 }
 
 // Removed local calculateCommitmentQty in favor of centralized calculateBOMRequirement from inventory-utils.ts
-
-export async function getDepartments(): Promise<Department[]> {
-    const snapshot = await adminDb.collection("departments").get();
-    return snapshot.docs.map(d => ({ ...d.data(), id: d.id } as Department));
-}
 
 export async function getRawMaterials(searchTerm?: string, lastCode?: string): Promise<RawMaterial[]> {
     await ensureAdmin();
@@ -275,15 +295,6 @@ export async function saveRawMaterial(formData: FormData): Promise<{ success: bo
                      Math.abs(Number(dataToSave.conversionFactor ?? 0) - Number(existingData.conversionFactor ?? 0)) > 1e-6)
                 );
 
-                transaction.set(
-                    matRef,
-                    {
-                        ...dataToSave,
-                        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-                    },
-                    { merge: true }
-                );
-
                 if (existingData && (uomChanged || factorChanged)) {
                     const withdrawals = withdrawalsSnap.docs.map(d => ({ ...(d.data() as MaterialWithdrawal), id: d.id }));
                     await recalculateMaterialStock(id, transaction, {
@@ -295,7 +306,17 @@ export async function saveRawMaterial(formData: FormData): Promise<{ success: bo
                         } as RawMaterial,
                         withdrawals,
                         globalSettings,
+                        extraUpdates: dataToSave,
                     });
+                } else {
+                    transaction.set(
+                        matRef,
+                        {
+                            ...dataToSave,
+                            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                        },
+                        { merge: true }
+                    );
                 }
             });
         } else {
@@ -324,10 +345,35 @@ export async function saveRawMaterial(formData: FormData): Promise<{ success: bo
 export async function updateBatchInRawMaterial(formData: FormData): Promise<{ success: boolean; message: string; }> {
     await ensureAdmin();
     const rawData = Object.fromEntries(formData.entries());
-    const materialId = rawData.materialId as string;
-    const batchId = rawData.batchId as string;
+    const materialId = String(rawData.materialId || '').trim();
+    const batchId = String(rawData.batchId || '').trim();
+    if (!materialId || !batchId) {
+        return { success: false, message: 'ID materiale o lotto mancante.' };
+    }
+
+    const qtyCheck = parseStrictFiniteNumber(rawData.netQuantity, { fieldName: 'quantità netta', allowZero: true });
+    if (!qtyCheck.ok) return { success: false, message: qtyCheck.error };
+
+    const grossCheck = parseStrictFiniteNumber(
+        rawData.grossWeight === undefined || rawData.grossWeight === '' ? 0 : rawData.grossWeight,
+        { fieldName: 'peso lordo', allowZero: true }
+    );
+    if (!grossCheck.ok) return { success: false, message: grossCheck.error };
+
+    const tareCheck = parseStrictFiniteNumber(
+        rawData.tareWeight === undefined || rawData.tareWeight === '' ? 0 : rawData.tareWeight,
+        { fieldName: 'tara', allowZero: true }
+    );
+    if (!tareCheck.ok) return { success: false, message: tareCheck.error };
+
+    const parsedDate = parseRobustDate(rawData.date as string);
+    if (!parsedDate) {
+        return { success: false, message: 'Data ricezione non valida.' };
+    }
+
     const materialRef = adminDb.collection("rawMaterials").doc(materialId);
     const globalSettings = await getGlobalSettings();
+
     try {
         await adminDb.runTransaction(async (transaction) => {
             const [docSnap, withdrawalsSnap] = await Promise.all([
@@ -337,97 +383,87 @@ export async function updateBatchInRawMaterial(formData: FormData): Promise<{ su
             
             if (!docSnap.exists) throw new Error('Materia prima non trovata.');
             const material = { ...docSnap.data(), id: docSnap.id } as RawMaterial;
-            const withdrawals = withdrawalsSnap.docs.map((d: any) => ({ ...d.data(), id: d.id }));
-            
-            const batches = [...(material.batches || [])];
-            const idx = batches.findIndex(b => b.id === batchId);
-            if (idx === -1) throw new Error('Lotto non trovato.');
-            const old = batches[idx];
-            const newQty = Number(rawData.netQuantity);
-            const newGross = Number(rawData.grossWeight || 0);
-            const newTare = Number(rawData.tareWeight || 0);
-            const tareName = (rawData.tareName as string) || 'N/D';
-            
-            const config = globalSettings.rawMaterialTypes.find(t => t.id === material.type) || {
-                id: material.type,
-                label: material.type,
-                defaultUnit: material.unitOfMeasure,
-                hasConversion: false
-            } as any;
+            const withdrawals = withdrawalsSnap.docs.map((d: any) => ({ ...d.data(), id: d.id } as MaterialWithdrawal));
 
-            const { unitsToChange: finalUnits, weightToChange: finalNetWeightKg } = calculateInventoryMovement(
+            const convRes = convertBatchQuantityStrictly({
                 material,
-                config,
-                newQty,
-                material.unitOfMeasure as any,
-                true
-            );
-            
-            const weightFromGross = (newGross > 0) ? (newGross - newTare) : finalNetWeightKg;
+                globalSettings,
+                quantity: qtyCheck.value,
+                inputUom: material.unitOfMeasure,
+            });
+            if (!convRes.ok) throw new Error(convRes.error);
 
-            const norm = (s?: string | null) => (s || '').trim().toUpperCase();
-            const currentLotNorm = norm(old.lotto);
-            const withdrawalsOnLot = withdrawals.filter((w: any) => w.status !== 'cancelled' && norm(w.lotto) === currentLotNorm);
-            const totalWithdrawnOnLot = withdrawalsOnLot.reduce((sum: number, w: any) => sum + (w.consumedUnits || 0), 0);
+            const finalGrossWeight =
+                grossCheck.value > 0
+                    ? grossCheck.value
+                    : convRes.weightKg > 0 || tareCheck.value > 0
+                        ? convRes.weightKg + tareCheck.value
+                        : 0;
 
-            // FASE 64: Transizione a Ledger Transazionale per Conto Lavoro.
-            // Se ci sono già stati prelievi su questo lotto, NON sovrascrivere netQuantity/grossWeight del carico originario!
-            // Invece, accoda (append) un nuovo record batch (es. isReturn: true / type: 'CARICO_RIENTRO')
-            // in modo che i carichi storici rimangano intatti e la giacenza sia la somma reale dei carichi meno i prelievi.
-            if (totalWithdrawnOnLot > 0.001) {
-                const returnBatch: RawMaterialBatch = {
-                    id: `batch-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
-                    date: new Date(rawData.date as string).toISOString(),
-                    ddt: (rawData.ddt as string) || `RIENTRO-${old.ddt || 'LAV'}`,
-                    lotto: (rawData.lotto as string) || old.lotto,
-                    netQuantity: finalUnits,
-                    grossWeight: newGross > 0 ? newGross : (weightFromGross + newTare),
-                    tareWeight: newTare,
-                    tareName: tareName,
-                    packagingId: (rawData.packagingId as string) || old.packagingId,
-                    isReturn: true,
-                    type: 'CARICO_RIENTRO',
-                    isExhausted: false,
-                };
-                batches.push(returnBatch);
-            } else {
-                // Se nessun prelievo è mai avvenuto, è una normale correzione anagrafica del carico
-                batches[idx] = { 
-                    ...old, 
-                    date: new Date(rawData.date as string).toISOString(), 
-                    ddt: (rawData.ddt as string) || old.ddt, 
-                    lotto: (rawData.lotto as string) || old.lotto, 
-                    netQuantity: finalUnits, 
-                    grossWeight: newGross > 0 ? newGross : (weightFromGross + newTare),
-                    tareWeight: newTare,
-                    tareName: tareName,
-                    packagingId: (rawData.packagingId as string) || old.packagingId
-                };
-            }
+            const updateRes = applySubBatchUpdateWithGuards({
+                batches: material.batches,
+                withdrawals,
+                batchId,
+                lotto: rawData.lotto !== undefined ? String(rawData.lotto) : undefined,
+                dateIso: parsedDate.toISOString(),
+                ddt: String(rawData.ddt || ''),
+                netQuantity: convRes.unitsInBaseUom,
+                grossWeight: finalGrossWeight,
+                packagingId: rawData.packagingId !== undefined ? String(rawData.packagingId) : undefined,
+                tareWeight: tareCheck.value,
+                tareName: rawData.tareName !== undefined ? String(rawData.tareName) : undefined,
+                notes: rawData.notes !== undefined ? String(rawData.notes) : undefined,
+            });
+            if (!updateRes.ok) throw new Error(updateRes.error);
 
-            transaction.update(materialRef, { batches });
-            
-            // SSoT SYNC using prefetched data
+            // Singola scrittura atomica via recalculateMaterialStock (con stripDerivedBatchFields + globalSettings + updatedAt)
             await recalculateMaterialStock(materialId, transaction, {
-                material: { ...material, batches },
-                withdrawals
+                material: { ...material, batches: updateRes.updatedBatches },
+                withdrawals,
+                globalSettings,
             });
         });
         await bumpMrpSyncVersion('stock', 'raw-material-management:updateBatchInRawMaterial');
         revalidatePath('/admin/raw-material-management');
+        revalidatePath('/admin/batch-management');
         return { success: true, message: 'Lotto aggiornato con successo.' };
-    } catch (e) { 
+    } catch (e: any) { 
         console.error("Errore in updateBatchInRawMaterial:", e);
-        return { success: false, message: "Errore durante l'aggiornamento." }; 
+        return { success: false, message: e?.message || "Errore durante l'aggiornamento." }; 
     }
 }
 
 export async function addBatchToRawMaterial(formData: FormData): Promise<{ success: boolean; message: string; }> {
     await ensureAdmin();
     const rawData = Object.fromEntries(formData.entries());
-    const materialId = rawData.materialId as string;
+    const materialId = String(rawData.materialId || '').trim();
+    if (!materialId) {
+        return { success: false, message: 'ID materiale mancante.' };
+    }
+
+    const qtyCheck = parseStrictFiniteNumber(rawData.netQuantity, { fieldName: 'quantità netta', allowZero: false });
+    if (!qtyCheck.ok) return { success: false, message: qtyCheck.error };
+
+    const grossCheck = parseStrictFiniteNumber(
+        rawData.grossWeight === undefined || rawData.grossWeight === '' ? 0 : rawData.grossWeight,
+        { fieldName: 'peso lordo', allowZero: true }
+    );
+    if (!grossCheck.ok) return { success: false, message: grossCheck.error };
+
+    const tareCheck = parseStrictFiniteNumber(
+        rawData.tareWeight === undefined || rawData.tareWeight === '' ? 0 : rawData.tareWeight,
+        { fieldName: 'tara', allowZero: true }
+    );
+    if (!tareCheck.ok) return { success: false, message: tareCheck.error };
+
+    const parsedDate = parseRobustDate(rawData.date as string);
+    if (!parsedDate) {
+        return { success: false, message: 'Data ricezione non valida.' };
+    }
+
     const materialRef = adminDb.collection("rawMaterials").doc(materialId);
     const globalSettings = await getGlobalSettings();
+
     try {
         await adminDb.runTransaction(async (transaction) => {
             const [mSnap, wSnap] = await Promise.all([
@@ -437,65 +473,62 @@ export async function addBatchToRawMaterial(formData: FormData): Promise<{ succe
             if (!mSnap.exists) throw new Error('Materia prima non trovata.');
             const material = { ...mSnap.data(), id: mSnap.id } as RawMaterial;
             const withdrawals = wSnap.docs.map(d => ({ ...d.data(), id: d.id } as MaterialWithdrawal));
-            
-            const netQty = Number(rawData.netQuantity);
-            const grossWeight = Number(rawData.grossWeight || 0);
-            const tareWeight = Number(rawData.tareWeight || 0);
-            const tareName = (rawData.tareName as string) || 'N/D';
-            
-            const config = globalSettings.rawMaterialTypes.find(t => t.id === material.type) || {
-                id: material.type,
-                label: material.type,
-                defaultUnit: material.unitOfMeasure,
-                hasConversion: false
-            } as any;
 
-            const { unitsToChange: finalUnits, weightToChange: finalNetWeightKg } = calculateInventoryMovement(
+            const convRes = convertBatchQuantityStrictly({
                 material,
-                config,
-                netQty,
-                material.unitOfMeasure as any,
-                true
-            );
+                globalSettings,
+                quantity: qtyCheck.value,
+                inputUom: material.unitOfMeasure,
+            });
+            if (!convRes.ok) throw new Error(convRes.error);
 
-            const weightFromGross = (grossWeight > 0) ? (grossWeight - tareWeight) : finalNetWeightKg;
-            const lottoStr = ((rawData.lotto as string) || '').trim();
-            const existingBatches = material.batches || [];
-            const isExistingLot = lottoStr ? existingBatches.some(b => (b.lotto || '').trim().toUpperCase() === lottoStr.toUpperCase()) : false;
-            let updatedBatches = [...existingBatches];
+            const pkgFields = normalizeBatchPackagingFields({
+                packagingId: rawData.packagingId !== undefined ? String(rawData.packagingId) : undefined,
+                tareWeight: tareCheck.value,
+                tareName: rawData.tareName !== undefined ? String(rawData.tareName) : undefined,
+            });
 
-            // FASE 64: Ledger Transazionale (Append-only).
-            // Anche se il lotto esiste già (rientro terzista), crea sempre un nuovo record batch con data e DDT indipendenti.
-            const newBatch: RawMaterialBatch = { 
-                id: `batch-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`, 
-                date: new Date(rawData.date as string).toISOString(), 
-                ddt: (rawData.ddt as string) || (isExistingLot ? 'CARICO_RIENTRO' : 'CARICO'), 
-                netQuantity: Number(finalUnits.toFixed(3)), 
-                tareWeight: Number(tareWeight.toFixed(3)), 
-                grossWeight: grossWeight > 0 ? Number(grossWeight.toFixed(3)) : Number((weightFromGross + tareWeight).toFixed(3)),
-                tareName: tareName,
+            const lottoStr = String(rawData.lotto || '').trim();
+            const existingBatches = stripDerivedBatchFields(material.batches || []);
+            const isExistingLot = lottoStr ? existingBatches.some(b => normBatchLot(b.lotto) === normBatchLot(lottoStr)) : false;
+
+            const finalGrossWeight =
+                grossCheck.value > 0
+                    ? Number(grossCheck.value.toFixed(3))
+                    : convRes.weightKg > 0 || pkgFields.tareWeight > 0
+                        ? Number((convRes.weightKg + pkgFields.tareWeight).toFixed(3))
+                        : 0;
+
+            const newBatch: RawMaterialBatch = {
+                id: `batch-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+                date: parsedDate.toISOString(),
+                ddt: String(rawData.ddt || '').trim() || (isExistingLot ? 'CARICO_RIENTRO' : 'CARICO'),
+                netQuantity: Number(convRes.unitsInBaseUom.toFixed(3)),
+                tareWeight: pkgFields.tareWeight,
+                grossWeight: finalGrossWeight,
+                ...(pkgFields.tareName ? { tareName: pkgFields.tareName } : {}),
+                ...(pkgFields.packagingId ? { packagingId: pkgFields.packagingId } : {}),
                 lotto: lottoStr || null,
-                packagingId: (rawData.packagingId as string) || undefined,
                 isReturn: isExistingLot,
                 type: isExistingLot ? 'CARICO_RIENTRO' : 'CARICO',
-                isExhausted: false
+                isExhausted: false,
             };
-            updatedBatches.push(newBatch);
-            
-            transaction.update(materialRef, { batches: updatedBatches });
+            const updatedBatches = [...existingBatches, newBatch];
 
-            // SSoT SYNC using prefetched data
+            // Singola scrittura atomica via recalculateMaterialStock (con globalSettings + updatedAt)
             await recalculateMaterialStock(materialId, transaction, {
                 material: { ...material, batches: updatedBatches },
-                withdrawals
+                withdrawals,
+                globalSettings,
             });
         });
         await bumpMrpSyncVersion('stock', 'raw-material-management:addBatchToRawMaterial');
         revalidatePath('/admin/raw-material-management');
+        revalidatePath('/admin/batch-management');
         return { success: true, message: 'Lotto caricato a magazzino.' };
-    } catch (e) {
+    } catch (e: any) {
         console.error("Errore in addBatchToRawMaterial:", e);
-        return { success: false, message: "Errore durante il caricamento." };
+        return { success: false, message: e?.message || "Errore durante il caricamento." };
     }
 }
 
@@ -503,11 +536,24 @@ export async function addBatchToRawMaterial(formData: FormData): Promise<{ succe
 export async function returnMaterialToBatch(formData: FormData): Promise<{ success: boolean; message: string; }> {
     await ensureAdmin();
     const rawData = Object.fromEntries(formData.entries());
-    const materialId = rawData.materialId as string;
-    const batchId = rawData.batchId as string;
+    const materialId = String(rawData.materialId || '').trim();
+    const lotOrBatchKey = String(rawData.lotto || rawData.batchId || '').trim();
+    if (!materialId || !lotOrBatchKey) {
+        return { success: false, message: 'Materiale o lotto non specificato.' };
+    }
+
+    const qtyCheck = parseStrictFiniteNumber(
+        rawData.returnedQuantity ?? rawData.returnQuantity,
+        { fieldName: 'quantità resa', allowZero: false }
+    );
+    if (!qtyCheck.ok) return { success: false, message: qtyCheck.error };
+
+    const requestedUnit = String(rawData.returnUnits || '').trim().toLowerCase();
+    const notes = String(rawData.notes || '').trim();
+
     const materialRef = adminDb.collection("rawMaterials").doc(materialId);
     const globalSettings = await getGlobalSettings();
-    
+
     try {
         await adminDb.runTransaction(async (transaction) => {
             const [docSnap, withdrawalsSnap] = await Promise.all([
@@ -517,69 +563,78 @@ export async function returnMaterialToBatch(formData: FormData): Promise<{ succe
             if (!docSnap.exists) throw new Error('Materiale non trovato.');
             const material = { ...docSnap.data(), id: docSnap.id } as RawMaterial;
             const withdrawals = withdrawalsSnap.docs.map(d => ({ ...d.data(), id: d.id } as MaterialWithdrawal));
-            
-            const batches = [...(material.batches || [])];
-            const idx = batches.findIndex(b => b.id === batchId);
-            if (idx === -1) throw new Error('Lotto originale non trovato.');
-            
-            const returnedQty = Number(rawData.returnedQuantity ?? rawData.returnQuantity);
-            
-            const config = globalSettings.rawMaterialTypes.find(t => t.id === material.type) || {
-                id: material.type,
-                label: material.type,
-                defaultUnit: material.unitOfMeasure,
-                hasConversion: false
-            } as any;
 
-            const { unitsToChange: finalUnits, weightToChange: finalWeightKg } = calculateInventoryMovement(
+            const existingBatches = stripDerivedBatchFields(material.batches || []);
+            const matchedById = existingBatches.find((b) => b.id === lotOrBatchKey);
+            const targetLotNorm = matchedById
+                ? normBatchLot(matchedById.lotto)
+                : normBatchLot(lotOrBatchKey);
+
+            const matchingLotBatch =
+                matchedById ||
+                existingBatches.find((b) => normBatchLot(b.lotto) === targetLotNorm);
+
+            if (!matchingLotBatch) {
+                throw new Error('Lotto originale non trovato.');
+            }
+
+            const targetLottoLabel = (matchingLotBatch.lotto || '').trim() || targetLotNorm;
+            const inputUom = requestedUnit || material.unitOfMeasure;
+
+            const convRes = convertBatchQuantityStrictly({
                 material,
-                config,
-                returnedQty,
-                material.unitOfMeasure as any,
-                true
-            );
-            
-            // FASE 50: Arrotondamento anti-polvere decimale (Floating Point)
-            batches[idx].netQuantity = Number(((batches[idx].netQuantity || 0) + finalUnits).toFixed(3));
-            batches[idx].grossWeight = Number(((batches[idx].grossWeight || 0) + finalWeightKg).toFixed(3));
-            if (batches[idx].netQuantity > 0.001) batches[idx].isExhausted = false;
+                globalSettings,
+                quantity: qtyCheck.value,
+                inputUom,
+            });
+            if (!convRes.ok) throw new Error(convRes.error);
 
-            transaction.update(materialRef, { batches });
+            const returnBatch = buildAppendOnlyReturnBatch({
+                batchId: `batch-return-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+                targetLotto: targetLottoLabel,
+                unitsInBaseUom: convRes.unitsInBaseUom,
+                weightKg: convRes.weightKg,
+                notes,
+            });
 
-            // SSoT SYNC using prefetched data
+            const updatedBatches = [...existingBatches, returnBatch];
+
+            // Singola scrittura atomica append-only via recalculateMaterialStock (con globalSettings)
             await recalculateMaterialStock(materialId, transaction, {
-                material: { ...material, batches },
-                withdrawals
+                material: { ...material, batches: updatedBatches },
+                withdrawals,
+                globalSettings,
             });
         });
 
-        
         await bumpMrpSyncVersion('stock', 'raw-material-management:returnMaterialToBatch');
         revalidatePath('/admin/raw-material-management');
-        return { success: true, message: 'Reso registrato sul lotto originale.' };
-    } catch (error) { 
+        revalidatePath('/admin/batch-management');
+        return { success: true, message: 'Reso registrato come rientro sul lotto.' };
+    } catch (error: any) { 
         console.error("Errore in returnMaterialToBatch:", error);
-        return { success: false, message: "Errore durante la registrazione del reso." }; 
+        return { success: false, message: error?.message || "Errore durante la registrazione del reso." }; 
     }
 }
 
 export async function getBatchesForReturn(materialId: string): Promise<{ lotto: string; lottoLabel: string; available: number }[]> {
     await ensureAdmin();
-    const doc = await adminDb.collection("rawMaterials").doc(materialId).get();
+    const [doc, withdrawalsSnap, globalSettings] = await Promise.all([
+        adminDb.collection("rawMaterials").doc(materialId).get(),
+        adminDb.collection("materialWithdrawals").where("materialId", "==", materialId).get(),
+        getGlobalSettings(),
+    ]);
     if (!doc.exists) return [];
-    const material = doc.data() as RawMaterial;
-    return (material.batches || [])
-        .map(b => ({
-            lotto: b.id, 
-            lottoLabel: b.lotto || 'N/D',
-            available: b.netQuantity || 0
-        }))
-        .sort((a,b) => b.available - a.available);
+    const material = { ...doc.data(), id: doc.id } as RawMaterial;
+    const withdrawals = withdrawalsSnap.docs.map(d => ({ ...d.data(), id: d.id } as MaterialWithdrawal));
+    const hydrated = hydrateMaterialWithWithdrawals(material, withdrawals, globalSettings);
+    return buildAggregatedReturnBatchOptions(hydrated);
 }
 
 export async function deleteBatchFromRawMaterial(materialId: string, batchId: string): Promise<{ success: boolean; message: string; }> {
     await ensureAdmin();
     const materialRef = adminDb.collection("rawMaterials").doc(materialId);
+    const globalSettings = await getGlobalSettings();
     try {
         await adminDb.runTransaction(async (t) => {
             const [docSnap, withdrawalsSnap] = await Promise.all([
@@ -590,58 +645,92 @@ export async function deleteBatchFromRawMaterial(materialId: string, batchId: st
             const material = { ...docSnap.data(), id: docSnap.id } as RawMaterial;
             const withdrawals = withdrawalsSnap.docs.map(d => ({ ...d.data(), id: d.id } as MaterialWithdrawal));
             
-            const batch = (material.batches || []).find(b => b.id === batchId);
-            if (!batch) throw new Error("Lotto non trovato.");
+            const guard = validateDeleteBatchGuard({
+                batches: material.batches,
+                withdrawals,
+                batchId,
+            });
+            if (!guard.ok) throw new Error(guard.error);
 
-            const updatedBatches = material.batches.filter(b => b.id !== batchId);
-            
-            t.update(materialRef, { batches: updatedBatches });
-
-            // SSoT SYNC using prefetched data
+            // Singola scrittura atomica via recalculateMaterialStock (con globalSettings + updatedAt)
             await recalculateMaterialStock(materialId, t, {
-                material: { ...material, batches: updatedBatches },
-                withdrawals
+                material: { ...material, batches: guard.updatedBatches },
+                withdrawals,
+                globalSettings,
             });
         });
 
         await bumpMrpSyncVersion('stock', 'raw-material-management:deleteBatchFromRawMaterial');
         revalidatePath('/admin/raw-material-management');
-        return { success: true, message: 'Lotto eliminato.' };
-    } catch (e) { return { success: false, message: "Errore." }; }
+        revalidatePath('/admin/batch-management');
+        return { success: true, message: 'Carico eliminato dal lotto.' };
+    } catch (e: any) {
+        return { success: false, message: e?.message || "Errore durante l'eliminazione del lotto." };
+    }
 }
 
 export async function deleteRawMaterial(id: string): Promise<{ success: boolean; message: string }> {
     try {
         await ensureAdmin();
-        await adminDb.collection("rawMaterials").doc(id).delete();
+        const matRef = adminDb.collection("rawMaterials").doc(id);
+        const initialSnap = await matRef.get();
+        if (!initialSnap.exists) {
+            return { success: false, message: 'Materia prima non trovata.' };
+        }
+        const initialMat = { ...initialSnap.data(), id: initialSnap.id } as RawMaterial;
+        const normCode = (initialMat.code_normalized || initialMat.code || '').toLowerCase().trim();
+        const upperCode = (initialMat.code || '').toUpperCase().trim();
+
+        const CLOSED_JOB_STATUSES = new Set(['CHIUSO', 'SPEDITO', 'ANNULLATO', 'ARCHIVIATO', 'completed', 'cancelled']);
+
+        const [articlesSnap, jobsSnap, posSnap, sessionsSnap] = await Promise.all([
+            adminDb.collection("articles").select("code", "billOfMaterials").get(),
+            adminDb.collection("jobOrders").select("ordinePF", "status", "billOfMaterials").get(),
+            adminDb.collection("purchaseOrders").where("materialCode", "==", initialMat.code).where("status", "in", ["pending", "partially_received"]).get(),
+            adminDb.collection("materialSessions").where("materialCode", "==", upperCode).where("status", "==", "open").get(),
+        ]);
+
+        const articlesUsingMaterial = articlesSnap.docs
+            .map(d => ({ id: d.id, ...(d.data() as Pick<Article, 'code' | 'billOfMaterials'>) }))
+            .filter(a => Array.isArray(a.billOfMaterials) && a.billOfMaterials.some(b => (b.component || '').toLowerCase().trim() === normCode));
+
+        const activeJobOrdersUsingMaterial = jobsSnap.docs
+            .map(d => ({ id: d.id, ...(d.data() as Pick<JobOrder, 'ordinePF' | 'status' | 'billOfMaterials'>) }))
+            .filter(j => {
+                if (CLOSED_JOB_STATUSES.has(String(j.status || '').trim())) return false;
+                return Array.isArray(j.billOfMaterials) && j.billOfMaterials.some(b => (b.component || '').toLowerCase().trim() === normCode);
+            });
+
+        const openPurchaseOrders = posSnap.docs.map(d => ({ id: d.id, orderNumber: (d.data() as PurchaseOrder).orderNumber }));
+
+        await adminDb.runTransaction(async (t) => {
+            const freshSnap = await t.get(matRef);
+            if (!freshSnap.exists) throw new Error('Materia prima non trovata.');
+            const freshMat = { ...freshSnap.data(), id: freshSnap.id } as RawMaterial;
+
+            const refCheck = validateRawMaterialDeletionReferences({
+                materialCode: freshMat.code,
+                batches: freshMat.batches,
+                currentStockUnits: freshMat.currentStockUnits,
+                articlesUsingMaterial,
+                activeJobOrdersUsingMaterial,
+                openPurchaseOrders,
+                openMaterialSessionsCount: sessionsSnap.size,
+            });
+            if (!refCheck.canDelete) {
+                throw new Error(refCheck.message);
+            }
+
+            t.delete(matRef);
+        });
+
         await bumpMrpSyncVersion('stock', 'raw-material-management:deleteRawMaterial');
         revalidatePath('/admin/raw-material-management');
+        revalidatePath('/admin/batch-management');
         return { success: true, message: 'Materia prima eliminata.' };
     } catch (error: any) {
         console.error("Error in deleteRawMaterial:", error);
         return { success: false, message: error?.message || "Errore durante l'eliminazione." };
-    }
-}
-
-export async function healAllMaterialsStock(): Promise<{ success: boolean; message: string }> {
-    try {
-        await ensureAdmin();
-        const snapshot = await adminDb.collection("rawMaterials").get();
-        console.log(`Starting healing for ${snapshot.size} materials...`);
-        
-        let count = 0;
-        for (const doc of snapshot.docs) {
-            await recalculateMaterialStock(doc.id);
-            count++;
-            if (count % 10 === 0) console.log(`Processed ${count}/${snapshot.size}...`);
-        }
-        
-        await bumpMrpSyncVersion('stock', 'raw-material-management:healAllMaterialsStock');
-        revalidatePath('/admin/raw-material-management');
-        return { success: true, message: `Sincronizzazione completata per ${count} materiali.` };
-    } catch (e) {
-        console.error("Errore in healAllMaterialsStock:", e);
-        return { success: false, message: "Errore durante la sincronizzazione massiva." };
     }
 }
 
@@ -788,7 +877,7 @@ export async function calculateLiveAggregatedMetrics(materials: RawMaterial[]): 
         
         // --- LIVE CALCULATION FOR UI TRUTH ---
         const matWithdrawals = withdrawals.filter(w => w.materialId === m.id);
-        const hydrated = hydrateMaterialWithWithdrawals(m, matWithdrawals);
+        const hydrated = hydrateMaterialWithWithdrawals(m, matWithdrawals, settings);
         
         const liveStockUnits = hydrated.currentStockUnits;
         const imp = impMap.get(normCode) || 0;
@@ -1046,42 +1135,76 @@ export async function getScrapsForMaterial(id: string): Promise<ScrapRecord[]> {
 export async function deleteSingleWithdrawalAndRestoreStock(withdrawalId: string): Promise<{ success: boolean; message: string }> {
     const ref = adminDb.collection("materialWithdrawals").doc(withdrawalId);
     try {
-        await ensureAdmin();
+        const adminOp = await ensureAdmin();
         const globalSettings = await getGlobalSettings();
+        let outcomeMsg = 'Scarico eliminato e stock ripristinato.';
+
         await adminDb.runTransaction(async (t) => {
             const wSnap = await t.get(ref);
-            if (!wSnap.exists) throw new Error("Non trovato.");
-            const w = wSnap.data() as MaterialWithdrawal;
+            if (!wSnap.exists) throw new Error("Movimento non trovato.");
+            const w = { ...(wSnap.data() as MaterialWithdrawal), id: wSnap.id };
 
             const mRef = adminDb.collection("rawMaterials").doc(w.materialId);
-            const [mSnap, withdrawalsSnap] = await Promise.all([
+            const sessionRef = w.sessionId
+                ? adminDb.collection("materialSessions").doc(String(w.sessionId))
+                : null;
+
+            const [mSnap, withdrawalsSnap, sessionSnap] = await Promise.all([
                 t.get(mRef),
-                t.get(adminDb.collection("materialWithdrawals").where("materialId", "==", w.materialId))
+                t.get(adminDb.collection("materialWithdrawals").where("materialId", "==", w.materialId)),
+                sessionRef ? t.get(sessionRef) : Promise.resolve(null),
             ]);
+
+            const sessionStatus = sessionSnap?.exists ? String(sessionSnap.data()?.status || '') : null;
+            const guard = validateDeleteWithdrawalGuard({
+                withdrawal: w,
+                sessionStatus,
+            });
+            if (!guard.ok) {
+                throw new Error(guard.error);
+            }
+
+            const allWithdrawals = withdrawalsSnap.docs.map((d) => ({ ...d.data(), id: d.id } as MaterialWithdrawal));
+            const updatedWithdrawals =
+                guard.mode === 'soft_cancel'
+                    ? allWithdrawals.map((item) =>
+                          item.id === wSnap.id ? { ...item, status: 'cancelled' as const } : item
+                      )
+                    : allWithdrawals.filter((item) => item.id !== wSnap.id);
 
             if (mSnap.exists) {
                 const m = { ...mSnap.data(), id: mSnap.id } as RawMaterial;
-                const remainingWithdrawals = withdrawalsSnap.docs
-                    .filter((d) => d.id !== wSnap.id)
-                    .map((d) => ({ ...d.data(), id: d.id } as MaterialWithdrawal));
-
                 await recalculateMaterialStock(w.materialId, t, {
                     material: {
                         ...m,
                         batches: stripDerivedBatchFields(m.batches),
                     },
-                    withdrawals: remainingWithdrawals,
+                    withdrawals: updatedWithdrawals,
                     globalSettings,
                 });
             }
-            t.delete(ref);
+
+            if (guard.mode === 'soft_cancel') {
+                t.update(ref, {
+                    status: 'cancelled',
+                    cancelledAt: admin.firestore.FieldValue.serverTimestamp(),
+                    cancelledBy: adminOp.nome || adminOp.email || adminOp.id,
+                    cancelledReason: 'Storno amministrativo da Gestione Lotti / Magazzino',
+                });
+                outcomeMsg = 'Prelievo stornato (annullato nello storico) e stock ripristinato.';
+            } else {
+                t.delete(ref);
+            }
         });
+
         await bumpMrpSyncVersion('stock', 'raw-material-management:deleteSingleWithdrawalAndRestoreStock');
         revalidatePath('/admin/raw-material-management');
         revalidatePath('/admin/batch-management');
         revalidatePath('/admin/reports');
-        return { success: true, message: 'Stornato.' };
-    } catch (e) { return { success: false, message: "Errore." }; }
+        return { success: true, message: outcomeMsg };
+    } catch (e: any) {
+        return { success: false, message: e?.message || "Errore durante lo storno dello scarico." };
+    }
 }
 
 export async function getMaterialsByCodes(codes: string[]): Promise<RawMaterial[]> {
@@ -1095,6 +1218,13 @@ export async function adjustRawMaterialStock(materialId: string, newStockUnits: 
     
     try {
         await ensureAdmin();
+        const stockCheck = parseStrictFiniteNumber(newStockUnits, { fieldName: 'nuova giacenza', allowZero: true });
+        if (!stockCheck.ok) {
+            return { success: false, message: stockCheck.error };
+        }
+        const targetUnits = stockCheck.value;
+        const globalSettings = await getGlobalSettings();
+
         await adminDb.runTransaction(async (transaction) => {
             // FASE 1: SOLO LETTURE
             const [mSnap, wSnap] = await Promise.all([
@@ -1106,23 +1236,28 @@ export async function adjustRawMaterialStock(materialId: string, newStockUnits: 
             const material = { ...mSnap.data(), id: mSnap.id } as RawMaterial;
             const withdrawals = wSnap.docs.map(d => ({ ...d.data(), id: d.id } as MaterialWithdrawal));
 
-            // LOGICA DI CALCOLO IN MEMORIA
-            const hydrated = hydrateMaterialWithWithdrawals(material, withdrawals);
+            // LOGICA DI CALCOLO IN MEMORIA (SSoT con globalSettings)
+            const hydrated = hydrateMaterialWithWithdrawals(material, withdrawals, globalSettings);
             const currentUnits = hydrated.currentStockUnits;
-            let delta = newStockUnits - currentUnits;
+            const delta = targetUnits - currentUnits;
 
             if (Math.abs(delta) < 0.001) return; // No significant change
 
-            const factor = (material.unitOfMeasure === 'mt' ? material.rapportoKgMt : material.conversionFactor) || 1;
+            const strictFactor = resolveStrictWeightFactor(material, globalSettings);
+            const computeWeight = (units: number) =>
+                material.unitOfMeasure === 'kg'
+                    ? Number(units.toFixed(3))
+                    : strictFactor > 0
+                        ? Number((units * strictFactor).toFixed(3))
+                        : 0;
             const now = admin.firestore.Timestamp.now();
 
             const newWithdrawalDocs: any[] = [];
-            let updatedBatches = [...(material.batches || [])];
+            let updatedBatches = stripDerivedBatchFields(material.batches);
 
             if (delta < 0) {
                 // --- DECREASE: FIFO ---
                 let remainingToSubtract = Math.abs(delta);
-                // Sort batches by date (oldest first)
                 const sortedBatches = (hydrated.batches || [])
                     .filter(b => (b.currentQuantity || 0) > 0.001)
                     .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
@@ -1135,8 +1270,8 @@ export async function adjustRawMaterialStock(materialId: string, newStockUnits: 
                     newWithdrawalDocs.push({
                         materialId,
                         materialCode: material.code,
-                        consumedUnits: toSubtract,
-                        consumedWeight: material.unitOfMeasure === 'kg' ? toSubtract : Number((toSubtract * factor).toFixed(3)),
+                        consumedUnits: Number(toSubtract.toFixed(3)),
+                        consumedWeight: computeWeight(toSubtract),
                         withdrawalDate: now,
                         lotto: b.lotto || null,
                         source: 'adjustment',
@@ -1148,7 +1283,6 @@ export async function adjustRawMaterialStock(materialId: string, newStockUnits: 
             } else {
                 // --- INCREASE: CAPPED LIFO ---
                 let remainingToAdd = delta;
-                // Sort batches by date (newest first for LIFO)
                 const sortedBatches = (hydrated.batches || [])
                     .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
 
@@ -1161,8 +1295,8 @@ export async function adjustRawMaterialStock(materialId: string, newStockUnits: 
                         newWithdrawalDocs.push({
                             materialId,
                             materialCode: material.code,
-                            consumedUnits: -toAdd, // Negative = Restore
-                            consumedWeight: material.unitOfMeasure === 'kg' ? -toAdd : Number((-toAdd * factor).toFixed(3)),
+                            consumedUnits: Number((-toAdd).toFixed(3)), // Negative = Restore
+                            consumedWeight: computeWeight(-toAdd),
                             withdrawalDate: now,
                             lotto: b.lotto || null,
                             source: 'adjustment',
@@ -1173,32 +1307,23 @@ export async function adjustRawMaterialStock(materialId: string, newStockUnits: 
                     }
                 }
 
-                // --- FALLBACK: Excess goes to newest batch ---
+                // --- FALLBACK: Append new adjustment batch if excess remains ---
                 if (remainingToAdd > 0.001) {
-                    if (updatedBatches.length > 0) {
-                        updatedBatches.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
-                        const newest = { ...updatedBatches[0] };
-                        newest.netQuantity = Number(((newest.netQuantity || 0) + remainingToAdd).toFixed(3));
-                        
-                        const addedWeight = material.unitOfMeasure === 'kg' ? remainingToAdd : remainingToAdd * factor;
-                        newest.grossWeight = Number(((newest.grossWeight || 0) + addedWeight).toFixed(3));
-                        
-                        // Replace the newest batch in our memory-updated list
-                        const newestIdx = updatedBatches.findIndex(b => b.id === newest.id);
-                        updatedBatches[newestIdx] = newest;
-                    } else {
-                        // Emergency: Create first batch if none exist
-                        const newBatch: RawMaterialBatch = {
-                            id: `batch-${Date.now()}`,
-                            date: new Date().toISOString(),
-                            ddt: 'RETTIFICA INIZIALE',
-                            netQuantity: remainingToAdd,
-                            grossWeight: material.unitOfMeasure === 'kg' ? remainingToAdd : Number((remainingToAdd * factor).toFixed(3)),
-                            tareWeight: 0,
-                            lotto: 'INIZIALE'
-                        };
-                        updatedBatches = [newBatch];
-                    }
+                    updatedBatches.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+                    const targetLotto = updatedBatches[0]?.lotto || 'INIZIALE';
+                    const newBatch: RawMaterialBatch = {
+                        id: `batch-adj-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+                        date: new Date().toISOString(),
+                        ddt: 'RETTIFICA-STOCK',
+                        type: 'RETTIFICA',
+                        isReturn: updatedBatches.length > 0,
+                        netQuantity: Number(remainingToAdd.toFixed(3)),
+                        grossWeight: computeWeight(remainingToAdd),
+                        tareWeight: 0,
+                        lotto: targetLotto,
+                        isExhausted: false,
+                    };
+                    updatedBatches = [...updatedBatches, newBatch];
                 }
             }
 
@@ -1208,21 +1333,19 @@ export async function adjustRawMaterialStock(materialId: string, newStockUnits: 
                 transaction.set(wRef, docData);
             }
 
-            if (updatedBatches !== material.batches) {
-                transaction.update(materialRef, { batches: updatedBatches });
-            }
-
-            // 4. Atomic Sync (using prefetched/calculated data to avoid reads-after-writes)
+            // Singola scrittura atomica su rawMaterials via recalculateMaterialStock (con globalSettings + updatedAt)
             const finalWithdrawals = [...withdrawals, ...newWithdrawalDocs];
             const finalMaterial = { ...material, batches: updatedBatches };
             await recalculateMaterialStock(materialId, transaction, {
                 material: finalMaterial,
-                withdrawals: finalWithdrawals as MaterialWithdrawal[]
+                withdrawals: finalWithdrawals as MaterialWithdrawal[],
+                globalSettings,
             });
         });
 
         await bumpMrpSyncVersion('stock', 'raw-material-management:adjustRawMaterialStock');
         revalidatePath('/admin/raw-material-management');
+        revalidatePath('/admin/batch-management');
         return { success: true, message: 'Stock rettificato con logica Capped FIFO/LIFO.' };
     } catch (e) {
         console.error("Error in adjustRawMaterialStock:", e);

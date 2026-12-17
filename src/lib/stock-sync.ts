@@ -22,12 +22,15 @@ export async function recalculateMaterialStock(
         material: RawMaterial;
         withdrawals: MaterialWithdrawal[];
         globalSettings?: Partial<GlobalSettings> | null;
-    }
+        extraUpdates?: Record<string, any>;
+    },
+    globalSettingsOverride?: Partial<GlobalSettings> | null
 ) {
     const materialRef = adminDb.collection('rawMaterials').doc(materialId);
     
     let material: RawMaterial;
     let withdrawals: MaterialWithdrawal[];
+    const effectiveGlobalSettings = prefetchedData?.globalSettings ?? globalSettingsOverride;
 
     if (prefetchedData) {
         material = prefetchedData.material;
@@ -49,7 +52,7 @@ export async function recalculateMaterialStock(
     }
 
     // 1. Use the shared logic to hydrate and calculate the live stock
-    const hydrated = hydrateMaterialWithWithdrawals(material, withdrawals, prefetchedData?.globalSettings);
+    const hydrated = hydrateMaterialWithWithdrawals(material, withdrawals, effectiveGlobalSettings);
 
     // 2. Sync isExhausted flags on persisted batches from hydrated SSoT
     const hydratedById = new Map((hydrated.batches || []).map((b) => [b.id, b]));
@@ -71,6 +74,7 @@ export async function recalculateMaterialStock(
         stock: hydrated.currentStockUnits // Legacy field sync
     };
     const firestorePayload = {
+        ...(prefetchedData?.extraUpdates || {}),
         ...updateData,
         updatedAt: admin.firestore.FieldValue.serverTimestamp(),
     };

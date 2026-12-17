@@ -249,6 +249,7 @@ export interface RawMaterialBatch {
   currentWeightKg?: number; // Live Residual Weight (Hydrated in memory)
   isReturn?: boolean; // Flag per carichi di rientro (Conto Lavoro / Rettifica)
   type?: 'CARICO' | 'CARICO_RIENTRO' | 'RETTIFICA' | 'RETTIFICA_INVENTARIO' | string;
+  notes?: string;
 }
 
 export interface RawMaterial {
@@ -453,6 +454,9 @@ export interface MaterialWithdrawal {
   source?: 'manual' | 'session' | 'production' | 'inventory_reconciliation' | string;
   type?: 'RETTIFICA_INVENTARIO' | string;
   inventoryRecordId?: string;
+  cancelledAt?: Date | any;
+  cancelledBy?: string;
+  cancelledReason?: string;
 }
 
 export type ProductionProblemType = string;
