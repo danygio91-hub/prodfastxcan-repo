@@ -730,10 +730,15 @@ export default function RawMaterialManagementClientPage({
                             <TableCell><button onClick={() => handleOpenOrderedDetails(m.code)} className="text-blue-600 hover:underline">{s && s.ordinato > 0 ? formatDisplayStock(s.ordinato, s.unitOfMeasure) : '-'}</button></TableCell>
                           <TableCell className="text-right"><DropdownMenu><DropdownMenuTrigger asChild><Button variant="ghost" size="icon"><MoreVertical className="h-4 w-4" /></Button></DropdownMenuTrigger><DropdownMenuContent align="end">
                             <DropdownMenuItem onSelect={() => openEditMaterialDialog(m)}><Edit className="mr-2 h-4 w-4" /> Modifica</DropdownMenuItem>
-                            <DropdownMenuItem asChild>
-                              <Link href={`/admin/batch-management?code=${encodeURIComponent(m.code)}`}>
-                                <Package className="mr-2 h-4 w-4" /> Vedi Lotti
-                              </Link>
+                            <DropdownMenuItem
+                              onSelect={() => {
+                                const code = (m.code || '').trim();
+                                if (code) {
+                                  router.push(`/admin/batch-management?code=${encodeURIComponent(code)}`);
+                                }
+                              }}
+                            >
+                              <Package className="mr-2 h-4 w-4" /> Vedi Lotti
                             </DropdownMenuItem>
                             <DropdownMenuItem onSelect={() => { setSelectedMaterial(m); setIsBatchDialogOpen(true); }}><PackagePlus className="mr-2 h-4 w-4" /> Carica</DropdownMenuItem>
                             <DropdownMenuItem onSelect={() => { setSelectedMaterial(m); setIsReturnDialogOpen(true); }} className="text-teal-600 focus:text-teal-700 focus:bg-teal-50"><ArrowUpCircle className="mr-2 h-4 w-4" /> Reso Merce</DropdownMenuItem>

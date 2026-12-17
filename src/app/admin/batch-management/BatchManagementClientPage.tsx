@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useSearchParams } from 'next/navigation';
 import { format } from 'date-fns';
 import { it } from 'date-fns/locale';
@@ -85,6 +85,7 @@ export default function BatchManagementClientPage({ initialGroupedBatches }: Bat
   const [lotStatusFilter, setLotStatusFilter] = useState<LotStatusFilter>('ALL');
   const [expandedMaterialIds, setExpandedMaterialIds] = useState<string[]>([]);
   const [isDataLoading, setIsDataLoading] = useState(false);
+  const fetchSeqRef = useRef(0);
   const [editingBatchInfo, setEditingBatchInfo] = useState<{material: GroupedBatches, batch: EnrichedBatch | null} | null>(null);
   const [batchToDelete, setBatchToDelete] = useState<{materialId: string, batchId: string} | null>(null);
   const [isHistoryDialogOpen, setIsHistoryDialogOpen] = useState(false);
@@ -130,13 +131,26 @@ export default function BatchManagementClientPage({ initialGroupedBatches }: Bat
     });
   }, [historyPayload, historyDialogData?.lotto, showCancelledHistory]);
 
+  // Sincronizza ?code=... anche su navigazioni successive o cambio query param
+  useEffect(() => {
+    if (codeFromUrl) {
+      setSearchTerm(codeFromUrl);
+      setSelectedTypeFilter('ALL');
+      setLotStatusFilter('ALL');
+    }
+  }, [codeFromUrl]);
+
   const refreshData = useCallback(async () => {
     const trimmed = searchTerm.trim();
-    if (trimmed.length >= 2 || selectedTypeFilter !== 'ALL') {
+    const isUrlExactMatch = Boolean(codeFromUrl && trimmed.toUpperCase() === codeFromUrl.trim().toUpperCase());
+    if (trimmed.length >= 2 || isUrlExactMatch || selectedTypeFilter !== 'ALL') {
+      const seq = ++fetchSeqRef.current;
       setIsDataLoading(true);
       const results = await getAllGroupedBatches(trimmed, selectedTypeFilter);
-      setGroupedBatches(results);
-      setIsDataLoading(false);
+      if (seq === fetchSeqRef.current) {
+        setGroupedBatches(results);
+        setIsDataLoading(false);
+      }
     } else {
       setGroupedBatches([]);
     }
@@ -144,20 +158,25 @@ export default function BatchManagementClientPage({ initialGroupedBatches }: Bat
     if (isHistoryDialogOpen && historyDialogData) {
       await handleOpenHistoryDialog(historyDialogData.material, historyDialogData.lotto, true);
     }
-  }, [searchTerm, selectedTypeFilter, isHistoryDialogOpen, historyDialogData, handleOpenHistoryDialog]);
+  }, [searchTerm, selectedTypeFilter, codeFromUrl, isHistoryDialogOpen, historyDialogData, handleOpenHistoryDialog]);
 
   useEffect(() => {
     const trimmed = searchTerm.trim();
-    const shouldFetch = trimmed.length >= 2 || selectedTypeFilter !== 'ALL';
+    const isUrlExactMatch = Boolean(codeFromUrl && trimmed.toUpperCase() === codeFromUrl.trim().toUpperCase());
+    const shouldFetch = trimmed.length >= 2 || (isUrlExactMatch && trimmed.length >= 1) || selectedTypeFilter !== 'ALL';
     if (!shouldFetch) {
+      fetchSeqRef.current++;
       setGroupedBatches([]);
+      setIsDataLoading(false);
       return;
     }
 
-    const delayMs = codeFromUrl && trimmed.toUpperCase() === codeFromUrl.trim().toUpperCase() ? 0 : 400;
-    const delayDebounceFn = setTimeout(() => {
+    const executeFetch = async () => {
+      const seq = ++fetchSeqRef.current;
       setIsDataLoading(true);
-      getAllGroupedBatches(trimmed, selectedTypeFilter).then(results => {
+      try {
+        const results = await getAllGroupedBatches(trimmed, selectedTypeFilter);
+        if (seq !== fetchSeqRef.current) return;
         setGroupedBatches(results);
         if (codeFromUrl) {
           const targetUpper = codeFromUrl.trim().toUpperCase();
@@ -168,9 +187,21 @@ export default function BatchManagementClientPage({ initialGroupedBatches }: Bat
             setExpandedMaterialIds([results[0].materialId]);
           }
         }
-        setIsDataLoading(false);
-      });
-    }, delayMs);
+      } finally {
+        if (seq === fetchSeqRef.current) {
+          setIsDataLoading(false);
+        }
+      }
+    };
+
+    if (isUrlExactMatch) {
+      void executeFetch();
+      return;
+    }
+
+    const delayDebounceFn = setTimeout(() => {
+      void executeFetch();
+    }, 400);
     return () => clearTimeout(delayDebounceFn);
   }, [searchTerm, selectedTypeFilter, codeFromUrl]);
 
@@ -283,22 +314,24 @@ export default function BatchManagementClientPage({ initialGroupedBatches }: Bat
                 });
                 return (
                 <AccordionItem value={group.materialId} key={group.materialId} className="border rounded-lg bg-card shadow-sm">
-                  <div className="flex items-center justify-between gap-2 pr-4">
-                    <AccordionTrigger className="flex-1 p-4 hover:no-underline">
-                      <div className="flex-1 text-left">
-                        <div className="flex items-center gap-2">
-                          <span className="font-semibold text-lg">{group.materialCode}</span>
-                          <Badge variant="secondary">{group.lots.length} Lotti</Badge>
+                  <div className="flex items-center justify-between gap-3 pr-4">
+                    <div className="flex-1 min-w-0">
+                      <AccordionTrigger className="w-full p-4 hover:no-underline">
+                        <div className="flex-1 text-left min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="font-semibold text-lg truncate">{group.materialCode}</span>
+                            <Badge variant="secondary">{group.lots.length} Lotti</Badge>
+                          </div>
+                          <p className="text-sm text-muted-foreground truncate">{group.materialDescription}</p>
                         </div>
-                        <p className="text-sm text-muted-foreground">{group.materialDescription}</p>
-                      </div>
-                      <div className="text-right ml-4">
-                        <p className="font-bold text-xl">{formatDisplayStock(group.currentStockUnits, group.unitOfMeasure)} <span className="text-sm font-normal text-muted-foreground">{group.unitOfMeasure.toUpperCase()}</span></p>
-                        {showSecondaryKg && (
-                          <p className="text-xs text-muted-foreground">({formatDisplayStock(group.currentWeightKg, 'kg')} KG)</p>
-                        )}
-                      </div>
-                    </AccordionTrigger>
+                        <div className="text-right ml-4 shrink-0">
+                          <p className="font-bold text-xl">{formatDisplayStock(group.currentStockUnits, group.unitOfMeasure)} <span className="text-sm font-normal text-muted-foreground">{group.unitOfMeasure.toUpperCase()}</span></p>
+                          {showSecondaryKg && (
+                            <p className="text-xs text-muted-foreground">({formatDisplayStock(group.currentWeightKg, 'kg')} KG)</p>
+                          )}
+                        </div>
+                      </AccordionTrigger>
+                    </div>
                     <div className="flex items-center gap-1.5 shrink-0">
                       <Button
                         type="button"
@@ -323,7 +356,11 @@ export default function BatchManagementClientPage({ initialGroupedBatches }: Bat
                   </div>
                   <AccordionContent className="p-0 border-t">
                     <div className="space-y-2 p-4 bg-muted/50">
-                      {group.lots.map((lotInfo) => (
+                      {group.lots.length === 0 ? (
+                        <div className="rounded-md border border-dashed bg-card px-4 py-6 text-center text-sm text-muted-foreground">
+                          Nessun lotto caricato per questo materiale. Usa &quot;Carica Lotto&quot; per registrarne uno.
+                        </div>
+                      ) : group.lots.map((lotInfo) => (
                         <Collapsible key={lotInfo.lotto} className="border rounded-md bg-card shadow-sm">
                             <CollapsibleTrigger className="p-3 flex justify-between items-center w-full group hover:bg-accent/50">
                               <div className="flex items-center gap-4">

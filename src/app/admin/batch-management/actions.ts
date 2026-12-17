@@ -49,7 +49,10 @@ export async function getAllGroupedBatches(
     const isFilteringByType = Boolean(cleanTypeFilter && cleanTypeFilter.toUpperCase() !== 'ALL');
 
     // If neither type filter nor >=2 char search is active, return empty array to save reads
-    if (!isFilteringByType && searchTerm !== undefined && searchTermLower.length < 2) {
+    if (!isFilteringByType && searchTerm === undefined) {
+        return [];
+    }
+    if (!isFilteringByType && searchTermLower.length < 1) {
         return [];
     }
 
@@ -111,6 +114,16 @@ export async function getAllGroupedBatches(
         // We'll search by the exact searchTerm but we can try upper and lower?
         // Let's just search by searchTerm upper for lotto as standard.
         const searchTermUpper = searchTerm!.trim().toUpperCase();
+        // Query 1b: Match esatto per code_normalized / code (garantisce di trovare il materiale esatto anche con >20 prefissi o senza code_normalized)
+        const exactNormQuery = materialsCol
+            .where('code_normalized', '==', searchTermLower)
+            .limit(5)
+            .get();
+        const exactCodeQuery = materialsCol
+            .where('code', '==', searchTermUpper)
+            .limit(5)
+            .get();
+
         // Query 2: Ricerca diretta lotti indicizzati su rawMaterials (trova anche lotti mai inventariati)
         const lotArrayQuery = materialsCol
             .where('lotCodesNormalized', 'array-contains', searchTermUpper)
@@ -124,17 +137,16 @@ export async function getAllGroupedBatches(
             .limit(20)
             .get();
 
-        const [materialsSnap, lotArraySnap, lotSnap] = await Promise.all([
+        const [materialsSnap, exactNormSnap, exactCodeSnap, lotArraySnap, lotSnap] = await Promise.all([
             materialsQuery,
+            exactNormQuery,
+            exactCodeQuery,
             lotArrayQuery,
             lotQuery,
         ]);
         
         const materialsMap = new Map<string, RawMaterial>();
-        materialsSnap.docs.forEach(doc => {
-            materialsMap.set(doc.id, { id: doc.id, ...doc.data() } as RawMaterial);
-        });
-        lotArraySnap.docs.forEach(doc => {
+        [...exactNormSnap.docs, ...exactCodeSnap.docs, ...materialsSnap.docs, ...lotArraySnap.docs].forEach(doc => {
             materialsMap.set(doc.id, { id: doc.id, ...doc.data() } as RawMaterial);
         });
 
