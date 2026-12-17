@@ -1,10 +1,19 @@
 "use client";
 
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
-import { useRouter } from 'next/navigation';
+import { useSearchParams } from 'next/navigation';
 import { format } from 'date-fns';
 import { it } from 'date-fns/locale';
 import { useToast } from '@/hooks/use-toast';
+import { useMasterData } from '@/contexts/MasterDataProvider';
+import { DEFAULT_GLOBAL_SETTINGS } from '@/lib/settings-types';
+import { getMaterialTypeDotClasses } from '@/lib/material-type-colors';
+import {
+  filterLotsByStatus,
+  formatBatchTareLabel,
+  shouldShowSecondaryWeight,
+  type LotStatusFilter,
+} from '@/lib/batch-view-utils';
 
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from '@/components/ui/card';
 import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from '@/components/ui/accordion';
@@ -13,6 +22,7 @@ import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
 import { 
   Package, 
+  PackagePlus,
   Search, 
   Edit, 
   History, 
@@ -21,6 +31,7 @@ import {
   ChevronRight, 
   LinkIcon 
 } from 'lucide-react';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import {
   type GroupedBatches,
   type EnrichedBatch,
@@ -63,8 +74,16 @@ interface BatchManagementClientPageProps {
 }
 
 export default function BatchManagementClientPage({ initialGroupedBatches }: BatchManagementClientPageProps) {
+  const searchParams = useSearchParams();
+  const codeFromUrl = searchParams.get('code');
+  const { globalSettings } = useMasterData();
+  const effectiveGlobalSettings = globalSettings ?? DEFAULT_GLOBAL_SETTINGS;
+
   const [groupedBatches, setGroupedBatches] = useState<GroupedBatches[]>(initialGroupedBatches);
-  const [searchTerm, setSearchTerm] = useState('');
+  const [searchTerm, setSearchTerm] = useState(codeFromUrl || '');
+  const [selectedTypeFilter, setSelectedTypeFilter] = useState<string>('ALL');
+  const [lotStatusFilter, setLotStatusFilter] = useState<LotStatusFilter>('ALL');
+  const [expandedMaterialIds, setExpandedMaterialIds] = useState<string[]>([]);
   const [isDataLoading, setIsDataLoading] = useState(false);
   const [editingBatchInfo, setEditingBatchInfo] = useState<{material: GroupedBatches, batch: EnrichedBatch | null} | null>(null);
   const [batchToDelete, setBatchToDelete] = useState<{materialId: string, batchId: string} | null>(null);
@@ -112,9 +131,10 @@ export default function BatchManagementClientPage({ initialGroupedBatches }: Bat
   }, [historyPayload, historyDialogData?.lotto, showCancelledHistory]);
 
   const refreshData = useCallback(async () => {
-    if (searchTerm.length >= 2) {
+    const trimmed = searchTerm.trim();
+    if (trimmed.length >= 2 || selectedTypeFilter !== 'ALL') {
       setIsDataLoading(true);
-      const results = await getAllGroupedBatches(searchTerm);
+      const results = await getAllGroupedBatches(trimmed, selectedTypeFilter);
       setGroupedBatches(results);
       setIsDataLoading(false);
     } else {
@@ -124,22 +144,44 @@ export default function BatchManagementClientPage({ initialGroupedBatches }: Bat
     if (isHistoryDialogOpen && historyDialogData) {
       await handleOpenHistoryDialog(historyDialogData.material, historyDialogData.lotto, true);
     }
-  }, [searchTerm, isHistoryDialogOpen, historyDialogData, handleOpenHistoryDialog]);
+  }, [searchTerm, selectedTypeFilter, isHistoryDialogOpen, historyDialogData, handleOpenHistoryDialog]);
 
   useEffect(() => {
+    const trimmed = searchTerm.trim();
+    const shouldFetch = trimmed.length >= 2 || selectedTypeFilter !== 'ALL';
+    if (!shouldFetch) {
+      setGroupedBatches([]);
+      return;
+    }
+
+    const delayMs = codeFromUrl && trimmed.toUpperCase() === codeFromUrl.trim().toUpperCase() ? 0 : 400;
     const delayDebounceFn = setTimeout(() => {
-      if (searchTerm.length >= 2) {
-        setIsDataLoading(true);
-        getAllGroupedBatches(searchTerm).then(results => {
-          setGroupedBatches(results);
-          setIsDataLoading(false);
-        });
-      } else {
-        setGroupedBatches([]);
-      }
-    }, 500);
+      setIsDataLoading(true);
+      getAllGroupedBatches(trimmed, selectedTypeFilter).then(results => {
+        setGroupedBatches(results);
+        if (codeFromUrl) {
+          const targetUpper = codeFromUrl.trim().toUpperCase();
+          const matched = results.filter(g => g.materialCode.toUpperCase() === targetUpper);
+          if (matched.length > 0) {
+            setExpandedMaterialIds(matched.map(m => m.materialId));
+          } else if (results.length === 1) {
+            setExpandedMaterialIds([results[0].materialId]);
+          }
+        }
+        setIsDataLoading(false);
+      });
+    }, delayMs);
     return () => clearTimeout(delayDebounceFn);
-  }, [searchTerm]);
+  }, [searchTerm, selectedTypeFilter, codeFromUrl]);
+
+  const filteredGroupedBatches = useMemo(() => {
+    return groupedBatches
+      .map(group => ({
+        ...group,
+        lots: filterLotsByStatus(group.lots, lotStatusFilter),
+      }))
+      .filter(group => (lotStatusFilter === 'ALL' ? true : group.lots.length > 0));
+  }, [groupedBatches, lotStatusFilter]);
 
   const handleDeleteBatch = async () => {
     if (!batchToDelete) return;
@@ -170,44 +212,115 @@ export default function BatchManagementClientPage({ initialGroupedBatches }: Bat
       <Card>
         <CardHeader>
           <div className="flex justify-between items-center flex-wrap gap-4">
-            <div><CardTitle>Anagrafica Lotti</CardTitle><CardDescription>Ricerca per codice materiale o lotto.</CardDescription></div>
-            <div className="relative w-full sm:w-auto">
-              <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
-              <Input 
-                placeholder="Cerca materiale o lotto (min 2)..." 
-                className="pl-9 w-full sm:w-64" 
-                value={searchTerm} 
-                onChange={(e) => setSearchTerm(e.target.value)} 
-              />
+            <div><CardTitle>Anagrafica Lotti</CardTitle><CardDescription>Ricerca per codice materiale o lotto, oppure filtra per tipologia.</CardDescription></div>
+            <div className="flex items-center gap-2 flex-wrap w-full sm:w-auto">
+              <div className="relative w-full sm:w-auto">
+                <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
+                <Input 
+                  placeholder="Cerca materiale o lotto (min 2)..." 
+                  className="pl-9 w-full sm:w-64" 
+                  value={searchTerm} 
+                  onChange={(e) => setSearchTerm(e.target.value)} 
+                />
+              </div>
+              <Select value={selectedTypeFilter} onValueChange={setSelectedTypeFilter}>
+                <SelectTrigger className="w-full sm:w-[190px] h-9">
+                  <SelectValue placeholder="Tutte le tipologie" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="ALL">Tutte le tipologie</SelectItem>
+                  {effectiveGlobalSettings.rawMaterialTypes.map((t) => (
+                    <SelectItem key={t.id} value={t.id}>
+                      <span className="inline-flex items-center gap-2">
+                        <span className={cn("h-2 w-2 rounded-full shrink-0", getMaterialTypeDotClasses(t.id, effectiveGlobalSettings.rawMaterialTypes))} />
+                        <span>{t.label}</span>
+                      </span>
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <div className="flex items-center rounded-md border bg-muted/40 p-0.5 text-xs">
+                {([
+                  { id: 'ALL', label: 'Tutti' },
+                  { id: 'ACTIVE', label: 'Attivi' },
+                  { id: 'EXHAUSTED', label: 'Esauriti' },
+                  { id: 'ANOMALOUS', label: 'Anomali' },
+                ] as const).map((opt) => (
+                  <Button
+                    key={opt.id}
+                    type="button"
+                    size="sm"
+                    variant={lotStatusFilter === opt.id ? 'default' : 'ghost'}
+                    className="h-7 px-2.5 text-xs"
+                    onClick={() => setLotStatusFilter(opt.id)}
+                  >
+                    {opt.label}
+                  </Button>
+                ))}
+              </div>
             </div>
           </div>
         </CardHeader>
         <CardContent>
-          <Accordion type="multiple" className="w-full space-y-4">
+          <Accordion
+            type="multiple"
+            value={expandedMaterialIds}
+            onValueChange={setExpandedMaterialIds}
+            className="w-full space-y-4"
+          >
              {isDataLoading ? (
                <div className="flex items-center justify-center h-48 text-muted-foreground gap-2">
                  <Loader2 className="h-5 w-5 animate-spin" />
                  <span>Caricamento lotti...</span>
                </div>
-             ) : groupedBatches.length > 0 ? (
-              groupedBatches.map((group) => (
+             ) : filteredGroupedBatches.length > 0 ? (
+              filteredGroupedBatches.map((group) => {
+                const showSecondaryKg = shouldShowSecondaryWeight({
+                  unitOfMeasure: group.unitOfMeasure,
+                  conversionFactor: group.conversionFactor,
+                  rapportoKgMt: group.rapportoKgMt,
+                  currentWeightKg: group.currentWeightKg,
+                });
+                return (
                 <AccordionItem value={group.materialId} key={group.materialId} className="border rounded-lg bg-card shadow-sm">
-                  <AccordionTrigger className="p-4 hover:no-underline">
-                    <div className="flex-1 text-left">
-                      <div className="flex items-center gap-2">
-                        <Link href={`/admin/raw-material-management?code=${encodeURIComponent(group.materialCode)}`} className="font-semibold text-lg hover:text-primary hover:underline">
-                          {group.materialCode}
-                        </Link>
-                        <LinkIcon className="h-4 w-4 text-muted-foreground" />
-                        <Badge variant="secondary">{group.lots.length} Lotti</Badge>
+                  <div className="flex items-center justify-between gap-2 pr-4">
+                    <AccordionTrigger className="flex-1 p-4 hover:no-underline">
+                      <div className="flex-1 text-left">
+                        <div className="flex items-center gap-2">
+                          <span className="font-semibold text-lg">{group.materialCode}</span>
+                          <Badge variant="secondary">{group.lots.length} Lotti</Badge>
+                        </div>
+                        <p className="text-sm text-muted-foreground">{group.materialDescription}</p>
                       </div>
-                      <p className="text-sm text-muted-foreground">{group.materialDescription}</p>
+                      <div className="text-right ml-4">
+                        <p className="font-bold text-xl">{formatDisplayStock(group.currentStockUnits, group.unitOfMeasure)} <span className="text-sm font-normal text-muted-foreground">{group.unitOfMeasure.toUpperCase()}</span></p>
+                        {showSecondaryKg && (
+                          <p className="text-xs text-muted-foreground">({formatDisplayStock(group.currentWeightKg, 'kg')} KG)</p>
+                        )}
+                      </div>
+                    </AccordionTrigger>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-8 text-xs"
+                        onClick={() => setEditingBatchInfo({ material: group, batch: null })}
+                      >
+                        <PackagePlus className="mr-1.5 h-3.5 w-3.5" />
+                        Carica Lotto
+                      </Button>
+                      <Button asChild variant="ghost" size="icon" className="h-8 w-8">
+                        <Link
+                          href={`/admin/raw-material-management?code=${encodeURIComponent(group.materialCode)}`}
+                          title="Apri in Gestione Materie Prime"
+                          aria-label={`Apri ${group.materialCode} in Gestione Materie Prime`}
+                        >
+                          <LinkIcon className="h-4 w-4 text-muted-foreground hover:text-primary" />
+                        </Link>
+                      </Button>
                     </div>
-                    <div className="text-right ml-4">
-                      <p className="font-bold text-xl">{formatDisplayStock(group.currentStockUnits, group.unitOfMeasure)} <span className="text-sm font-normal text-muted-foreground">{group.unitOfMeasure.toUpperCase()}</span></p>
-                      <p className="text-xs text-muted-foreground">({formatDisplayStock(group.currentWeightKg, 'kg')} KG)</p>
-                    </div>
-                  </AccordionTrigger>
+                  </div>
                   <AccordionContent className="p-0 border-t">
                     <div className="space-y-2 p-4 bg-muted/50">
                       {group.lots.map((lotInfo) => (
@@ -254,22 +367,33 @@ export default function BatchManagementClientPage({ initialGroupedBatches }: Bat
                                       const isInvBatch = isInventoryManagedBatch(batch);
                                       const isReturn = !isInvBatch && (batch.isReturn || batch.type === 'CARICO_RIENTRO');
                                       const parsedBatchDate = parseRobustDate(batch.date);
+                                      const tareInfo = formatBatchTareLabel({
+                                        tareWeight: batch.tareWeight,
+                                        tareName: batch.tareName,
+                                      });
 
                                       return (
                                         <TableRow key={batch.id} className={cn(batch.isExhausted && "opacity-60 bg-muted/30")}>
                                           <TableCell className="text-xs">{parsedBatchDate ? format(parsedBatchDate, 'dd/MM/yyyy HH:mm', { locale: it }) : 'N/D'}</TableCell>
-                                          <TableCell className="text-[10px] truncate max-w-[140px]" title={batch.ddt}>
-                                            <span>{batch.ddt}</span>
-                                            {isInvBatch && (
-                                              <Badge variant="outline" className="ml-1 text-[8px] h-3.5 px-1 border-indigo-400 text-indigo-600 dark:text-indigo-300">
-                                                RETT. INV.
-                                              </Badge>
-                                            )}
-                                            {isReturn && (
-                                              <Badge variant="secondary" className="ml-1 text-[8px] h-3.5 px-1 bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-950 dark:text-amber-300">
-                                                RIENTRO
-                                              </Badge>
-                                            )}
+                                          <TableCell className="text-[10px] max-w-[180px]" title={batch.ddt}>
+                                            <div className="flex items-center gap-1 flex-wrap">
+                                              <span className="truncate">{batch.ddt}</span>
+                                              {batch.purchaseOrderId && (
+                                                <Badge variant="outline" className="text-[8px] h-3.5 px-1 font-mono text-muted-foreground">
+                                                  PO: {batch.purchaseOrderId}
+                                                </Badge>
+                                              )}
+                                              {isInvBatch && (
+                                                <Badge variant="outline" className="text-[8px] h-3.5 px-1 border-indigo-400 text-indigo-600 dark:text-indigo-300">
+                                                  RETT. INV.
+                                                </Badge>
+                                              )}
+                                              {isReturn && (
+                                                <Badge variant="secondary" className="text-[8px] h-3.5 px-1 bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-950 dark:text-amber-300">
+                                                  RIENTRO
+                                                </Badge>
+                                              )}
+                                            </div>
                                           </TableCell>
                                           <TableCell className="font-mono font-bold">
                                             {formatDisplayStock(batch.netQuantity, group.unitOfMeasure)}
@@ -279,8 +403,17 @@ export default function BatchManagementClientPage({ initialGroupedBatches }: Bat
                                               {formatDisplayStock(batch.currentQuantity ?? 0, group.unitOfMeasure)}
                                             </Badge>
                                           </TableCell>
-                                          <TableCell className="text-xs">{batch.grossWeight !== undefined && batch.grossWeight !== null ? `${batch.grossWeight.toFixed(3)}` : '-'}</TableCell>
-                                          <TableCell className="text-[10px] text-muted-foreground">{batch.tareWeight !== undefined && batch.tareWeight !== null ? `${batch.tareWeight.toFixed(3)}` : '-'}</TableCell>
+                                          <TableCell className="text-xs font-mono">{batch.grossWeight !== undefined && batch.grossWeight !== null ? `${Number(batch.grossWeight).toFixed(2)}` : '-'}</TableCell>
+                                          <TableCell className="text-[10px] text-muted-foreground">
+                                            <div className="flex flex-col">
+                                              <span className="font-mono">{tareInfo.weightText}</span>
+                                              {tareInfo.tareNameText && (
+                                                <span className="text-[10px] text-foreground/80 truncate max-w-[110px]" title={tareInfo.tareNameText}>
+                                                  {tareInfo.tareNameText}
+                                                </span>
+                                              )}
+                                            </div>
+                                          </TableCell>
                                           <TableCell className="text-right space-x-1">
                                             <Button variant="outline" size="icon" className="h-7 w-7" onClick={() => setEditingBatchInfo({material: group, batch: batch})}>
                                               <Edit className="h-3 w-3" />
@@ -301,10 +434,13 @@ export default function BatchManagementClientPage({ initialGroupedBatches }: Bat
                     </div>
                   </AccordionContent>
                 </AccordionItem>
-                ))
+                );
+              })
             ) : (
               <div className="text-center py-10 text-muted-foreground">
-                {searchTerm.length < 2 ? "Digita almeno 2 caratteri per cercare." : "Nessun lotto trovato."}
+                {searchTerm.trim().length < 2 && selectedTypeFilter === 'ALL'
+                  ? "Digita almeno 2 caratteri o seleziona una tipologia per cercare."
+                  : "Nessun lotto trovato."}
               </div>
             )}
           </Accordion>

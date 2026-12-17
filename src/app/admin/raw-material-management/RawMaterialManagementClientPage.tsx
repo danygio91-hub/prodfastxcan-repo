@@ -2,7 +2,7 @@
 "use client";
 
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-
+import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import * as XLSX from 'xlsx';
 import * as z from 'zod';
@@ -22,6 +22,7 @@ import {
   type ScrapRecord,
 } from '@/types';
 import { buildMaterialHistoryMovements } from '@/lib/material-history-utils';
+import { isMaterialCriticalOrLowStock } from '@/lib/batch-view-utils';
 import { Checkbox } from '@/components/ui/checkbox';
 
 import {
@@ -107,7 +108,8 @@ import {
   FileSpreadsheet,
   XCircle,
   RefreshCcw,
-  AlertTriangle
+  AlertTriangle,
+  Package
 } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { cn, parseRobustDate } from '@/lib/utils';
@@ -299,6 +301,7 @@ export default function RawMaterialManagementClientPage({
   const [searchTerm, setSearchTerm] = useState(codeFromUrl || '');
   const debouncedSearchTerm = useDebounce(searchTerm, 600);
   const [selectedTypeFilter, setSelectedTypeFilter] = useState<string>('ALL');
+  const [onlyCritical, setOnlyCritical] = useState(false);
   const [isOrdersDrawerOpen, setIsOrdersDrawerOpen] = useState(false);
 
   const [isPending, setIsPending] = useState(false);
@@ -306,6 +309,7 @@ export default function RawMaterialManagementClientPage({
   const [commitmentDetails, setCommitmentDetails] = useState<CommitmentDetail[]>([]);
   const [isLoadingCommitment, setIsLoadingCommitment] = useState(false);
   const [activeMaterialForDetails, setActiveMaterialForDetails] = useState<string | null>(null);
+  const [activeMaterialUomForDetails, setActiveMaterialUomForDetails] = useState<string>('n');
 
   const [isOrderedDialogOpen, setIsOrderedDialogOpen] = useState(false);
   const [orderedDetails, setOrderedDetails] = useState<OrderedDetail[]>([]);
@@ -546,12 +550,27 @@ export default function RawMaterialManagementClientPage({
     });
   }, [selectedMaterial, isHistoryDialogOpen, historyWithdrawals, effectiveGlobalSettings, showCancelledHistory]);
 
-  const handleOpenCommitmentDetails = async (code: string) => {
-    setActiveMaterialForDetails(code); setIsLoadingCommitment(true); setIsCommitmentDialogOpen(true);
+  const handleOpenCommitmentDetails = async (code: string, uom?: string) => {
+    setActiveMaterialForDetails(code);
+    setActiveMaterialUomForDetails(uom || 'n');
+    setIsLoadingCommitment(true);
+    setIsCommitmentDialogOpen(true);
     try { const details = await getMaterialCommitmentDetails(code); setCommitmentDetails(details); }
     catch (e) { toast({ variant: 'destructive', title: "Errore impegni" }); setIsCommitmentDialogOpen(false); }
     finally { setIsLoadingCommitment(false); }
   };
+
+  const displayedMaterials = useMemo(() => {
+    if (!onlyCritical) return rawMaterials;
+    return rawMaterials.filter((m) => {
+      const s = materialStatus.find((st) => st.id === m.id);
+      return isMaterialCriticalOrLowStock({
+        stock: s ? s.stock : m.currentStockUnits,
+        disponibile: s ? s.disponibile : m.currentStockUnits,
+        minStockLevel: m.minStockLevel,
+      });
+    });
+  }, [rawMaterials, materialStatus, onlyCritical]);
 
   const handleOpenOrderedDetails = async (code: string) => {
     setActiveMaterialForOrderedDetails(code); setIsLoadingOrdered(true); setIsOrderedDialogOpen(true);
@@ -618,6 +637,19 @@ export default function RawMaterialManagementClientPage({
                         ))}
                       </SelectContent>
                     </Select>
+                    <Button
+                      type="button"
+                      variant={onlyCritical ? 'default' : 'outline'}
+                      size="sm"
+                      className={cn(
+                        "h-9",
+                        onlyCritical && "bg-amber-600 hover:bg-amber-700 text-white border-amber-600"
+                      )}
+                      onClick={() => setOnlyCritical((prev) => !prev)}
+                    >
+                      <AlertTriangle className="mr-1.5 h-3.5 w-3.5" />
+                      Solo Sottoscorta / Critici
+                    </Button>
                     <input 
                       type="file" 
                       ref={fileInputRef} 
@@ -670,9 +702,9 @@ export default function RawMaterialManagementClientPage({
                     <TableBody>
                       {isSearching ? (
                         <TableRow><TableCell colSpan={10} className="text-center h-32"><Loader2 className="h-8 w-8 animate-spin mx-auto" /></TableCell></TableRow>
-                      ) : rawMaterials.length === 0 ? (
+                      ) : displayedMaterials.length === 0 ? (
                         <TableRow><TableCell colSpan={10} className="text-center h-24 text-muted-foreground text-sm">Nessun materiale trovato.</TableCell></TableRow>
-                      ) : (rawMaterials.map((m) => {
+                      ) : (displayedMaterials.map((m) => {
                         const s = materialStatus.find(st => st.id === m.id);
                         const matTypeCfg = findMaterialTypeConfig(m.type, effectiveGlobalSettings);
                         return (
@@ -693,11 +725,16 @@ export default function RawMaterialManagementClientPage({
                             <TableCell className="text-xs font-medium text-muted-foreground uppercase">{m.unitOfMeasure}</TableCell>
                             <TableCell className="font-semibold">{formatDisplayStock(s ? s.stock : m.currentStockUnits, m.unitOfMeasure)}</TableCell>
                             <TableCell className="text-xs text-muted-foreground">{m.minStockLevel ? formatDisplayStock(m.minStockLevel, m.unitOfMeasure) : '-'}</TableCell>
-                            <TableCell><button onClick={() => handleOpenCommitmentDetails(m.code)} className="text-amber-600 hover:underline">{s ? formatDisplayStock(s.impegnato, s.unitOfMeasure) : '-'}</button></TableCell>
+                            <TableCell><button onClick={() => handleOpenCommitmentDetails(m.code, m.unitOfMeasure)} className="text-amber-600 hover:underline">{s ? formatDisplayStock(s.impegnato, s.unitOfMeasure) : '-'}</button></TableCell>
                             <TableCell className={cn("font-bold", s && s.disponibile < 0 ? 'text-destructive' : 'text-green-600')}>{s ? formatDisplayStock(s.disponibile, s.unitOfMeasure) : '-'}</TableCell>
                             <TableCell><button onClick={() => handleOpenOrderedDetails(m.code)} className="text-blue-600 hover:underline">{s && s.ordinato > 0 ? formatDisplayStock(s.ordinato, s.unitOfMeasure) : '-'}</button></TableCell>
                           <TableCell className="text-right"><DropdownMenu><DropdownMenuTrigger asChild><Button variant="ghost" size="icon"><MoreVertical className="h-4 w-4" /></Button></DropdownMenuTrigger><DropdownMenuContent align="end">
                             <DropdownMenuItem onSelect={() => openEditMaterialDialog(m)}><Edit className="mr-2 h-4 w-4" /> Modifica</DropdownMenuItem>
+                            <DropdownMenuItem asChild>
+                              <Link href={`/admin/batch-management?code=${encodeURIComponent(m.code)}`}>
+                                <Package className="mr-2 h-4 w-4" /> Vedi Lotti
+                              </Link>
+                            </DropdownMenuItem>
                             <DropdownMenuItem onSelect={() => { setSelectedMaterial(m); setIsBatchDialogOpen(true); }}><PackagePlus className="mr-2 h-4 w-4" /> Carica</DropdownMenuItem>
                             <DropdownMenuItem onSelect={() => { setSelectedMaterial(m); setIsReturnDialogOpen(true); }} className="text-teal-600 focus:text-teal-700 focus:bg-teal-50"><ArrowUpCircle className="mr-2 h-4 w-4" /> Reso Merce</DropdownMenuItem>
                             <DropdownMenuItem onSelect={() => { setSelectedMaterial(m); setIsAdjustStockDialogOpen(true); }}><History className="mr-2 h-4 w-4 text-amber-600" /> <span className="text-amber-600">Aggiusta Stock</span></DropdownMenuItem>
@@ -1012,14 +1049,31 @@ export default function RawMaterialManagementClientPage({
         <DialogContent className="max-w-4xl">
           <DialogHeader><DialogTitle>Dettaglio Impegnato: {activeMaterialForDetails}</DialogTitle></DialogHeader>
           <ScrollArea className="max-h-[60vh] mt-4"><Table><TableHeader><TableRow><TableHead>Commessa</TableHead><TableHead>Articolo</TableHead><TableHead className="text-right">Quantità</TableHead><TableHead>Consegna</TableHead></TableRow></TableHeader>
-            <TableBody>{isLoadingCommitment ? (<TableRow><TableCell colSpan={4} className="text-center h-32"><Loader2 className="h-8 w-8 animate-spin mx-auto" /></TableCell></TableRow>) : commitmentDetails.map((det, idx) => (<TableRow key={idx}><TableCell className="font-mono">{det.jobId}</TableCell><TableCell className="text-xs">{det.articleCode}</TableCell><TableCell className="text-right font-semibold">{det.quantity.toFixed(2)}</TableCell><TableCell>{det.deliveryDate !== 'N/D' ? format(parseISO(det.deliveryDate), 'dd/MM/yy') : 'N/D'}</TableCell></TableRow>))}</TableBody>
+            <TableBody>{isLoadingCommitment ? (<TableRow><TableCell colSpan={4} className="text-center h-32"><Loader2 className="h-8 w-8 animate-spin mx-auto" /></TableCell></TableRow>) : commitmentDetails.map((det, idx) => (<TableRow key={idx}><TableCell className="font-mono">{det.jobId}</TableCell><TableCell className="text-xs">{det.articleCode}</TableCell><TableCell className="text-right font-semibold">{formatDisplayStock(det.quantity, activeMaterialUomForDetails)} {activeMaterialUomForDetails.toUpperCase()}</TableCell><TableCell>{det.deliveryDate !== 'N/D' ? format(parseISO(det.deliveryDate), 'dd/MM/yy') : 'N/D'}</TableCell></TableRow>))}</TableBody>
           </Table></ScrollArea>
         </DialogContent>
       </Dialog>
 
       <Dialog open={isOrderedDialogOpen} onOpenChange={setIsOrderedDialogOpen}>
         <DialogContent className="max-w-4xl">
-          <DialogHeader><DialogTitle>Dettaglio Ordinato: {activeMaterialForOrderedDetails}</DialogTitle></DialogHeader>
+          <DialogHeader>
+            <div className="flex items-center justify-between gap-2 pr-6">
+              <DialogTitle>Dettaglio Ordinato: {activeMaterialForOrderedDetails}</DialogTitle>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-8 text-xs"
+                onClick={() => {
+                  setIsOrderedDialogOpen(false);
+                  setIsOrdersDrawerOpen(true);
+                }}
+              >
+                <Truck className="mr-1.5 h-3.5 w-3.5" />
+                Gestisci Ordini
+              </Button>
+            </div>
+          </DialogHeader>
           <ScrollArea className="max-h-[60vh] mt-4">
             <Table>
               <TableHeader>
@@ -1063,7 +1117,7 @@ export default function RawMaterialManagementClientPage({
                           </div>
                         </TableCell>
                         <TableCell className="text-xs">{det.supplierName}</TableCell>
-                        <TableCell className="text-right font-bold text-primary">{residual.toFixed(2)}</TableCell>
+                        <TableCell className="text-right font-bold text-primary">{formatDisplayStock(residual, det.unit || 'n')} {(det.unit || '').toUpperCase()}</TableCell>
                         <TableCell className={cn("font-medium", isLate && "text-red-600 font-bold")}>
                           {parsedDate ? format(parsedDate, 'dd/MM/yy') : (det.expectedDeliveryDate || 'N/D')}
                         </TableCell>

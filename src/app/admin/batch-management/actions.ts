@@ -9,7 +9,7 @@ import { ensureAdmin, requireAuthenticatedOperator } from '@/lib/server-auth';
 import { getGlobalSettings } from '@/lib/settings-actions';
 import { resolveWithdrawalBaseUnits } from '@/lib/material-history-utils';
 import { normBatchLot } from '@/lib/batch-mutation-guards';
-import type { GlobalSettings } from '@/lib/settings-types';
+import { findMaterialTypeConfig, type GlobalSettings } from '@/lib/settings-types';
 
 export type EnrichedBatch = RawMaterialBatch & {
     materialId: string;
@@ -28,6 +28,7 @@ export type GroupedBatches = {
     materialId: string;
     materialCode: string;
     materialDescription: string;
+    materialType?: string;
     unitOfMeasure: string; // 'n' | 'mt' | 'kg' (configurable)
     conversionFactor?: number;
     rapportoKgMt?: number;
@@ -37,21 +38,65 @@ export type GroupedBatches = {
 };
 
 
-export async function getAllGroupedBatches(searchTerm?: string): Promise<GroupedBatches[]> {
+export async function getAllGroupedBatches(
+    searchTerm?: string,
+    typeFilter?: string
+): Promise<GroupedBatches[]> {
     await ensureAdmin();
     const materialsCol = adminDb.collection('rawMaterials');
-    let materialsSnapshot;
-
     const searchTermLower = (searchTerm || '').toLowerCase().trim();
+    const cleanTypeFilter = (typeFilter || '').trim();
+    const isFilteringByType = Boolean(cleanTypeFilter && cleanTypeFilter.toUpperCase() !== 'ALL');
 
-    // If search term is too short, return empty array to save reads
-    if (searchTerm !== undefined && searchTermLower.length < 2) {
+    // If neither type filter nor >=2 char search is active, return empty array to save reads
+    if (!isFilteringByType && searchTerm !== undefined && searchTermLower.length < 2) {
         return [];
     }
 
+    const globalSettings = await getGlobalSettings();
     let materials: RawMaterial[] = [];
 
-    if (searchTermLower) {
+    if (isFilteringByType) {
+        const targetCfg = findMaterialTypeConfig(cleanTypeFilter, globalSettings);
+        const targetId = (targetCfg?.id || cleanTypeFilter).trim().toUpperCase();
+        const typeVariants = Array.from(
+            new Set(
+                [
+                    cleanTypeFilter,
+                    targetId,
+                    targetId.toLowerCase(),
+                    targetCfg?.id,
+                    targetCfg?.label,
+                    targetCfg?.label?.toUpperCase(),
+                    targetCfg?.label?.toLowerCase(),
+                ].filter((v): v is string => Boolean(v && v.trim()))
+            )
+        ).slice(0, 10);
+
+        const typeSnap = await materialsCol.where('type', 'in', typeVariants).get();
+        let filtered = typeSnap.docs
+            .map(doc => ({ id: doc.id, ...doc.data() } as RawMaterial))
+            .filter(mat => {
+                const matCfg = findMaterialTypeConfig(mat.type, globalSettings);
+                const resolvedId = (matCfg?.id || mat.type || '').trim().toUpperCase();
+                return resolvedId === targetId;
+            });
+
+        if (searchTermLower.length >= 1) {
+            const searchTermUpper = searchTerm!.trim().toUpperCase();
+            filtered = filtered.filter(mat => {
+                const codeNorm = (mat.code_normalized || mat.code || '').toLowerCase();
+                const descNorm = (mat.description || '').toLowerCase();
+                const hasLotMatch = Array.isArray((mat as any).lotCodesNormalized)
+                    ? (mat as any).lotCodesNormalized.some((l: string) => l.includes(searchTermUpper))
+                    : (mat.batches || []).some(b => String(b.lotto || '').toUpperCase().includes(searchTermUpper));
+                return codeNorm.includes(searchTermLower) || descNorm.includes(searchTermLower) || hasLotMatch;
+            });
+        }
+
+        filtered.sort((a, b) => (a.code_normalized || a.code || '').localeCompare(b.code_normalized || b.code || ''));
+        materials = filtered.slice(0, 50);
+    } else if (searchTermLower) {
         // Query 1: Find by material code (limit 20)
         const materialsQuery = materialsCol
             .where('code_normalized', '>=', searchTermLower)
@@ -148,7 +193,6 @@ export async function getAllGroupedBatches(searchTerm?: string): Promise<Grouped
     });
 
     const allGroupedBatches: GroupedBatches[] = [];
-    const globalSettings = await getGlobalSettings();
 
     materials.forEach(rawMaterial => {
         const materialWithdrawals = withdrawalsByMaterial[rawMaterial.id] || [];
@@ -200,6 +244,7 @@ export async function getAllGroupedBatches(searchTerm?: string): Promise<Grouped
             materialId: material.id,
             materialCode: material.code,
             materialDescription: material.description,
+            materialType: material.type,
             unitOfMeasure: material.unitOfMeasure,
             conversionFactor: material.conversionFactor || undefined,
             rapportoKgMt: material.rapportoKgMt || undefined,
