@@ -158,19 +158,33 @@ export function buildMaterialHistoryMovements(params: {
     const { dateIso, dateMs } = toSafeDateInfo(b.date);
     const lottoLabel = String(b.lotto || '').trim() || 'SENZA_LOTTO';
     const qty = Number(b.netQuantity || 0);
+    const ddtUpper = String(b.ddt || '').trim().toUpperCase();
+    const isSsotInvAdjustment =
+      b.type === 'RETTIFICA_INVENTARIO' ||
+      String(b.id || '').startsWith('batch-inv-ssot-') ||
+      ddtUpper === 'RETTIFICA-INV';
+    const isLegacyInitialInventory =
+      !isSsotInvAdjustment && ddtUpper === 'INVENTARIO';
     const isInv =
-      isInventoryManagedBatch(b) ||
-      String(b.ddt || '').trim().toUpperCase() === 'RETTIFICA-INV';
+      isSsotInvAdjustment ||
+      (!isLegacyInitialInventory && isInventoryManagedBatch(b));
     const isAdj =
       !isInv &&
+      !isLegacyInitialInventory &&
       (b.type === 'RETTIFICA' ||
         b.ddt === 'RETTIFICA-STOCK' ||
         b.ddt === 'RETTIFICA INIZIALE');
-    const isReturn = !isInv && !isAdj && Boolean(b.isReturn || b.type === 'CARICO_RIENTRO');
+    const isReturn =
+      !isInv &&
+      !isAdj &&
+      !isLegacyInitialInventory &&
+      Boolean(b.isReturn || b.type === 'CARICO_RIENTRO');
 
     let kind: MaterialHistoryMovementKind = 'CARICO';
     let badgeLabel = 'Carico';
-    let description = `Carico - Lotto: ${lottoLabel}${b.ddt ? ` - DDT: ${b.ddt}` : ''}`;
+    let description = isLegacyInitialInventory
+      ? `Carico Inventario Iniziale - Lotto: ${lottoLabel} - DDT: ${b.ddt}`
+      : `Carico - Lotto: ${lottoLabel}${b.ddt ? ` - DDT: ${b.ddt}` : ''}`;
 
     if (isInv) {
       kind = 'RETTIFICA_INVENTARIO_POS';
@@ -203,7 +217,7 @@ export function buildMaterialHistoryMovements(params: {
       unit: baseUomUpper,
       isCancelled: false,
       isInventoryManaged: isInv,
-      canDelete: !isInv,
+      canDelete: !isInventoryManagedBatch(b),
     });
   }
 
@@ -284,20 +298,18 @@ export function buildMaterialHistoryMovements(params: {
     }
   }
 
+  const linkedBatchRecordIds = new Set(
+    safeBatches
+      .map((b) => String(b?.inventoryRecordId ?? '').trim())
+      .filter(Boolean)
+  );
+
   const safeInventoryRecords = (
     Array.isArray(params.inventoryRecords) ? params.inventoryRecords : []
   ).filter((r) => (targetLotNorm ? normBatchLot(r?.lotto) === targetLotNorm : true));
 
   for (const r of safeInventoryRecords) {
     if (!r || r.status !== 'approved') continue;
-
-    // Solo i record approvati con Delta = 0 (NONE) generano la riga punto fermo "Verifica Inventario":
-    // quelli con Delta != 0 sono già rappresentati dal sub-batch o dallo scarico SSoT.
-    const actionType = r.ledgerActionType;
-    const isZeroDelta =
-      actionType === 'NONE' ||
-      (!actionType && Math.abs(Number(r.deltaApplied ?? (r as any).delta ?? 0)) <= 0.0001);
-    if (!isZeroDelta) continue;
 
     const rawCheckDate =
       (r as any).timestamp ??
@@ -308,9 +320,37 @@ export function buildMaterialHistoryMovements(params: {
     const { dateIso, dateMs } = toSafeDateInfo(rawCheckDate);
     const lottoLabel = String(r.lotto || '').trim() || 'SENZA_LOTTO';
     const countedVal = Number(r.countedUnits ?? r.inputQuantity ?? 0);
+
+    // Solo i record approvati con Delta = 0 esplicito (ledgerActionType === 'NONE' oppure deltaApplied/delta === 0 senza batch collegato)
+    // generano la riga punto fermo "Verifica Inventario". I record legacy 2025 privi di delta/ledgerActionType vengono esclusi.
+    const actionType = r.ledgerActionType;
+    const explicitDelta =
+      typeof r.deltaApplied === 'number' && Number.isFinite(r.deltaApplied)
+        ? r.deltaApplied
+        : typeof (r as any).delta === 'number' && Number.isFinite((r as any).delta)
+          ? (r as any).delta
+          : null;
+    const hasLinkedBatch =
+      Boolean(r.id && linkedBatchRecordIds.has(String(r.id))) ||
+      safeBatches.some((b) => {
+        if (!b || normBatchLot(b.lotto) !== normBatchLot(r.lotto)) return false;
+        const bMs = toSafeDateInfo(b.date).dateMs;
+        const sameMinute = bMs > 0 && dateMs > 0 && Math.abs(bMs - dateMs) <= 120_000;
+        const sameQty = Math.abs(Number(b.netQuantity || 0) - countedVal) <= 0.01;
+        return sameMinute && sameQty;
+      });
+
+    const isZeroDelta =
+      actionType === 'NONE' ||
+      (!actionType &&
+        explicitDelta !== null &&
+        Math.abs(explicitDelta) <= 0.0001 &&
+        !hasLinkedBatch);
+    if (!isZeroDelta) continue;
+
     const countedText = formatDisplayStock(countedVal, baseUom);
-    const sessionPart = r.sessionName ? ` (${r.sessionName})` : '';
     const opPart = r.operatorName ? ` • Op: ${r.operatorName}` : '';
+    const sessionPart = r.sessionName ? ` • ${r.sessionName}` : '';
 
     allMovements.push({
       id: String(r.id || `inv-check-${lottoLabel}-${dateMs}`),
@@ -320,7 +360,7 @@ export function buildMaterialHistoryMovements(params: {
       dateIso,
       dateMs,
       lotto: lottoLabel,
-      description: `Verifica fisica allineata a ${countedText} ${baseUomUpper}${sessionPart}${opPart}`,
+      description: `Allineato a ${countedText} ${baseUomUpper}${opPart}${sessionPart}`,
       signedQuantity: 0,
       signedBaseUnits: 0,
       unit: baseUomUpper,

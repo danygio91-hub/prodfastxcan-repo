@@ -1049,7 +1049,7 @@ export default function RawMaterialManagementClientPage({
                             )}
                           </div>
                         </TableCell>
-                        <TableCell className="text-xs truncate max-w-sm" title={mov.description}>{mov.description}</TableCell>
+                        <TableCell className="text-xs whitespace-normal break-words max-w-md" title={mov.description}>{mov.description}</TableCell>
                         <TableCell className={cn("text-right font-mono font-semibold whitespace-nowrap", isCheck ? 'text-cyan-700 dark:text-cyan-300' : isPositive ? 'text-green-600' : 'text-destructive')}>
                           {!isCheck && isPositive ? '+' : ''}{formatDisplayStock(mov.signedQuantity, mov.unit.toLowerCase())} {mov.unit}
                         </TableCell>

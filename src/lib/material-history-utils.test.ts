@@ -327,14 +327,51 @@ describe('FASE 145-B: material-history-utils', () => {
     expect(checkRow.signedQuantity).toBe(0);
     expect(checkRow.canDelete).toBe(false);
     expect(checkRow.dateIso).toBe('2026-10-12T14:30:00.000Z');
-    expect(checkRow.description).toContain('9.60 KG');
-    expect(checkRow.description).toContain('Claudio');
-    expect(checkRow.description).toContain('Inventario Ottobre 2026');
+    expect(checkRow.description).toBe(
+      'Allineato a 9.60 KG • Op: Claudio • Inventario Ottobre 2026'
+    );
 
     // Totali invariati (Verifica Inventario = 0)
     expect(res.totalLoaded).toBe(12);
     expect(res.totalWithdrawn).toBe(0.4);
     expect(res.balance).toBe(11.6);
+  });
+
+  it('record legacy 2025 (senza ledgerActionType/delta) affiancato a batch iniziale INVENTARIO produce 1 sola riga Carico e nessun falso Verifica Inventario', () => {
+    const legacy2025Batch: RawMaterialBatch = {
+      id: 'batch-1766044800000',
+      inventoryRecordId: 'inv-2025-old',
+      lotto: 'L-2025',
+      date: '2025-12-18T08:00:00.000Z',
+      ddt: 'INVENTARIO',
+      netQuantity: 12.5,
+      grossWeight: 12.5,
+      tareWeight: 0,
+    };
+    const legacy2025Record: Partial<InventoryRecord> = {
+      id: 'inv-2025-old',
+      materialId: 'm1',
+      lotto: 'L-2025',
+      status: 'approved',
+      inputQuantity: 12.5,
+      recordedAt: '2025-12-18T08:00:00.000Z',
+      operatorName: 'Operatore 2025',
+    };
+
+    const res = buildMaterialHistoryMovements({
+      batches: [legacy2025Batch],
+      withdrawals: [],
+      inventoryRecords: [legacy2025Record],
+      unitOfMeasure: 'kg',
+    });
+
+    expect(res.movements).toHaveLength(1);
+    expect(res.movements[0].kind).toBe('CARICO');
+    expect(res.movements[0].badgeLabel).toBe('Carico');
+    expect(res.movements[0].description).toContain('Carico Inventario Iniziale');
+    expect(res.movements[0].description).toContain('DDT: INVENTARIO');
+    expect(res.totalLoaded).toBe(12.5);
+    expect(res.balance).toBe(12.5);
   });
 });
 
