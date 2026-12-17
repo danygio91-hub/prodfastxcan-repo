@@ -1,0 +1,298 @@
+import type { MaterialWithdrawal, RawMaterialBatch } from '@/types';
+import type { GlobalSettings } from './settings-types';
+import {
+  isInventoryManagedBatch,
+  isInventoryManagedWithdrawal,
+  normBatchLot,
+} from './batch-mutation-guards';
+import { resolveStrictWeightFactor } from './stock-logic';
+import { parseRobustDate } from './utils';
+
+export type MaterialHistoryMovementKind =
+  | 'CARICO'
+  | 'RIENTRO'
+  | 'RETTIFICA_INVENTARIO_POS'
+  | 'RETTIFICA_INVENTARIO_NEG'
+  | 'AGGIUSTAMENTO_POS'
+  | 'AGGIUSTAMENTO_NEG'
+  | 'SCARICO';
+
+export interface MaterialHistoryMovement {
+  id: string;
+  sourceType: 'batch' | 'withdrawal';
+  kind: MaterialHistoryMovementKind;
+  badgeLabel: string;
+  dateIso: string;
+  dateMs: number;
+  lotto: string;
+  description: string;
+  signedQuantity: number;
+  signedBaseUnits: number;
+  unit: string;
+  isCancelled: boolean;
+  isInventoryManaged: boolean;
+  canDelete: boolean;
+}
+
+export interface MaterialHistoryResult {
+  movements: MaterialHistoryMovement[];
+  totalLoaded: number;
+  totalWithdrawn: number;
+  balance: number;
+  hasFifoDeficit: boolean;
+  cancelledCount: number;
+}
+
+/**
+ * Calcola in unità base il valore effettivo di un movimento `MaterialWithdrawal`,
+ * gestendo anche eventuali scarichi legacy in KG dove `consumedUnits` è 0/assente
+ * ma `consumedWeight > 0`.
+ */
+export function resolveWithdrawalBaseUnits(
+  w: Partial<MaterialWithdrawal>,
+  material: {
+    unitOfMeasure?: string;
+    type?: string;
+    conversionFactor?: number | null;
+    rapportoKgMt?: number | null;
+  },
+  globalSettings?: Partial<GlobalSettings> | null
+): {
+  baseUnits: number;
+  displayQty: number;
+  displayUnit: string;
+} {
+  const baseUom = String(material.unitOfMeasure || 'kg').trim().toLowerCase();
+  const baseUomUpper = baseUom.toUpperCase();
+
+  const hasUnits =
+    w.consumedUnits !== undefined &&
+    w.consumedUnits !== null &&
+    Number.isFinite(Number(w.consumedUnits)) &&
+    Math.abs(Number(w.consumedUnits)) > 1e-6;
+
+  const hasWeight =
+    w.consumedWeight !== undefined &&
+    w.consumedWeight !== null &&
+    Number.isFinite(Number(w.consumedWeight)) &&
+    Math.abs(Number(w.consumedWeight)) > 1e-6;
+
+  if (hasUnits) {
+    const units = Number(w.consumedUnits);
+    return {
+      baseUnits: units,
+      displayQty: units,
+      displayUnit: baseUomUpper,
+    };
+  }
+
+  if (hasWeight) {
+    const weight = Number(w.consumedWeight);
+    if (baseUom === 'kg') {
+      return {
+        baseUnits: weight,
+        displayQty: weight,
+        displayUnit: 'KG',
+      };
+    }
+    const factor = resolveStrictWeightFactor(material as any, globalSettings);
+    const convertedUnits = factor > 0 ? Number((weight / factor).toFixed(3)) : 0;
+    return {
+      baseUnits: convertedUnits,
+      displayQty: weight,
+      displayUnit: 'KG',
+    };
+  }
+
+  return {
+    baseUnits: 0,
+    displayQty: 0,
+    displayUnit: baseUomUpper,
+  };
+}
+
+function toSafeDateInfo(rawDate: unknown): { dateIso: string; dateMs: number } {
+  const d = parseRobustDate(rawDate);
+  if (!d) return { dateIso: '', dateMs: 0 };
+  return { dateIso: d.toISOString(), dateMs: d.getTime() };
+}
+
+/**
+ * Costruisce lo storico unificato e deterministico per un materiale o singolo lotto,
+ * condiviso tra Gestione Lotti (`batch-management`) e Gestione Materie Prime (`raw-material-management`).
+ */
+export function buildMaterialHistoryMovements(params: {
+  batches?: RawMaterialBatch[] | null;
+  withdrawals?: MaterialWithdrawal[] | null;
+  unitOfMeasure?: string;
+  materialType?: string;
+  conversionFactor?: number | null;
+  rapportoKgMt?: number | null;
+  globalSettings?: Partial<GlobalSettings> | null;
+  lottoFilter?: string | null;
+  includeCancelled?: boolean;
+}): MaterialHistoryResult {
+  const baseUom = String(params.unitOfMeasure || 'kg').trim().toLowerCase();
+  const baseUomUpper = baseUom.toUpperCase();
+  const includeCancelled = Boolean(params.includeCancelled);
+  const targetLotNorm = params.lottoFilter ? normBatchLot(params.lottoFilter) : null;
+
+  const safeBatches = (Array.isArray(params.batches) ? params.batches : []).filter((b) =>
+    targetLotNorm ? normBatchLot(b?.lotto) === targetLotNorm : true
+  );
+  const safeWithdrawals = (Array.isArray(params.withdrawals) ? params.withdrawals : []).filter(
+    (w) => (targetLotNorm ? normBatchLot(w?.lotto) === targetLotNorm : true)
+  );
+
+  let totalLoaded = 0;
+  let totalWithdrawn = 0;
+  let cancelledCount = 0;
+  const allMovements: MaterialHistoryMovement[] = [];
+
+  for (const b of safeBatches) {
+    if (!b) continue;
+    const { dateIso, dateMs } = toSafeDateInfo(b.date);
+    const lottoLabel = String(b.lotto || '').trim() || 'SENZA_LOTTO';
+    const qty = Number(b.netQuantity || 0);
+    const isInv =
+      isInventoryManagedBatch(b) ||
+      String(b.ddt || '').trim().toUpperCase() === 'RETTIFICA-INV';
+    const isAdj =
+      !isInv &&
+      (b.type === 'RETTIFICA' ||
+        b.ddt === 'RETTIFICA-STOCK' ||
+        b.ddt === 'RETTIFICA INIZIALE');
+    const isReturn = !isInv && !isAdj && Boolean(b.isReturn || b.type === 'CARICO_RIENTRO');
+
+    let kind: MaterialHistoryMovementKind = 'CARICO';
+    let badgeLabel = 'Carico';
+    let description = `Carico - Lotto: ${lottoLabel}${b.ddt ? ` - DDT: ${b.ddt}` : ''}`;
+
+    if (isInv) {
+      kind = 'RETTIFICA_INVENTARIO_POS';
+      badgeLabel = 'Rettifica Inventario (+)';
+      description = `Rettifica Inventario (+) - Lotto: ${lottoLabel}${b.ddt ? ` (${b.ddt})` : ''}`;
+    } else if (isAdj) {
+      kind = 'AGGIUSTAMENTO_POS';
+      badgeLabel = 'Aggiustamento (+)';
+      description = `Aggiustamento stock (+) - Lotto: ${lottoLabel}${b.ddt ? ` (${b.ddt})` : ''}`;
+    } else if (isReturn) {
+      kind = 'RIENTRO';
+      badgeLabel = 'Rientro';
+      const noteText = b.notes ? ` - ${b.notes}` : '';
+      description = `Rientro - Lotto: ${lottoLabel}${b.ddt ? ` - DDT: ${b.ddt}` : ''}${noteText}`;
+    }
+
+    totalLoaded += qty;
+
+    allMovements.push({
+      id: b.id,
+      sourceType: 'batch',
+      kind,
+      badgeLabel,
+      dateIso,
+      dateMs,
+      lotto: lottoLabel,
+      description,
+      signedQuantity: qty,
+      signedBaseUnits: qty,
+      unit: baseUomUpper,
+      isCancelled: false,
+      isInventoryManaged: isInv,
+      canDelete: !isInv,
+    });
+  }
+
+  for (const w of safeWithdrawals) {
+    if (!w) continue;
+    const isCancelled = w.status === 'cancelled';
+    if (isCancelled) cancelledCount++;
+
+    const { dateIso, dateMs } = toSafeDateInfo(w.withdrawalDate);
+    const lottoLabel = String(w.lotto || '').trim() || 'SENZA_LOTTO';
+    const isInv = isInventoryManagedWithdrawal(w);
+
+    const { baseUnits, displayQty, displayUnit } = resolveWithdrawalBaseUnits(
+      w,
+      {
+        unitOfMeasure: baseUom,
+        type: params.materialType,
+        conversionFactor: params.conversionFactor,
+        rapportoKgMt: params.rapportoKgMt,
+      },
+      params.globalSettings
+    );
+
+    let kind: MaterialHistoryMovementKind = 'SCARICO';
+    let badgeLabel = 'Scarico';
+    let signedQuantity = -Math.abs(displayQty);
+    let signedBaseUnits = -Math.abs(baseUnits);
+
+    if (isInv) {
+      kind = 'RETTIFICA_INVENTARIO_NEG';
+      badgeLabel = 'Rettifica Inventario (-)';
+    } else if (w.source === 'adjustment') {
+      if (baseUnits < 0 || displayQty < 0) {
+        kind = 'AGGIUSTAMENTO_POS';
+        badgeLabel = 'Aggiustamento (+)';
+        signedQuantity = Math.abs(displayQty);
+        signedBaseUnits = Math.abs(baseUnits);
+      } else {
+        kind = 'AGGIUSTAMENTO_NEG';
+        badgeLabel = 'Aggiustamento (-)';
+      }
+    }
+
+    const pfs = Array.isArray(w.jobOrderPFs) ? w.jobOrderPFs.filter(Boolean) : [];
+    const baseDesc =
+      pfs.length > 0
+        ? `Commesse: ${pfs.join(', ')}`
+        : w.notes?.trim() || (isInv ? 'Rettifica Inventario (-)' : 'Prelievo / Scarico');
+    const opSuffix =
+      w.operatorName && !isInv ? ` • Op: ${w.operatorName}` : '';
+    const description = `${baseDesc}${opSuffix}`;
+
+    if (!isCancelled) {
+      if (signedBaseUnits >= 0) {
+        totalLoaded += signedBaseUnits;
+      } else {
+        totalWithdrawn += Math.abs(signedBaseUnits);
+      }
+    }
+
+    if (!isCancelled || includeCancelled) {
+      allMovements.push({
+        id: w.id,
+        sourceType: 'withdrawal',
+        kind,
+        badgeLabel,
+        dateIso,
+        dateMs,
+        lotto: lottoLabel,
+        description,
+        signedQuantity,
+        signedBaseUnits,
+        unit: displayUnit,
+        isCancelled,
+        isInventoryManaged: isInv,
+        canDelete: !isCancelled && !isInv,
+      });
+    }
+  }
+
+  allMovements.sort((a, b) => b.dateMs - a.dateMs);
+
+  const roundedLoaded = Number(totalLoaded.toFixed(3));
+  const roundedWithdrawn = Number(totalWithdrawn.toFixed(3));
+  const balance = Number((roundedLoaded - roundedWithdrawn).toFixed(3));
+
+  return {
+    movements: allMovements,
+    totalLoaded: roundedLoaded,
+    totalWithdrawn: roundedWithdrawn,
+    balance,
+    hasFifoDeficit: balance < -0.001,
+    cancelledCount,
+  };
+}
+

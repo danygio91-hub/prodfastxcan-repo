@@ -66,9 +66,18 @@ export async function recalculateMaterialStock(
         };
     });
 
+    const lotCodesNormalized = Array.from(
+        new Set(
+            syncedBatches
+                .map((b) => String(b.lotto ?? '').trim().toUpperCase())
+                .filter((code) => code.length > 0 && code !== 'SENZA_LOTTO')
+        )
+    );
+
     // 3. Extract values for update
     const updateData = {
         batches: syncedBatches,
+        lotCodesNormalized,
         currentStockUnits: hydrated.currentStockUnits,
         currentWeightKg: hydrated.currentWeightKg,
         stock: hydrated.currentStockUnits // Legacy field sync

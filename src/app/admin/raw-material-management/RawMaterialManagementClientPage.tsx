@@ -16,10 +16,13 @@ import PurchaseOrderDrawer from '@/components/admin/PurchaseOrderDrawer';
 import { useMasterData } from '@/contexts/MasterDataProvider';
 
 import {
+  type MaterialWithdrawal,
   type RawMaterial,
   type RawMaterialType,
   type ScrapRecord,
 } from '@/types';
+import { buildMaterialHistoryMovements } from '@/lib/material-history-utils';
+import { Checkbox } from '@/components/ui/checkbox';
 
 import {
   saveRawMaterial,
@@ -112,15 +115,6 @@ import { formatDisplayStock } from '@/lib/utils';
 import BatchFormDialog from '../batch-management/BatchFormDialog';
 import { type GroupedBatches } from '../batch-management/actions';
 import { useDebounce } from '../../../hooks/use-debounce';
-
-type Movement = {
-  type: 'Carico' | 'Scarico';
-  date: string;
-  description: string;
-  quantity: number;
-  unit: string;
-  id: string;
-};
 
 const optionalDecimalTextSchema = z
   .string()
@@ -331,7 +325,9 @@ export default function RawMaterialManagementClientPage({
   const [isAdjustStockDialogOpen, setIsAdjustStockDialogOpen] = useState(false);
   const [isReturnDialogOpen, setIsReturnDialogOpen] = useState(false);
   const [selectedMaterial, setSelectedMaterial] = useState<RawMaterial | null>(null);
-  const [materialMovements, setMaterialMovements] = useState<Movement[]>([]);
+  const [historyWithdrawals, setHistoryWithdrawals] = useState<MaterialWithdrawal[]>([]);
+  const [isHistoryLoading, setIsHistoryLoading] = useState(false);
+  const [showCancelledHistory, setShowCancelledHistory] = useState(false);
   const [importReport, setImportReport] = useState<RawMaterialsValidationReport | null>(null);
   const [isImporting, setIsImporting] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -522,37 +518,33 @@ export default function RawMaterialManagementClientPage({
 
   const handleOpenHistoryDialog = async (material: RawMaterial) => {
     setSelectedMaterial(material);
+    setHistoryWithdrawals([]);
+    setShowCancelledHistory(false);
     setIsHistoryDialogOpen(true);
-    setMaterialMovements([]);
+    setIsHistoryLoading(true);
     try {
       const withdrawals = await getMaterialWithdrawalsForMaterial(material.id);
-      const combined: Movement[] = [
-        ...(material.batches || []).map((b): Movement => ({
-          type: 'Carico',
-          date: b.date,
-          description: b.inventoryRecordId ? `Inventario - Lotto: ${b.lotto || 'N/D'}` : `${b.isReturn ? 'Rientro' : 'Carico'} - Lotto: ${b.lotto || 'N/D'}`,
-          quantity: b.netQuantity,
-          unit: material.unitOfMeasure.toUpperCase(),
-          id: b.id,
-        })),
-        ...withdrawals
-          .filter((w) => w.status !== 'cancelled')
-          .map((w): Movement => {
-            const parsedDate = parseRobustDate(w.withdrawalDate);
-            const isoDate = parsedDate ? parsedDate.toISOString() : new Date().toISOString();
-            return {
-              type: 'Scarico',
-              date: isoDate,
-              description: w.jobOrderPFs?.length ? w.jobOrderPFs.join(', ') : (w.notes || 'Scarico'),
-              quantity: -(w.consumedUnits || w.consumedWeight || 0),
-              unit: w.consumedUnits ? material.unitOfMeasure.toUpperCase() : 'KG',
-              id: w.id,
-            };
-          }),
-      ];
-      setMaterialMovements(combined.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime()));
-    } catch (error) { toast({ variant: 'destructive', title: 'Errore storico' }); }
+      setHistoryWithdrawals(withdrawals);
+    } catch (error) {
+      toast({ variant: 'destructive', title: 'Errore storico' });
+    } finally {
+      setIsHistoryLoading(false);
+    }
   };
+
+  const materialHistorySummary = useMemo(() => {
+    if (!selectedMaterial || !isHistoryDialogOpen) return null;
+    return buildMaterialHistoryMovements({
+      batches: selectedMaterial.batches,
+      withdrawals: historyWithdrawals,
+      unitOfMeasure: selectedMaterial.unitOfMeasure,
+      materialType: selectedMaterial.type,
+      conversionFactor: selectedMaterial.conversionFactor,
+      rapportoKgMt: selectedMaterial.rapportoKgMt,
+      globalSettings: effectiveGlobalSettings,
+      includeCancelled: showCancelledHistory,
+    });
+  }, [selectedMaterial, isHistoryDialogOpen, historyWithdrawals, effectiveGlobalSettings, showCancelledHistory]);
 
   const handleOpenCommitmentDetails = async (code: string) => {
     setActiveMaterialForDetails(code); setIsLoadingCommitment(true); setIsCommitmentDialogOpen(true);
@@ -925,10 +917,94 @@ export default function RawMaterialManagementClientPage({
 
       <Dialog open={isHistoryDialogOpen} onOpenChange={setIsHistoryDialogOpen}>
         <DialogContent className="sm:max-w-4xl">
-          <DialogHeader><DialogTitle>Storico: {selectedMaterial?.code}</DialogTitle></DialogHeader>
-          <ScrollArea className="max-h-[60vh]"><Table><TableHeader><TableRow><TableHead>Data</TableHead><TableHead>Tipo</TableHead><TableHead>Descrizione</TableHead><TableHead className="text-right">Quantità</TableHead></TableRow></TableHeader>
-            <TableBody>{materialMovements.map((m, idx) => (<TableRow key={idx}><TableCell>{format(parseISO(m.date), 'dd/MM/yy HH:mm')}</TableCell><TableCell><Badge>{m.type}</Badge></TableCell><TableCell className="text-xs truncate max-w-sm">{m.description}</TableCell><TableCell className={cn("text-right font-mono", m.type === 'Carico' ? 'text-green-600' : 'text-destructive')}>{m.quantity.toFixed(2)} {m.unit}</TableCell></TableRow>))}</TableBody>
-          </Table></ScrollArea>
+          <DialogHeader>
+            <DialogTitle>Storico: {selectedMaterial?.code}</DialogTitle>
+            {materialHistorySummary && selectedMaterial && (
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2 text-xs">
+                <div className="flex flex-wrap items-center gap-3">
+                  <span className="text-muted-foreground">
+                    Carico totale: <strong className="text-green-600 font-mono">{formatDisplayStock(materialHistorySummary.totalLoaded, selectedMaterial.unitOfMeasure)} {selectedMaterial.unitOfMeasure.toUpperCase()}</strong>
+                  </span>
+                  <span className="text-muted-foreground">
+                    Scarico totale: <strong className="text-destructive font-mono">{formatDisplayStock(materialHistorySummary.totalWithdrawn, selectedMaterial.unitOfMeasure)} {selectedMaterial.unitOfMeasure.toUpperCase()}</strong>
+                  </span>
+                  <span className="text-muted-foreground">
+                    Saldo: <strong className={cn("font-mono", materialHistorySummary.hasFifoDeficit ? "text-destructive" : "text-primary")}>{formatDisplayStock(materialHistorySummary.balance, selectedMaterial.unitOfMeasure)} {selectedMaterial.unitOfMeasure.toUpperCase()}</strong>
+                  </span>
+                  {materialHistorySummary.hasFifoDeficit && (
+                    <Badge variant="destructive" className="text-[10px]">Deficit storico FIFO</Badge>
+                  )}
+                </div>
+                {materialHistorySummary.cancelledCount > 0 && (
+                  <label className="flex items-center gap-2 cursor-pointer select-none text-muted-foreground">
+                    <Checkbox
+                      checked={showCancelledHistory}
+                      onCheckedChange={(v) => setShowCancelledHistory(Boolean(v))}
+                    />
+                    <span>Mostra storni ({materialHistorySummary.cancelledCount})</span>
+                  </label>
+                )}
+              </div>
+            )}
+          </DialogHeader>
+          <ScrollArea className="max-h-[60vh]">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Data</TableHead>
+                  <TableHead>Lotto</TableHead>
+                  <TableHead>Tipo</TableHead>
+                  <TableHead>Descrizione</TableHead>
+                  <TableHead className="text-right">Quantità</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {isHistoryLoading ? (
+                  <TableRow><TableCell colSpan={5} className="h-24 text-center"><Loader2 className="h-5 w-5 animate-spin mx-auto" /></TableCell></TableRow>
+                ) : materialHistorySummary && materialHistorySummary.movements.length > 0 ? (
+                  materialHistorySummary.movements.map((mov) => {
+                    const parsedDate = parseRobustDate(mov.dateIso);
+                    const isPositive = mov.signedQuantity >= 0;
+                    const badgeClass =
+                      mov.kind === 'RIENTRO'
+                        ? 'bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-950 dark:text-amber-300'
+                        : mov.kind === 'RETTIFICA_INVENTARIO_POS' || mov.kind === 'RETTIFICA_INVENTARIO_NEG'
+                          ? 'bg-indigo-100 text-indigo-800 border-indigo-300 dark:bg-indigo-950 dark:text-indigo-300'
+                          : mov.kind === 'AGGIUSTAMENTO_POS' || mov.kind === 'AGGIUSTAMENTO_NEG'
+                            ? 'bg-sky-100 text-sky-800 border-sky-300 dark:bg-sky-950 dark:text-sky-300'
+                            : '';
+                    return (
+                      <TableRow key={`${mov.sourceType}-${mov.id}`} className={cn(mov.isCancelled && "opacity-50 line-through")}>
+                        <TableCell className="text-xs whitespace-nowrap">
+                          {parsedDate ? format(parsedDate, 'dd/MM/yy HH:mm') : 'N/D'}
+                        </TableCell>
+                        <TableCell className="font-mono text-xs">{mov.lotto}</TableCell>
+                        <TableCell>
+                          <div className="flex items-center gap-1 flex-wrap">
+                            <Badge
+                              variant={mov.kind === 'SCARICO' || mov.kind === 'RETTIFICA_INVENTARIO_NEG' ? 'destructive' : (mov.kind === 'CARICO' ? 'default' : 'secondary')}
+                              className={badgeClass}
+                            >
+                              {mov.badgeLabel}
+                            </Badge>
+                            {mov.isCancelled && (
+                              <Badge variant="outline" className="text-[10px]">Stornato</Badge>
+                            )}
+                          </div>
+                        </TableCell>
+                        <TableCell className="text-xs truncate max-w-sm" title={mov.description}>{mov.description}</TableCell>
+                        <TableCell className={cn("text-right font-mono font-semibold whitespace-nowrap", isPositive ? 'text-green-600' : 'text-destructive')}>
+                          {isPositive ? '+' : ''}{formatDisplayStock(mov.signedQuantity, mov.unit.toLowerCase())} {mov.unit}
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })
+                ) : (
+                  <TableRow><TableCell colSpan={5} className="h-24 text-center text-muted-foreground">Nessun movimento registrato.</TableCell></TableRow>
+                )}
+              </TableBody>
+            </Table>
+          </ScrollArea>
         </DialogContent>
       </Dialog>
 

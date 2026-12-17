@@ -1,8 +1,8 @@
 "use client";
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { useRouter } from 'next/navigation';
-import { format, parseISO } from 'date-fns';
+import { format } from 'date-fns';
 import { it } from 'date-fns/locale';
 import { useToast } from '@/hooks/use-toast';
 
@@ -21,7 +21,16 @@ import {
   ChevronRight, 
   LinkIcon 
 } from 'lucide-react';
-import { type GroupedBatches, type EnrichedBatch, getMaterialWithdrawalsForMaterial, getAllGroupedBatches } from './actions';
+import {
+  type GroupedBatches,
+  type EnrichedBatch,
+  type MaterialHistoryPayload,
+  getMaterialHistoryData,
+  getAllGroupedBatches,
+} from './actions';
+import { buildMaterialHistoryMovements } from '@/lib/material-history-utils';
+import { isInventoryManagedBatch } from '@/lib/batch-mutation-guards';
+import { Checkbox } from '@/components/ui/checkbox';
 import { Badge } from '@/components/ui/badge';
 import Link from 'next/link';
 import { 
@@ -45,19 +54,9 @@ import {
   DialogContent 
 } from '@/components/ui/dialog';
 import { ScrollArea } from '@/components/ui/scroll-area';
-import { cn } from '@/lib/utils';
+import { cn, formatDisplayStock, parseRobustDate } from '@/lib/utils';
 import { deleteSingleWithdrawalAndRestoreStock, deleteBatchFromRawMaterial } from '../raw-material-management/actions';
-import { formatDisplayStock } from '@/lib/utils';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
-
-type Movement = {
-  type: 'Carico' | 'Scarico' | 'Rientro';
-  date: string; 
-  description: string;
-  quantity: number; 
-  unit: string;
-  id: string; 
-};
 
 interface BatchManagementClientPageProps {
   initialGroupedBatches: GroupedBatches[];
@@ -71,7 +70,9 @@ export default function BatchManagementClientPage({ initialGroupedBatches }: Bat
   const [batchToDelete, setBatchToDelete] = useState<{materialId: string, batchId: string} | null>(null);
   const [isHistoryDialogOpen, setIsHistoryDialogOpen] = useState(false);
   const [historyDialogData, setHistoryDialogData] = useState<{ material: GroupedBatches, lotto: string | null } | null>(null);
-  const [materialMovements, setMaterialMovements] = useState<Movement[]>([]);
+  const [historyPayload, setHistoryPayload] = useState<MaterialHistoryPayload | null>(null);
+  const [isHistoryLoading, setIsHistoryLoading] = useState(false);
+  const [showCancelledHistory, setShowCancelledHistory] = useState(false);
   const [withdrawalToDelete, setWithdrawalToDelete] = useState<string | null>(null);
 
   const { toast } = useToast();
@@ -79,66 +80,36 @@ export default function BatchManagementClientPage({ initialGroupedBatches }: Bat
   const handleOpenHistoryDialog = useCallback(async (material: GroupedBatches, lotto: string | null, isRefresh: boolean = false) => {
     if (!isRefresh) {
       setHistoryDialogData({ material, lotto });
-      setMaterialMovements([]);
+      setHistoryPayload(null);
+      setShowCancelledHistory(false);
       setIsHistoryDialogOpen(true);
     }
-    
+    setIsHistoryLoading(true);
     try {
-      const norm = (s?: string | null) => (s || 'SENZA_LOTTO').trim().toUpperCase();
-      const withdrawals = await getMaterialWithdrawalsForMaterial(material.materialId, lotto);
-      const currentMaterialStateResponse = await getAllGroupedBatches(material.materialCode);
-      const currentMaterialState = currentMaterialStateResponse.find(g => g.materialId === material.materialId) || material;
-      const targetLotto = norm(lotto);
-      const lotInfo = currentMaterialState.lots.find(l => norm(l.lotto) === targetLotto);
-      const lotBatches = lotInfo ? lotInfo.batches : [];
-      
-      const combinedMovements: Movement[] = [
-        ...lotBatches.map((b): Movement => {
-          const isReturn = b.isReturn || b.type === 'CARICO_RIENTRO';
-          const description = b.inventoryRecordId 
-            ? `Inventario - Lotto: ${b.lotto || 'INV'}` 
-            : isReturn 
-              ? `Rientro Terzista / Ricarico - DDT: ${b.ddt || 'N/D'}` 
-              : `Carico Iniziale - Lotto: ${b.lotto || 'N/D'} - DDT: ${b.ddt || 'N/D'}`;
-
-          return { 
-            type: isReturn ? 'Rientro' : 'Carico', 
-            date: b.date, 
-            description: description, 
-            quantity: b.netQuantity, 
-            unit: material.unitOfMeasure.toUpperCase(), 
-            id: b.id 
-          };
-        }),
-        ...withdrawals
-          .filter(w => w.status !== 'cancelled')
-          .map((w): Movement => {
-            const quantity = w.consumedUnits || w.consumedWeight || 0;
-            const unit = w.consumedUnits ? material.unitOfMeasure.toUpperCase() : 'KG';
-            const isoDate = w.withdrawalDate instanceof Date 
-              ? w.withdrawalDate.toISOString() 
-              : (typeof w.withdrawalDate === 'string' ? w.withdrawalDate : new Date(w.withdrawalDate).toISOString());
-            const desc = w.jobOrderPFs && w.jobOrderPFs.length > 0 
-              ? `Commesse: ${w.jobOrderPFs.join(', ')}` 
-              : (w.notes || 'Prelievo / Scarico');
-
-            return { 
-              type: 'Scarico', 
-              date: isoDate, 
-              description: desc, 
-              quantity: -(quantity || 0), 
-              unit: unit, 
-              id: w.id 
-            };
-          }),
-      ];
-      combinedMovements.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
-      setMaterialMovements(combinedMovements);
+      const payload = await getMaterialHistoryData(material.materialId, lotto);
+      setHistoryPayload(payload);
     } catch (error) {
       console.error("Errore caricamento storico:", error);
       toast({ variant: 'destructive', title: 'Errore caricamento storico' });
+    } finally {
+      setIsHistoryLoading(false);
     }
   }, [toast]);
+
+  const historySummary = useMemo(() => {
+    if (!historyPayload) return null;
+    return buildMaterialHistoryMovements({
+      batches: historyPayload.batches,
+      withdrawals: historyPayload.withdrawals,
+      unitOfMeasure: historyPayload.unitOfMeasure,
+      materialType: historyPayload.materialType,
+      conversionFactor: historyPayload.conversionFactor,
+      rapportoKgMt: historyPayload.rapportoKgMt,
+      globalSettings: historyPayload.globalSettings,
+      lottoFilter: historyDialogData?.lotto,
+      includeCancelled: showCancelledHistory,
+    });
+  }, [historyPayload, historyDialogData?.lotto, showCancelledHistory]);
 
   const refreshData = useCallback(async () => {
     if (searchTerm.length >= 2) {
@@ -246,7 +217,12 @@ export default function BatchManagementClientPage({ initialGroupedBatches }: Bat
                                 <ChevronRight className="h-4 w-4 transition-transform duration-200 group-data-[state=open]:rotate-90" />
                                 <div className="text-left">
                                   <p className="font-semibold font-mono">{lotInfo.lotto}</p>
-                                  <p className="text-xs text-muted-foreground">Primo carico: {lotInfo.firstLoadDate ? format(parseISO(lotInfo.firstLoadDate), 'dd/MM/yyyy') : 'N/D'}</p>
+                                  <p className="text-xs text-muted-foreground">
+                                    Primo carico: {(() => {
+                                      const d = parseRobustDate(lotInfo.firstLoadDate);
+                                      return d ? format(d, 'dd/MM/yyyy') : 'N/D';
+                                    })()}
+                                  </p>
                                 </div>
                               </div>
                               <div className="text-right">
@@ -275,13 +251,20 @@ export default function BatchManagementClientPage({ initialGroupedBatches }: Bat
                                   </TableHeader>
                                   <TableBody>
                                     {lotInfo.batches.map(batch => {
-                                      const isReturn = batch.isReturn || batch.type === 'CARICO_RIENTRO';
+                                      const isInvBatch = isInventoryManagedBatch(batch);
+                                      const isReturn = !isInvBatch && (batch.isReturn || batch.type === 'CARICO_RIENTRO');
+                                      const parsedBatchDate = parseRobustDate(batch.date);
 
                                       return (
                                         <TableRow key={batch.id} className={cn(batch.isExhausted && "opacity-60 bg-muted/30")}>
-                                          <TableCell className="text-xs">{format(parseISO(batch.date), 'dd/MM/yyyy HH:mm', { locale: it })}</TableCell>
-                                          <TableCell className="text-[10px] truncate max-w-[120px]" title={batch.ddt}>
+                                          <TableCell className="text-xs">{parsedBatchDate ? format(parsedBatchDate, 'dd/MM/yyyy HH:mm', { locale: it }) : 'N/D'}</TableCell>
+                                          <TableCell className="text-[10px] truncate max-w-[140px]" title={batch.ddt}>
                                             <span>{batch.ddt}</span>
+                                            {isInvBatch && (
+                                              <Badge variant="outline" className="ml-1 text-[8px] h-3.5 px-1 border-indigo-400 text-indigo-600 dark:text-indigo-300">
+                                                RETT. INV.
+                                              </Badge>
+                                            )}
                                             {isReturn && (
                                               <Badge variant="secondary" className="ml-1 text-[8px] h-3.5 px-1 bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-950 dark:text-amber-300">
                                                 RIENTRO
@@ -354,6 +337,33 @@ export default function BatchManagementClientPage({ initialGroupedBatches }: Bat
         <DialogContent className="sm:max-w-4xl">
           <DialogHeader>
             <DialogTitle>Storico: {historyDialogData?.material.materialCode} {historyDialogData?.lotto && <span className="text-primary ml-2">{historyDialogData.lotto}</span>}</DialogTitle>
+            {historySummary && historyDialogData && (
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2 text-xs">
+                <div className="flex flex-wrap items-center gap-3">
+                  <span className="text-muted-foreground">
+                    Carico: <strong className="text-green-600 font-mono">{formatDisplayStock(historySummary.totalLoaded, historyDialogData.material.unitOfMeasure)} {historyDialogData.material.unitOfMeasure.toUpperCase()}</strong>
+                  </span>
+                  <span className="text-muted-foreground">
+                    Scarico: <strong className="text-destructive font-mono">{formatDisplayStock(historySummary.totalWithdrawn, historyDialogData.material.unitOfMeasure)} {historyDialogData.material.unitOfMeasure.toUpperCase()}</strong>
+                  </span>
+                  <span className="text-muted-foreground">
+                    Saldo: <strong className={cn("font-mono", historySummary.hasFifoDeficit ? "text-destructive" : "text-primary")}>{formatDisplayStock(historySummary.balance, historyDialogData.material.unitOfMeasure)} {historyDialogData.material.unitOfMeasure.toUpperCase()}</strong>
+                  </span>
+                  {historySummary.hasFifoDeficit && (
+                    <Badge variant="destructive" className="text-[10px]">Deficit storico FIFO</Badge>
+                  )}
+                </div>
+                {historySummary.cancelledCount > 0 && (
+                  <label className="flex items-center gap-2 cursor-pointer select-none text-muted-foreground">
+                    <Checkbox
+                      checked={showCancelledHistory}
+                      onCheckedChange={(v) => setShowCancelledHistory(Boolean(v))}
+                    />
+                    <span>Mostra storni ({historySummary.cancelledCount})</span>
+                  </label>
+                )}
+              </div>
+            )}
           </DialogHeader>
           <ScrollArea className="max-h-[60vh]">
             <Table>
@@ -367,43 +377,66 @@ export default function BatchManagementClientPage({ initialGroupedBatches }: Bat
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {materialMovements.length > 0 ? (
-                  materialMovements.map(mov => (
-                    <TableRow key={mov.id}>
-                      <TableCell>{format(parseISO(mov.date), 'dd/MM/yyyy HH:mm', { locale: it })}</TableCell>
-                      <TableCell>
-                        <Badge 
-                          variant={mov.type === 'Scarico' ? 'destructive' : (mov.type === 'Rientro' ? 'secondary' : 'default')}
-                          className={mov.type === 'Rientro' ? 'bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-950 dark:text-amber-300' : ''}
-                        >
-                          {mov.type}
-                        </Badge>
-                      </TableCell>
-                      <TableCell className="text-xs truncate max-w-xs">{mov.description}</TableCell>
-                      <TableCell className={cn("text-right font-mono font-bold", mov.type === 'Scarico' ? 'text-destructive' : 'text-green-600')}>
-                        {formatDisplayStock(mov.quantity, mov.unit.toLowerCase() as any)} {mov.unit}
-                      </TableCell>
-                      <TableCell className="text-right">
-                        <Button 
-                          variant="ghost" 
-                          size="icon" 
-                          className="text-destructive" 
-                          onClick={() => {
-                            if(mov.type === 'Carico' || mov.type === 'Rientro') {
-                              setBatchToDelete({ materialId: historyDialogData!.material.materialId, batchId: mov.id });
-                            } else {
-                              setWithdrawalToDelete(mov.id);
-                            }
-                            setIsHistoryDialogOpen(false);
-                          }}
-                        >
-                          <Trash2 className="h-4 w-4" />
-                        </Button>
-                      </TableCell>
-                    </TableRow>
-                  ))
+                {isHistoryLoading ? (
+                  <TableRow><TableCell colSpan={5} className="h-24 text-center"><Loader2 className="h-5 w-5 animate-spin mx-auto" /></TableCell></TableRow>
+                ) : historySummary && historySummary.movements.length > 0 ? (
+                  historySummary.movements.map(mov => {
+                    const parsedDate = parseRobustDate(mov.dateIso);
+                    const isPositive = mov.signedQuantity >= 0;
+                    const badgeClass =
+                      mov.kind === 'RIENTRO'
+                        ? 'bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-950 dark:text-amber-300'
+                        : mov.kind === 'RETTIFICA_INVENTARIO_POS' || mov.kind === 'RETTIFICA_INVENTARIO_NEG'
+                          ? 'bg-indigo-100 text-indigo-800 border-indigo-300 dark:bg-indigo-950 dark:text-indigo-300'
+                          : mov.kind === 'AGGIUSTAMENTO_POS' || mov.kind === 'AGGIUSTAMENTO_NEG'
+                            ? 'bg-sky-100 text-sky-800 border-sky-300 dark:bg-sky-950 dark:text-sky-300'
+                            : '';
+                    return (
+                      <TableRow key={`${mov.sourceType}-${mov.id}`} className={cn(mov.isCancelled && "opacity-50 line-through")}>
+                        <TableCell className="text-xs whitespace-nowrap">
+                          {parsedDate ? format(parsedDate, 'dd/MM/yyyy HH:mm', { locale: it }) : 'N/D'}
+                        </TableCell>
+                        <TableCell>
+                          <div className="flex items-center gap-1 flex-wrap">
+                            <Badge
+                              variant={mov.kind === 'SCARICO' || mov.kind === 'RETTIFICA_INVENTARIO_NEG' ? 'destructive' : (mov.kind === 'CARICO' ? 'default' : 'secondary')}
+                              className={badgeClass}
+                            >
+                              {mov.badgeLabel}
+                            </Badge>
+                            {mov.isCancelled && (
+                              <Badge variant="outline" className="text-[10px]">Stornato</Badge>
+                            )}
+                          </div>
+                        </TableCell>
+                        <TableCell className="text-xs truncate max-w-xs" title={mov.description}>{mov.description}</TableCell>
+                        <TableCell className={cn("text-right font-mono font-bold whitespace-nowrap", isPositive ? 'text-green-600' : 'text-destructive')}>
+                          {isPositive ? '+' : ''}{formatDisplayStock(mov.signedQuantity, mov.unit.toLowerCase())} {mov.unit}
+                        </TableCell>
+                        <TableCell className="text-right">
+                          {mov.canDelete && (
+                            <Button 
+                              variant="ghost" 
+                              size="icon" 
+                              className="text-destructive" 
+                              onClick={() => {
+                                if (mov.sourceType === 'batch') {
+                                  setBatchToDelete({ materialId: historyDialogData!.material.materialId, batchId: mov.id });
+                                } else {
+                                  setWithdrawalToDelete(mov.id);
+                                }
+                                setIsHistoryDialogOpen(false);
+                              }}
+                            >
+                              <Trash2 className="h-4 w-4" />
+                            </Button>
+                          )}
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })
                 ) : (
-                  <TableRow><TableCell colSpan={5} className="h-24 text-center">Caricamento movimenti...</TableCell></TableRow>
+                  <TableRow><TableCell colSpan={5} className="h-24 text-center text-muted-foreground">Nessun movimento registrato.</TableCell></TableRow>
                 )}
               </TableBody>
             </Table>

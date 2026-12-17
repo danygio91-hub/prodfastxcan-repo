@@ -114,5 +114,33 @@ describe('stock-sync SSoT (FASE 144-B1)', () => {
     expect('currentQuantity' in mockState.txUpdatePayload!.batches[0]).toBe(false);
     expect('currentWeightKg' in mockState.txUpdatePayload!.batches[0]).toBe(false);
     expect(mockState.txUpdatePayload?.updatedAt).toBeDefined();
+    expect(mockState.txUpdatePayload?.lotCodesNormalized).toEqual(['L-100']);
+  });
+
+  it('genera e deduplica lotCodesNormalized in maiuscolo trimmato ignorando lotti vuoti', async () => {
+    mockState.materialDoc!.batches = [
+      { id: 'b1', lotto: ' l-100 ', ddt: 'D1', date: '2026-10-01T00:00:00.000Z', netQuantity: 10, grossWeight: 10, tareWeight: 0 },
+      { id: 'b2', lotto: 'L-100', ddt: 'D2', date: '2026-10-02T00:00:00.000Z', netQuantity: 5, grossWeight: 5, tareWeight: 0 },
+      { id: 'b3', lotto: '  b0069-25 ', ddt: 'D3', date: '2026-10-03T00:00:00.000Z', netQuantity: 3, grossWeight: 3, tareWeight: 0 },
+      { id: 'b4', lotto: '', ddt: 'D4', date: '2026-10-04T00:00:00.000Z', netQuantity: 1, grossWeight: 1, tareWeight: 0 },
+      { id: 'b5', lotto: null, ddt: 'D5', date: '2026-10-05T00:00:00.000Z', netQuantity: 1, grossWeight: 1, tareWeight: 0 },
+    ];
+
+    const { recalculateMaterialStock } = await import('./stock-sync');
+    const fakeTx: any = {
+      get: vi.fn(async (ref: any) =>
+        ref?.__type === 'docRef'
+          ? { exists: true, id: ref.id, data: () => mockState.materialDoc }
+          : { docs: [] }
+      ),
+      update: vi.fn((_ref: any, payload: Record<string, any>) => {
+        mockState.txUpdatePayload = payload;
+      }),
+    };
+
+    const result = await recalculateMaterialStock('mat-1', fakeTx);
+    expect(result?.lotCodesNormalized).toEqual(['L-100', 'B0069-25']);
+    expect(mockState.txUpdatePayload?.lotCodesNormalized).toEqual(['L-100', 'B0069-25']);
   });
 });
+

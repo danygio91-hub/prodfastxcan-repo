@@ -4,9 +4,12 @@
 import { adminDb } from '@/lib/firebase-admin';
 import * as admin from 'firebase-admin';
 import type { RawMaterial, RawMaterialBatch, MaterialWithdrawal } from '@/types';
-import { hydrateMaterialWithWithdrawals } from '@/lib/stock-logic';
+import { hydrateMaterialWithWithdrawals, stripDerivedBatchFields } from '@/lib/stock-logic';
 import { ensureAdmin, requireAuthenticatedOperator } from '@/lib/server-auth';
 import { getGlobalSettings } from '@/lib/settings-actions';
+import { resolveWithdrawalBaseUnits } from '@/lib/material-history-utils';
+import { normBatchLot } from '@/lib/batch-mutation-guards';
+import type { GlobalSettings } from '@/lib/settings-types';
 
 export type EnrichedBatch = RawMaterialBatch & {
     materialId: string;
@@ -63,16 +66,30 @@ export async function getAllGroupedBatches(searchTerm?: string): Promise<Grouped
         // We'll search by the exact searchTerm but we can try upper and lower?
         // Let's just search by searchTerm upper for lotto as standard.
         const searchTermUpper = searchTerm!.trim().toUpperCase();
+        // Query 2: Ricerca diretta lotti indicizzati su rawMaterials (trova anche lotti mai inventariati)
+        const lotArrayQuery = materialsCol
+            .where('lotCodesNormalized', 'array-contains', searchTermUpper)
+            .limit(20)
+            .get();
+
+        // Query 3: Fallback leggero su inventoryRecords per lotti storici su documenti non ancora risalvati
         const lotQuery = adminDb.collection('inventoryRecords')
             .where('lotto', '>=', searchTermUpper)
             .where('lotto', '<=', searchTermUpper + '\uf8ff')
             .limit(20)
             .get();
 
-        const [materialsSnap, lotSnap] = await Promise.all([materialsQuery, lotQuery]);
+        const [materialsSnap, lotArraySnap, lotSnap] = await Promise.all([
+            materialsQuery,
+            lotArrayQuery,
+            lotQuery,
+        ]);
         
         const materialsMap = new Map<string, RawMaterial>();
         materialsSnap.docs.forEach(doc => {
+            materialsMap.set(doc.id, { id: doc.id, ...doc.data() } as RawMaterial);
+        });
+        lotArraySnap.docs.forEach(doc => {
             materialsMap.set(doc.id, { id: doc.id, ...doc.data() } as RawMaterial);
         });
 
@@ -144,7 +161,8 @@ export async function getAllGroupedBatches(searchTerm?: string): Promise<Grouped
         const withdrawalsByLotto = materialWithdrawals.reduce((acc, w) => {
             if (w.status === 'cancelled') return acc;
             const l = normLot(w.lotto);
-            acc[l] = (acc[l] || 0) + (w.consumedUnits || 0);
+            const { baseUnits } = resolveWithdrawalBaseUnits(w, rawMaterial, globalSettings);
+            acc[l] = (acc[l] || 0) + baseUnits;
             return acc;
         }, {} as Record<string, number>);
 
@@ -214,19 +232,56 @@ function convertTimestampsToDates(obj: any): any {
     return newObj;
 }
 
-export async function getMaterialWithdrawalsForMaterial(materialId: string, lotto?: string | null): Promise<MaterialWithdrawal[]> {
+export type MaterialHistoryPayload = {
+  batches: RawMaterialBatch[];
+  withdrawals: MaterialWithdrawal[];
+  unitOfMeasure: string;
+  materialType?: string;
+  conversionFactor?: number | null;
+  rapportoKgMt?: number | null;
+  globalSettings: GlobalSettings;
+};
+
+/**
+ * Carica in modo mirato i soli dati del singolo materiale (1 doc rawMaterials + suoi materialWithdrawals)
+ * evitando la doppia chiamata a getAllGroupedBatches all'apertura dello Storico Lotto.
+ */
+export async function getMaterialHistoryData(
+  materialId: string,
+  lotto?: string | null
+): Promise<MaterialHistoryPayload | null> {
   await requireAuthenticatedOperator();
-  const snapshot = await adminDb.collection("materialWithdrawals").where("materialId", "==", materialId).get();
-  const withdrawals = snapshot.docs.map(doc => ({ id: doc.id, ...convertTimestampsToDates(doc.data()) }) as MaterialWithdrawal);
-  
+  const [matDoc, withdrawalsSnap, globalSettings] = await Promise.all([
+    adminDb.collection('rawMaterials').doc(materialId).get(),
+    adminDb.collection('materialWithdrawals').where('materialId', '==', materialId).get(),
+    getGlobalSettings(),
+  ]);
+
+  if (!matDoc.exists) return null;
+  const mat = { id: matDoc.id, ...convertTimestampsToDates(matDoc.data()) } as RawMaterial;
+  let withdrawals = withdrawalsSnap.docs.map(
+    (doc) => ({ id: doc.id, ...convertTimestampsToDates(doc.data()) }) as MaterialWithdrawal
+  );
+
   if (lotto) {
-    const norm = (s?: string | null) => (s || '').trim().toUpperCase();
-    const target = norm(lotto);
-    if (target === 'SENZA_LOTTO' || target === '') {
-      return withdrawals.filter(w => !w.lotto || norm(w.lotto) === 'SENZA_LOTTO');
-    }
-    return withdrawals.filter(w => norm(w.lotto) === target);
+    const target = normBatchLot(lotto);
+    withdrawals = withdrawals.filter((w) => normBatchLot(w.lotto) === target);
   }
 
-  return withdrawals;
+  return JSON.parse(
+    JSON.stringify({
+      batches: stripDerivedBatchFields(mat.batches || []),
+      withdrawals,
+      unitOfMeasure: mat.unitOfMeasure,
+      materialType: mat.type,
+      conversionFactor: mat.conversionFactor ?? null,
+      rapportoKgMt: mat.rapportoKgMt ?? null,
+      globalSettings,
+    })
+  );
+}
+
+export async function getMaterialWithdrawalsForMaterial(materialId: string, lotto?: string | null): Promise<MaterialWithdrawal[]> {
+  const { getMaterialWithdrawalsForMaterial: canonicalFetch } = await import('../raw-material-management/actions');
+  return canonicalFetch(materialId, lotto);
 }

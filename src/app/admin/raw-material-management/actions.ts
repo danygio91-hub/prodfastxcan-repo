@@ -735,10 +735,22 @@ export async function deleteRawMaterial(id: string): Promise<{ success: boolean;
 }
 
 
-export async function getMaterialWithdrawalsForMaterial(materialId: string): Promise<MaterialWithdrawal[]> {
+export async function getMaterialWithdrawalsForMaterial(
+    materialId: string,
+    lotto?: string | null
+): Promise<MaterialWithdrawal[]> {
     await requireAuthenticatedOperator();
     const snap = await adminDb.collection("materialWithdrawals").where("materialId", "==", materialId).get();
-    return snap.docs.map(doc => ({ id: doc.id, ...convertTimestampsToDates(doc.data()) }) as MaterialWithdrawal);
+    const withdrawals = snap.docs.map(doc => ({ id: doc.id, ...convertTimestampsToDates(doc.data()) }) as MaterialWithdrawal);
+    if (lotto) {
+        const norm = (s?: string | null) => (s || '').trim().toUpperCase();
+        const target = norm(lotto);
+        if (target === 'SENZA_LOTTO' || target === '') {
+            return withdrawals.filter(w => !w.lotto || norm(w.lotto) === 'SENZA_LOTTO');
+        }
+        return withdrawals.filter(w => norm(w.lotto) === target);
+    }
+    return withdrawals;
 }
 
 export type MaterialStatus = { id: string; code: string; description: string; stock: number; impegnato: number; disponibile: number; ordinato: number; unitOfMeasure: string; };
@@ -774,9 +786,21 @@ export async function calculateLiveAggregatedMetrics(materials: RawMaterial[]): 
     const chunk1 = activeStatuses.slice(0, 30);
     const chunk2 = activeStatuses.slice(30);
 
+    const jobSelectFields = [
+        'id',
+        'status',
+        'phases',
+        'dataConsegnaFinale',
+        'billOfMaterials',
+        'externalizedMaterials',
+        'ordinePF',
+        'numeroODLInterno',
+        'qta',
+    ];
+
     const [jobsSnap1, jobsSnap2, posSnap, settings, activeSessionsSnap] = await Promise.all([
-        adminDb.collection("jobOrders").where("status", "in", chunk1 as any[]).get(),
-        chunk2.length > 0 ? adminDb.collection("jobOrders").where("status", "in", chunk2 as any[]).get() : Promise.resolve({ docs: [] }),
+        adminDb.collection("jobOrders").where("status", "in", chunk1 as any[]).select(...jobSelectFields).get(),
+        chunk2.length > 0 ? adminDb.collection("jobOrders").where("status", "in", chunk2 as any[]).select(...jobSelectFields).get() : Promise.resolve({ docs: [] }),
         adminDb.collection('purchaseOrders').where('status', 'in', ['pending', 'partially_received']).get(),
         getGlobalSettings(),
         adminDb.collection("materialSessions").where("status", "==", "open").get()
@@ -785,15 +809,11 @@ export async function calculateLiveAggregatedMetrics(materials: RawMaterial[]): 
     const jobsSnap = { docs: [...jobsSnap1.docs, ...jobsSnap2.docs] };
 
     const mIds = materials.map(m => m.id);
-    const withdrawalsByMaterial: Record<string, number> = {};
     const withdrawals = await fetchInChunks<MaterialWithdrawal>(
         adminDb.collection("materialWithdrawals"),
         "materialId",
         mIds
     );
-    withdrawals.forEach(w => {
-        withdrawalsByMaterial[w.materialId] = (withdrawalsByMaterial[w.materialId] || 0) + (w.consumedUnits || 0);
-    });
 
     const codeToMat = new Map<string, RawMaterial>();
     materials.forEach(mat => {
@@ -812,7 +832,7 @@ export async function calculateLiveAggregatedMetrics(materials: RawMaterial[]): 
     const earliestNeedDateMap = new Map<string, Date>();
 
     jobsSnap.docs.forEach(d => {
-        const job = d.data() as JobOrder;
+        const job = { ...(d.data() as JobOrder), id: d.id };
         const derivedStatus = getDerivedJobStatus(job);
         
         // [MRP COMMITMENT DROP] Drop commitment if Prep is finished
@@ -952,9 +972,23 @@ export async function getMaterialCommitmentDetails(materialCode: string): Promis
     const chunk1 = activeStatuses.slice(0, 30);
     const chunk2 = activeStatuses.slice(30);
 
+    const commitmentSelectFields = [
+        'id',
+        'status',
+        'phases',
+        'dataConsegnaFinale',
+        'billOfMaterials',
+        'externalizedMaterials',
+        'ordinePF',
+        'numeroODLInterno',
+        'qta',
+        'cliente',
+        'details',
+    ];
+
     const [jobsSnap1, jobsSnap2, materialsSnap, settings, activeSessionsSnap] = await Promise.all([
-        adminDb.collection("jobOrders").where("status", "in", chunk1 as any[]).get(),
-        chunk2.length > 0 ? adminDb.collection("jobOrders").where("status", "in", chunk2 as any[]).get() : Promise.resolve({ docs: [] }),
+        adminDb.collection("jobOrders").where("status", "in", chunk1 as any[]).select(...commitmentSelectFields).get(),
+        chunk2.length > 0 ? adminDb.collection("jobOrders").where("status", "in", chunk2 as any[]).select(...commitmentSelectFields).get() : Promise.resolve({ docs: [] }),
         adminDb.collection('rawMaterials').where('code_normalized', '==', norm).get(),
         getGlobalSettings(),
         adminDb.collection("materialSessions").where("status", "==", "open").where("materialCode", "==", materialCode.toUpperCase()).get()
@@ -965,7 +999,7 @@ export async function getMaterialCommitmentDetails(materialCode: string): Promis
     if (!mat) return [];
     const details: CommitmentDetail[] = [];
     jobsSnap.docs.forEach(d => {
-        const job = d.data() as JobOrder;
+        const job = { ...(d.data() as JobOrder), id: d.id };
         const derivedStatus = getDerivedJobStatus(job);
         
         // [MRP COMMITMENT DROP] Skip details if Prep is finished
@@ -1077,19 +1111,37 @@ export async function searchMaterialsAndGetStatus(
             hasMore = pagedMaterials.length >= 50;
         }
     } else {
-        const [allSnap, settings] = await Promise.all([
-            materialsCol.orderBy("code_normalized").get(),
-            getGlobalSettings(),
-        ]);
+        const settings = await getGlobalSettings();
         const targetCfg = findMaterialTypeConfig(cleanTypeFilter, settings);
         const targetId = (targetCfg?.id || cleanTypeFilter).trim().toUpperCase();
+        const typeVariants = Array.from(
+            new Set(
+                [
+                    cleanTypeFilter,
+                    targetId,
+                    targetId.toLowerCase(),
+                    targetCfg?.id,
+                    targetCfg?.label,
+                    targetCfg?.label?.toUpperCase(),
+                    targetCfg?.label?.toLowerCase(),
+                ].filter((v): v is string => Boolean(v && v.trim()))
+            )
+        ).slice(0, 10);
 
-        let filtered = allSnap.docs
+        // Query mirata con solo indice singolo su `type` (nessun orderBy composto su Firestore)
+        const typeSnap = await materialsCol.where("type", "in", typeVariants).get();
+
+        let filtered = typeSnap.docs
             .map(docSnap => ({ ...docSnap.data(), id: docSnap.id } as RawMaterial))
             .filter(mat => {
                 const matCfg = findMaterialTypeConfig(mat.type, settings);
                 const resolvedId = (matCfg?.id || mat.type || '').trim().toUpperCase();
                 return resolvedId === targetId;
+            })
+            .sort((a, b) => {
+                const ca = (a.code_normalized || a.code || '').toLowerCase();
+                const cb = (b.code_normalized || b.code || '').toLowerCase();
+                return ca.localeCompare(cb);
             });
 
         if (lowerSearch.length >= 1) {
