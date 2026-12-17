@@ -1,5 +1,6 @@
 import type { Article, Department, JobBillOfMaterialsItem, JobOrder, JobPhase } from '@/types';
 import { calculateJobHours } from '@/lib/time-reliability';
+import { generateJobDocumentId } from '@/lib/utils';
 import {
   isPreparationPhase,
   resolveDepartmentDependsOnPreparation,
@@ -39,10 +40,15 @@ function clonePreservingTimestamps<T>(value: T): T {
 }
 
 /**
- * Normalizza l'ordinePF figlio per ottenere l'ID documento Firestore (es. "779/PF.2_1" -> "779-PF.2_1").
+ * Normalizza l'ordinePF figlio per ottenere l'ID documento Firestore (es. "779/PF.2_1" -> "779-PF.2_1",
+ * oppure "779-PF.2_1_2027" quando è fornito `annoCompetenza`).
  */
-export function normalizeChildJobId(childOrdinePF: string): string {
-  return (childOrdinePF || '').trim().replace(/\//g, '-');
+export function normalizeChildJobId(childOrdinePF: string, annoCompetenza?: number | null): string {
+  const clean = (childOrdinePF || '').trim();
+  if (typeof annoCompetenza === 'number' && Number.isFinite(annoCompetenza) && annoCompetenza >= 1900) {
+    return generateJobDocumentId(clean, Math.trunc(annoCompetenza));
+  }
+  return clean.replace(/\//g, '-');
 }
 
 /**
@@ -59,7 +65,8 @@ export function extractBaseOrdinePF(ordinePF: string): string {
  */
 export function computeNextChildOrdinePF(
   parentOrdinePF: string,
-  existingOrdiniPF: string[] = []
+  existingOrdiniPF: string[] = [],
+  annoCompetenza?: number | null
 ): { childOrdinePF: string; suffixNumber: number; childDocId: string } {
   const cleanParent = (parentOrdinePF || '').trim();
   const prefix = `${cleanParent}_`;
@@ -91,7 +98,7 @@ export function computeNextChildOrdinePF(
 
   const nextSuffix = maxSuffix + 1;
   const childOrdinePF = `${cleanParent}_${nextSuffix}`;
-  const childDocId = normalizeChildJobId(childOrdinePF);
+  const childDocId = normalizeChildJobId(childOrdinePF, annoCompetenza);
 
   return {
     childOrdinePF,

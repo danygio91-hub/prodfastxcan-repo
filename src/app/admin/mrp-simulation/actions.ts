@@ -115,7 +115,7 @@ export async function convertDraftToJobOrder(draftId: string, customJobId?: stri
             const randomHex = Math.floor(Math.random() * 65535).toString(16).toUpperCase().padStart(4, '0');
             finalJobId = `SIM-${yyyy}${mm}${dd}-${randomHex}`;
         }
-        const annoCompetenza = extractAnnoCompetenza(draft.deliveryDate);
+        const annoCompetenza = extractAnnoCompetenza((draft as any).dataOrdine || undefined);
         const compositeId = generateJobDocumentId(finalJobId, annoCompetenza);
 
         const newJob: JobOrder = {

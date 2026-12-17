@@ -416,7 +416,10 @@ export function normalizeDateStr(input: any): string | null {
 }
 
 /**
- * FASE 31: Estrae l'anno di competenza da una data di consegna (o fallback alla data odierna/creazione).
+ * FASE 31 & FASE 146: Estrae l'anno di competenza dalla data di emissione/creazione ordine esplicita
+ * (o fallback alla data odierna di emissione `new Date().getFullYear()`).
+ * Per la creazione/importazione di nuove commesse NON usare `dataConsegnaFinale` per evitare
+ * collisioni a cavallo d'anno (es. ordine aperto a dicembre 2026 con consegna gennaio 2027).
  */
 export function extractAnnoCompetenza(dateInput?: any, fallbackDate: Date = new Date()): number {
     if (dateInput) {

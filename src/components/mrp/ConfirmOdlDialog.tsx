@@ -15,8 +15,8 @@ import { Label } from '@/components/ui/label';
 import { Badge } from '@/components/ui/badge';
 import { Play, Loader2, Hash, Sparkles, Edit3, AlertCircle, Lock } from 'lucide-react';
 import type { JobOrder } from '@/types';
-import { getNextOdlNumber } from '@/app/admin/programmazione/actions';
 import { parseStandardOdl, getJobCleanOdl } from '@/lib/odl-numerator';
+import { isUnifiedOdlNumber, resolveDefaultOdlForJob } from '@/lib/odl-unification-utils';
 
 interface ConfirmOdlDialogProps {
   isOpen: boolean;
@@ -42,7 +42,8 @@ export function ConfirmOdlDialog({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const userEditedRef = useRef<boolean>(false);
 
-  const existingJobOdl = getJobCleanOdl(job);
+  const rawExistingOdl = getJobCleanOdl(job);
+  const existingJobOdl = rawExistingOdl.toUpperCase() === 'BOZZA' ? '' : rawExistingOdl;
 
   useEffect(() => {
     if (isOpen && job) {
@@ -50,36 +51,17 @@ export function ConfirmOdlDialog({
       setIsSubmitting(false);
       setErrorMessage(null);
 
-      // FASE 98-BIS: Se la commessa ha già un ODL valido in anagrafica/tabella,
-      // pre-compila quello esistente SENZA interrogare/proporre un nuovo progressivo.
+      // FASE 146: Se la commessa ha già un ODL valido, precompila quello esistente;
+      // altrimenti (N/D o vuoto) precompila con job.ordinePF.trim() invece del vecchio numeratore progressivo.
       if (existingJobOdl) {
         setOdlInput(existingJobOdl);
         setIsLoadingProposal(false);
         return;
       }
 
-      setOdlInput(initialProposedOdl || '');
-
-      let cancelled = false;
-      setIsLoadingProposal(true);
-      getNextOdlNumber()
-        .then((freshNextOdl) => {
-          if (!cancelled && freshNextOdl && !userEditedRef.current) {
-            setOdlInput(freshNextOdl);
-          }
-        })
-        .catch(() => {
-          // Mantiene initialProposedOdl in caso di errore
-        })
-        .finally(() => {
-          if (!cancelled) {
-            setIsLoadingProposal(false);
-          }
-        });
-
-      return () => {
-        cancelled = true;
-      };
+      const defaultUnifiedOdl = resolveDefaultOdlForJob(job);
+      setOdlInput(defaultUnifiedOdl || initialProposedOdl || '');
+      setIsLoadingProposal(false);
     }
   }, [isOpen, job, existingJobOdl, initialProposedOdl]);
 
@@ -131,7 +113,7 @@ export function ConfirmOdlDialog({
                 Assegna N° ODL e Avvia Commessa
               </DialogTitle>
               <DialogDescription className="text-xs text-slate-400">
-                Conferma il progressivo ODL proposto oppure inserisci un codice manuale (es. RG.1).
+                Conferma il numero ODL precompilato (Ordine PF) oppure inserisci un codice manuale (es. RG.1).
               </DialogDescription>
             </div>
           </div>
@@ -182,7 +164,7 @@ export function ConfirmOdlDialog({
                 setOdlInput(e.target.value);
               }}
               disabled={isSubmitting}
-              placeholder="Es. 2622-26 oppure RG.1"
+              placeholder="Es. 896/PF oppure RG.1"
               className="bg-slate-950 border-slate-700 focus:border-emerald-500 h-11 font-mono font-bold text-lg text-emerald-300 tracking-wide"
               autoFocus
             />
@@ -201,6 +183,13 @@ export function ConfirmOdlDialog({
                     <Lock className="h-3.5 w-3.5 shrink-0" />
                     <span>
                       ODL già assegnato (<strong>{existingJobOdl}</strong>) — verrà mantenuto invariato e il numeratore non verrà incrementato.
+                    </span>
+                  </span>
+                ) : isUnifiedOdlNumber(job.ordinePF, trimmedOdl) ? (
+                  <span className="inline-flex items-center gap-1 text-emerald-400">
+                    <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                    <span>
+                      ODL unificato con Ordine PF (<strong>{trimmedOdl}</strong>) — non modificherà il contatore automatico.
                     </span>
                   </span>
                 ) : parsedStandard ? (

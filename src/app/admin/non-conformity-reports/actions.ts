@@ -909,7 +909,7 @@ export async function createProductionJobFromNc(
         }
 
         // 3. Controllo unicità composita e preparazione BOM + Fasi + Settimana ISO (SSoT)
-        const annoCompetenza = extractAnnoCompetenza(finalDeliveryDate);
+        const annoCompetenza = extractAnnoCompetenza(undefined);
         const compositeId = generateJobDocumentId(ncCode, annoCompetenza);
         const dupCheck = await checkJobOrderExists(adminDb, ncCode, annoCompetenza);
         if (dupCheck.exists) {

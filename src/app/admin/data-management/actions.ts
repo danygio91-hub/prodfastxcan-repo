@@ -37,6 +37,11 @@ import {
     getCleanOdlValue,
     getJobCleanOdl,
 } from '@/lib/odl-numerator';
+import {
+    resolveDefaultOdlForJob,
+    resolveJobAnnoCompetenza,
+    hasOdlConflictInSameYear,
+} from '@/lib/odl-unification-utils';
 
 export async function checkJobExists(ordinePF: string, annoCompetenza?: number) {
     const year = annoCompetenza ?? new Date().getFullYear();
@@ -275,7 +280,7 @@ export async function saveManualJobOrder(data: any) {
     }
 
     const finalDeliveryDate = normalizeDateStr(dataConsegnaFinale) || '';
-    const annoCompetenza = extractAnnoCompetenza(finalDeliveryDate);
+    const annoCompetenza = extractAnnoCompetenza((data as any).dataOrdine || undefined);
     const compositeId = generateJobDocumentId(ordinePF, annoCompetenza);
 
     const checkRes = await checkJobOrderExists(adminDb, ordinePF, annoCompetenza);
@@ -523,6 +528,7 @@ export async function processAndValidateImport(data: any[]): Promise<{
                 numeroODLInternoImport: String(getVal(row, ['N° ODL', 'numeroODLInternoImport']) || '').trim(),
                 dataConsegnaFinale: normalizeDateStr(getVal(row, ['Data Consegna', 'Data Consegna Finale', 'dataConsegnaFinale'])),
                 dataFinePreparazione: normalizeDateStr(getVal(row, ['Data Fine Prep', 'Data Fine Preparazione', 'dataFinePreparazione'])),
+                dataOrdine: normalizeDateStr(getVal(row, ['Data Ordine', 'Data Emissione', 'Data Apertura', 'dataOrdine'])),
                 department: hasExplicitDepartment ? rawDepartmentVal : 'N/D',
                 workCycleName: String(getVal(row, ['Ciclo', 'workCycleName']) || '').trim()
             };
@@ -579,8 +585,8 @@ export async function processAndValidateImport(data: any[]): Promise<{
                 fallback: 'N/D',
             });
 
-            // FASE 31: Calcolo Anno di Competenza ed estrazione chiave composita
-            const annoCompetenza = extractAnnoCompetenza(mappedRow.dataConsegnaFinale);
+            // FASE 31 & FASE 146: Anno di Competenza basato sull'anno di emissione/creazione ordine (o dataOrdine se presente nel file)
+            const annoCompetenza = extractAnnoCompetenza(mappedRow.dataOrdine || undefined);
             const compositeKey = `${mappedRow.ordinePF.toUpperCase()}__${annoCompetenza}`;
 
             // Check duplicati interni all'interno del file Excel
@@ -1026,25 +1032,30 @@ export async function createODL(jobId: string, manualOdlNumberStr?: string): Pro
 
             let chosenOdl: string;
             let isPreservingExistingOdl = false;
-            if (existingOnJob && (!explicitInput || explicitInput === existingOnJob)) {
+            if (existingOnJob && existingOnJob.toUpperCase() !== 'BOZZA' && (!explicitInput || explicitInput === existingOnJob)) {
                 chosenOdl = existingOnJob;
                 isPreservingExistingOdl = true;
             } else if (explicitInput) {
                 chosenOdl = explicitInput;
             } else {
-                // Generazione automatica dal contatore SSoT settings/numerators
-                chosenOdl = computeNextStandardOdl(currentLastOdl, currentLastYear, shortYearNum).nextOdl;
+                // FASE 146: Unificazione ODL = ordinePF senza incrementare settings/numerators; fallback al contatore solo se ordinePF mancante
+                chosenOdl =
+                    resolveDefaultOdlForJob(effectiveJob) ||
+                    computeNextStandardOdl(currentLastOdl, currentLastYear, shortYearNum).nextOdl;
             }
 
-            // FASE 84-BIS & 98-BIS: Controllo Anti-Duplicato applicato quando si assegna un ODL nuovo o modificato
+            // FASE 84-BIS, 98-BIS & FASE 146: Controllo Anti-Duplicato filtrato per annoCompetenza
             if (!isPreservingExistingOdl) {
+                const targetAnno = resolveJobAnnoCompetenza(effectiveJob);
                 const [dupOdlSnap, dupInternoSnap] = await Promise.all([
                     t.get(adminDb.collection("jobOrders").where("numeroODL", "==", chosenOdl)),
                     t.get(adminDb.collection("jobOrders").where("numeroODLInterno", "==", chosenOdl)),
                 ]);
-                const conflictingDoc =
-                    dupOdlSnap.docs.find((d) => d.id !== resolvedDocId) ||
-                    dupInternoSnap.docs.find((d) => d.id !== resolvedDocId);
+                const allDupCandidates = [
+                    ...dupOdlSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Record<string, any>) })),
+                    ...dupInternoSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Record<string, any>) })),
+                ];
+                const conflictingDoc = hasOdlConflictInSameYear(allDupCandidates, resolvedDocId, targetAnno);
 
                 if (conflictingDoc) {
                     throw new Error("Attenzione: il numero ODL inserito è già in uso su un'altra commessa.");
@@ -1458,7 +1469,7 @@ export async function updateJobOrder(jobId: string, data: {
             });
 
             const targetDeliveryDate = updatePayload.dataConsegnaFinale || job.dataConsegnaFinale;
-            const targetAnno = extractAnnoCompetenza(targetDeliveryDate);
+            const targetAnno = job.annoCompetenza ?? extractAnnoCompetenza(job.createdAt || targetDeliveryDate);
             const newJobId = generateJobDocumentId(updatePayload.ordinePF, targetAnno);
 
             if (newJobId !== jobId) {
@@ -1640,7 +1651,7 @@ export async function saveSmartJobOrder(data: {
     try {
         await ensureAdmin();
         const finalDeliveryDate = normalizeDateStr(dataConsegnaFinale) || '';
-        const annoCompetenza = extractAnnoCompetenza(finalDeliveryDate);
+        const annoCompetenza = extractAnnoCompetenza((data as any).dataOrdine || undefined);
         const compositeId = generateJobDocumentId(ordinePF, annoCompetenza);
         const jobRef = adminDb.collection("jobOrders").doc(compositeId);
 
@@ -1841,7 +1852,7 @@ export async function saveSmartPastedJobOrders(data: {
         // 1. Controllo duplicati interni nel set incollato (per ordinePF + anno)
         const seenKeys = new Set<string>();
         for (const row of data) {
-            const anno = extractAnnoCompetenza(row.dataConsegnaFinale);
+            const anno = extractAnnoCompetenza((row as any).dataOrdine || undefined);
             const key = `${row.ordinePF.trim().toUpperCase()}__${anno}`;
             if (seenKeys.has(key)) {
                 return { success: false, message: `Ordine PF duplicato nell'elenco incollato per l'anno ${anno}: "${row.ordinePF}".` };
@@ -1851,7 +1862,7 @@ export async function saveSmartPastedJobOrders(data: {
 
         // 2. Controllo duplicati su Firestore con query composita ordinePF + annoCompetenza
         for (const row of data) {
-            const anno = extractAnnoCompetenza(row.dataConsegnaFinale);
+            const anno = extractAnnoCompetenza((row as any).dataOrdine || undefined);
             const checkRes = await checkJobOrderExists(adminDb, row.ordinePF, anno);
             if (checkRes.exists) {
                 return { success: false, message: `La commessa ${row.ordinePF} esiste già per l'anno ${anno}.` };
@@ -1859,7 +1870,7 @@ export async function saveSmartPastedJobOrders(data: {
         }
 
         for (const row of data) {
-            const annoCompetenza = extractAnnoCompetenza(row.dataConsegnaFinale);
+            const annoCompetenza = extractAnnoCompetenza((row as any).dataOrdine || undefined);
             const compositeId = generateJobDocumentId(row.ordinePF, annoCompetenza);
 
             const articleCode = row.details.toUpperCase().trim();

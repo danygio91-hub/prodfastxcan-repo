@@ -17,6 +17,11 @@ import {
     markJobAsPrinted as markJobAsPrintedSSoT
 } from '@/app/admin/data-management/actions';
 import { parseStandardOdl, getCleanOdlValue, getJobCleanOdl } from '@/lib/odl-numerator';
+import {
+    resolveDefaultOdlForJob,
+    resolveJobAnnoCompetenza,
+    hasOdlConflictInSameYear,
+} from '@/lib/odl-unification-utils';
 import { adminDb } from '@/lib/firebase-admin';
 import * as admin from 'firebase-admin';
 import {
@@ -520,17 +525,18 @@ export async function markJobAsPrintedAndInProduction(jobId: string): Promise<bo
  * Esclude la commessa corrente (l'id non deve coincidere) per evitare falsi positivi.
  */
 export async function checkUniqueODL(
-    numeroODL: string, 
-    currentJobId: string
+    numeroODL: string,
+    currentJobId: string,
+    explicitAnnoCompetenza?: number
 ): Promise<{ isUnique: boolean; message?: string; conflictingJob?: { id: string; ordinePF: string } }> {
     try {
         const val = (numeroODL || '').trim();
-        const isPlaceholderVal = !val || val === 'N/D' || val === 'N/A' || val === 'MANUALE' || val === '---';
+        const isPlaceholderVal = !val || val === 'N/D' || val === 'N/A' || val === 'MANUALE' || val === '---' || val.toUpperCase() === 'BOZZA';
         if (isPlaceholderVal) {
             return { isUnique: true };
         }
 
-        // Query Firestore sia su numeroODLInterno che su numeroODL
+        // Query Firestore sia su numeroODLInterno che su numeroODL + recupero commessa corrente per annoCompetenza
         const queries: Promise<FirebaseFirestore.QuerySnapshot>[] = [
             adminDb.collection("jobOrders").where("numeroODLInterno", "==", val).get(),
             adminDb.collection("jobOrders").where("numeroODL", "==", val).get(),
@@ -545,26 +551,43 @@ export async function checkUniqueODL(
             );
         }
 
-        const snapshots = await Promise.all(queries);
-        const conflictDocs = new Map<string, FirebaseFirestore.DocumentData>();
+        const [currentLookup, ...snapshots] = await Promise.all([
+            explicitAnnoCompetenza === undefined && currentJobId
+                ? getJobOrderRefAndSnap(adminDb, currentJobId)
+                : Promise.resolve(null),
+            ...queries,
+        ]);
 
+        const currentResolvedId = currentLookup?.jobSnap?.exists ? currentLookup.jobSnap.id : currentJobId;
+        const targetAnno =
+            explicitAnnoCompetenza !== undefined
+                ? explicitAnnoCompetenza
+                : currentLookup?.jobSnap?.exists
+                    ? resolveJobAnnoCompetenza({ id: currentLookup.jobSnap.id, ...(currentLookup.jobSnap.data() as Record<string, any>) })
+                    : resolveJobAnnoCompetenza({ id: currentJobId });
+
+        const candidatesMap = new Map<string, Record<string, any>>();
         for (const snap of snapshots) {
             snap.forEach(doc => {
-                if (doc.id !== currentJobId) {
-                    conflictDocs.set(doc.id, doc.data());
-                }
+                candidatesMap.set(doc.id, { id: doc.id, ...(doc.data() as Record<string, any>) });
             });
         }
 
-        if (conflictDocs.size > 0) {
-            const [conflictId, conflictData] = Array.from(conflictDocs.entries())[0];
-            const pf = conflictData?.ordinePF ? ` (${conflictData.ordinePF})` : '';
+        const conflictingDoc = hasOdlConflictInSameYear(
+            Array.from(candidatesMap.values()),
+            currentJobId,
+            targetAnno,
+            currentResolvedId ? [currentResolvedId] : []
+        );
+
+        if (conflictingDoc) {
+            const pf = conflictingDoc?.ordinePF ? ` (${conflictingDoc.ordinePF})` : '';
             return {
                 isUnique: false,
                 message: `Errore: Il numero ODL '${val}' è già assegnato a un'altra commessa${pf}.`,
                 conflictingJob: {
-                    id: conflictId,
-                    ordinePF: conflictData?.ordinePF || conflictId,
+                    id: conflictingDoc.id,
+                    ordinePF: conflictingDoc?.ordinePF || conflictingDoc.id,
                 }
             };
         }
@@ -573,6 +596,135 @@ export async function checkUniqueODL(
     } catch (error: any) {
         console.error("Errore validazione unicità ODL:", error);
         return { isUnique: false, message: "Errore durante la verifica di unicità dell'ODL." };
+    }
+}
+
+/**
+ * FASE 146: Assegna e salva transazionalmente `numeroODLInterno = job.ordinePF.trim()` e `numeroODL = job.ordinePF.trim()`
+ * in stampa definitiva per le commesse ancora prive di ODL (vuoto / N/D / BOZZA),
+ * senza incrementare né modificare `settings/numerators` e verificando l'unicità per `annoCompetenza`.
+ */
+export async function assignUnifiedOdlForPrint(
+    jobIds: string[]
+): Promise<{
+    success: boolean;
+    message?: string;
+    assignments: Array<{ id: string; numeroODLInterno: string; updatedAt: string }>;
+}> {
+    try {
+        await ensureAdmin();
+        const cleanIds = Array.from(new Set((jobIds || []).map((id) => (id || '').trim()).filter(Boolean)));
+        if (cleanIds.length === 0) {
+            return { success: true, assignments: [] };
+        }
+
+        const now = new Date();
+        const nowIso = now.toISOString();
+        const nowTs = admin.firestore.Timestamp.fromDate(now);
+
+        const txResult = await adminDb.runTransaction(async (t) => {
+            const lookups = await Promise.all(
+                cleanIds.map((id) => getJobOrderRefAndSnap(adminDb, id, t))
+            );
+
+            const assignments: Array<{ id: string; numeroODLInterno: string; updatedAt: string }> = [];
+            const pendingUpdates: Array<{
+                jobRef: FirebaseFirestore.DocumentReference;
+                unifiedOdl: string;
+                targetAnno: number | null;
+            }> = [];
+
+            for (let i = 0; i < cleanIds.length; i++) {
+                const rawId = cleanIds[i];
+                const { jobRef, jobSnap } = lookups[i];
+                if (!jobSnap.exists) {
+                    throw new Error(`Commessa ${rawId} non trovata.`);
+                }
+                const jobData = { ...(jobSnap.data() as Record<string, any>), id: jobSnap.id } as JobOrder;
+                const existingClean = getJobCleanOdl(jobData);
+                if (existingClean && existingClean.toUpperCase() !== 'BOZZA') {
+                    assignments.push({
+                        id: jobSnap.id,
+                        numeroODLInterno: existingClean,
+                        updatedAt: nowIso,
+                    });
+                    continue;
+                }
+
+                const unifiedOdl = String(jobData.ordinePF || '').trim();
+                if (!unifiedOdl) {
+                    throw new Error(`Ordine PF mancante per la commessa ${jobSnap.id}.`);
+                }
+
+                const targetAnno = resolveJobAnnoCompetenza(jobData);
+                pendingUpdates.push({ jobRef, unifiedOdl, targetAnno });
+                assignments.push({
+                    id: jobSnap.id,
+                    numeroODLInterno: unifiedOdl,
+                    updatedAt: nowIso,
+                });
+            }
+
+            if (pendingUpdates.length > 0) {
+                const uniqueOdls = Array.from(new Set(pendingUpdates.map((p) => p.unifiedOdl)));
+                const dupQueries = await Promise.all(
+                    uniqueOdls.flatMap((odlVal) => [
+                        t.get(adminDb.collection("jobOrders").where("numeroODL", "==", odlVal)),
+                        t.get(adminDb.collection("jobOrders").where("numeroODLInterno", "==", odlVal)),
+                    ])
+                );
+
+                const candidatesByOdl = new Map<string, Map<string, Record<string, any>>>();
+                uniqueOdls.forEach((odlVal, idx) => {
+                    const snapOdl = dupQueries[idx * 2];
+                    const snapInterno = dupQueries[idx * 2 + 1];
+                    const map = new Map<string, Record<string, any>>();
+                    snapOdl.docs.forEach((d) => map.set(d.id, { id: d.id, ...(d.data() as Record<string, any>) }));
+                    snapInterno.docs.forEach((d) => map.set(d.id, { id: d.id, ...(d.data() as Record<string, any>) }));
+                    candidatesByOdl.set(odlVal, map);
+                });
+
+                for (const item of pendingUpdates) {
+                    const candidates = Array.from(candidatesByOdl.get(item.unifiedOdl)?.values() || []);
+                    const conflict = hasOdlConflictInSameYear(candidates, item.jobRef.id, item.targetAnno);
+                    if (conflict) {
+                        const pf = conflict.ordinePF ? ` (${conflict.ordinePF})` : '';
+                        throw new Error(`Attenzione: il numero ODL '${item.unifiedOdl}' è già in uso su un'altra commessa${pf}.`);
+                    }
+                }
+
+                for (const item of pendingUpdates) {
+                    t.update(item.jobRef, {
+                        numeroODL: item.unifiedOdl,
+                        numeroODLInterno: item.unifiedOdl,
+                        updatedAt: nowTs,
+                    });
+                }
+            }
+
+            return {
+                assignments,
+                updatedCount: pendingUpdates.length,
+            };
+        });
+
+        if (txResult.updatedCount > 0) {
+            await bumpMrpSyncVersion('jobsBom', 'programmazione:assignUnifiedOdlForPrint');
+            revalidatePath('/admin/programmazione');
+            revalidatePath('/admin/data-management');
+        }
+
+        return {
+            success: true,
+            assignments: txResult.assignments,
+        };
+    } catch (error: any) {
+        console.error("Errore in assignUnifiedOdlForPrint:", error);
+        return {
+            success: false,
+            message: error?.message || "Errore durante l'assegnazione automatica del N° ODL.",
+            assignments: [],
+        };
     }
 }
 
@@ -850,9 +1002,10 @@ export async function updateJobExecutionStatus(
                 isPlannedStatusValue(currentStatusLower);
 
             if (isBacklogPlanned) {
-                // Avvia tramite createODL (mantiene eventuale ODL già presente o genera nuovo progressivo)
+                // FASE 146: Mantiene eventuale ODL già presente o assegna job.ordinePF tramite createODL
                 const existingOdl = getJobCleanOdl(job);
-                const res = await createODL(jobId, existingOdl || undefined);
+                const targetOdl = existingOdl || resolveDefaultOdlForJob(job);
+                const res = await createODL(jobId, targetOdl || undefined);
                 if (!res.success) {
                     return { success: false, message: res.message };
                 }
@@ -1235,7 +1388,7 @@ export async function saveQuickJobOrder(data: {
             return { success: false, message: "Compilare Ordine, Cliente, Articolo e Quantità." };
         }
 
-        const annoCompetenza = extractAnnoCompetenza(dataConsegnaFinale);
+        const annoCompetenza = extractAnnoCompetenza((data as any).dataOrdine || undefined);
         const compositeId = generateJobDocumentId(ordinePF, annoCompetenza);
         
         const checkRes = await checkJobOrderExists(adminDb, ordinePF, annoCompetenza);
@@ -1433,7 +1586,7 @@ export async function saveManualMultiJobOrders(items: {
         // 2. Controllo duplicati interni (Unicità per Ordine PF + Anno di Competenza)
         const seenKeys = new Set<string>();
         for (const row of items) {
-            const anno = extractAnnoCompetenza(row.dataConsegnaFinale);
+            const anno = extractAnnoCompetenza((row as any).dataOrdine || undefined);
             const key = `${row.ordinePF.trim().toUpperCase()}__${anno}`;
             if (seenKeys.has(key)) {
                 return { success: false, message: `Ordine PF duplicato nell'elenco inviato per l'anno ${anno}: "${row.ordinePF}".` };
@@ -1443,7 +1596,7 @@ export async function saveManualMultiJobOrders(items: {
 
         // 3. Controllo duplicati su Firestore (Unicità combinata ordinePF + annoCompetenza)
         for (const row of items) {
-            const anno = extractAnnoCompetenza(row.dataConsegnaFinale);
+            const anno = extractAnnoCompetenza((row as any).dataOrdine || undefined);
             const checkRes = await checkJobOrderExists(adminDb, row.ordinePF, anno);
             if (checkRes.exists) {
                 return { success: false, message: `Commessa già esistente nel sistema: "${row.ordinePF}" per l'anno ${anno}.` };
@@ -1520,7 +1673,7 @@ export async function saveManualMultiJobOrders(items: {
         const newJobs: JobOrder[] = [];
 
         for (const row of items) {
-            const annoCompetenza = extractAnnoCompetenza(row.dataConsegnaFinale);
+            const annoCompetenza = extractAnnoCompetenza((row as any).dataOrdine || undefined);
             const compositeId = generateJobDocumentId(row.ordinePF, annoCompetenza);
             const artCode = row.articleCode.trim().toUpperCase();
             const artData = articlesMap.get(artCode)!;
@@ -1847,10 +2000,11 @@ export async function bulkStartProductionAndPrint(
             }
 
             const existingOdl = getJobCleanOdl(job);
+            const targetOdl = existingOdl || resolveDefaultOdlForJob(job);
             let odlNum = existingOdl;
 
             if (displayStatus !== 'In Produzione' || isPlannedStatusValue(job.status)) {
-                const res = await createODL(id, existingOdl || undefined);
+                const res = await createODL(id, targetOdl || undefined);
                 if (res.success) {
                     // FASE 96: Usa direttamente res.odlNumber senza eseguire una seconda query .get() ridondante
                     odlNum = res.odlNumber || odlNum;
@@ -2002,12 +2156,12 @@ export async function bulkStartProduction(
                 continue;
             }
 
-            // FASE 98-BIS: Mantiene l'ODL già assegnato senza consumare numeratore;
-            // genera un nuovo progressivo solo per commesse prive di ODL (N/D o vuoto).
+            // FASE 98-BIS & FASE 146: Mantiene l'ODL già assegnato; se N/D o vuoto assegna job.ordinePF senza attingere dal vecchio numeratore
             const existingOdl = getJobCleanOdl(job);
-            const res = await createODL(id, existingOdl || undefined);
+            const targetOdl = existingOdl || resolveDefaultOdlForJob(job);
+            const res = await createODL(id, targetOdl || undefined);
             if (res.success) {
-                const odlNum = res.odlNumber || existingOdl || undefined;
+                const odlNum = res.odlNumber || targetOdl || undefined;
                 startedJobs.push({
                     id,
                     ordinePF: jobLabel,
@@ -3384,8 +3538,11 @@ export async function splitJobOrder(
                 };
             }
 
-            // 2. FASE 83-BIS: Ricerca figli già esistenti il cui ordinePF inizia esattamente per `${job.ordinePF}_`
+            // 2. FASE 83-BIS & FASE 146: Ricerca figli già esistenti nello stesso annoCompetenza del padre
             const parentOrdinePF = (originalJob.ordinePF || '').trim();
+            const annoCompetenza =
+                resolveJobAnnoCompetenza(originalJob) ??
+                extractAnnoCompetenza(originalJob.createdAt || originalJob.dataConsegnaFinale);
 
             const childrenByPfQuery = adminDb
                 .collection('jobOrders')
@@ -3396,7 +3553,12 @@ export async function splitJobOrder(
 
             const existingChildOrdiniPF: string[] = [];
             childrenPfSnap.docs.forEach((d) => {
-                const pf = d.data()?.ordinePF;
+                const data = d.data() as Record<string, any>;
+                const childAnno = resolveJobAnnoCompetenza({ id: d.id, ...data });
+                if (childAnno !== null && childAnno !== annoCompetenza) {
+                    return;
+                }
+                const pf = data?.ordinePF;
                 if (pf && String(pf).trim().startsWith(`${parentOrdinePF}_`)) {
                     existingChildOrdiniPF.push(String(pf).trim());
                 }
@@ -3404,23 +3566,21 @@ export async function splitJobOrder(
 
             let { childOrdinePF, suffixNumber, childDocId } = computeNextChildOrdinePF(
                 parentOrdinePF,
-                existingChildOrdiniPF
+                existingChildOrdiniPF,
+                annoCompetenza
             );
 
             let childRef = adminDb.collection('jobOrders').doc(childDocId);
             let childCheckSnap = await transaction.get(childRef);
 
-            // Salvaguardia anti-collisione sull'ID documento normalizzato (es. 779-PF.2_1)
+            // Salvaguardia anti-collisione sull'ID documento composito con anno (es. 779-PF.2_1_2027)
             while (childCheckSnap.exists) {
                 suffixNumber += 1;
                 childOrdinePF = `${parentOrdinePF}_${suffixNumber}`;
-                childDocId = normalizeChildJobId(childOrdinePF);
+                childDocId = generateJobDocumentId(childOrdinePF, annoCompetenza);
                 childRef = adminDb.collection('jobOrders').doc(childDocId);
                 childCheckSnap = await transaction.get(childRef);
             }
-
-            const annoCompetenza =
-                originalJob.annoCompetenza || extractAnnoCompetenza(originalJob.dataConsegnaFinale);
 
             // 3. Validazione quantità e ricalcolo proporzionale (orePreviste, qtaRichiesta, BOM, fasi)
             const splitComputation = computeSplitJobPayloads({

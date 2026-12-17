@@ -44,7 +44,9 @@ interface PackingRow {
 }
 
 interface OrderGroup {
+    orderKey: string;
     numeroODL: string;
+    annoCompetenza?: number | null;
     isNcOrder?: boolean;
     ncShippingReason?: string;
     articles: Record<string, PackingRow>;
@@ -125,28 +127,31 @@ export default function PackingClientPage({ initialJobs }: PackingClientPageProp
             selectedJobs.forEach(job => {
                 const cliente = job.cliente || "Cliente Sconosciuto";
                 const orderNum = job.ordinePF || "Ordine N/D";
+                const orderKey = `${orderNum}__${job.annoCompetenza ?? ''}`;
                 const artCode = job.details;
                 const article = articlesMap[artCode.toUpperCase()];
 
                 if (!groups[cliente]) {
                     groups[cliente] = { cliente, orders: {} };
                 }
-                if (!groups[cliente].orders[orderNum]) {
-                    groups[cliente].orders[orderNum] = {
+                if (!groups[cliente].orders[orderKey]) {
+                    groups[cliente].orders[orderKey] = {
+                        orderKey,
                         numeroODL: orderNum,
+                        annoCompetenza: job.annoCompetenza ?? null,
                         isNcOrder: Boolean(job.isNcOrder || job.sourceNcCode),
                         ncShippingReason: job.ncShippingReason,
                         articles: {},
                     };
                 } else if (job.isNcOrder || job.ncShippingReason) {
-                    groups[cliente].orders[orderNum].isNcOrder = true;
+                    groups[cliente].orders[orderKey].isNcOrder = true;
                     if (job.ncShippingReason) {
-                        groups[cliente].orders[orderNum].ncShippingReason = job.ncShippingReason;
+                        groups[cliente].orders[orderKey].ncShippingReason = job.ncShippingReason;
                     }
                 }
 
-                if (!groups[cliente].orders[orderNum].articles[artCode]) {
-                    groups[cliente].orders[orderNum].articles[artCode] = {
+                if (!groups[cliente].orders[orderKey].articles[artCode]) {
+                    groups[cliente].orders[orderKey].articles[artCode] = {
                         articleCode: artCode,
                         description: artCode, 
                         totalQty: 0,
@@ -162,7 +167,7 @@ export default function PackingClientPage({ initialJobs }: PackingClientPageProp
                     };
                 }
 
-                const row = groups[cliente].orders[orderNum].articles[artCode];
+                const row = groups[cliente].orders[orderKey].articles[artCode];
                 const jobQty = Number(job.qta || 0);
                 row.totalQty += jobQty;
                 row.jobIds.push(job.id);
@@ -181,10 +186,22 @@ export default function PackingClientPage({ initialJobs }: PackingClientPageProp
         }
     };
 
-    const updateRow = (cliente: string, order: string, artCode: string, fields: Partial<PackingRow>) => {
+    const hasMultipleYearsInPacking = useMemo(() => {
+        const years = new Set<number>();
+        Object.values(packingData).forEach((c) => {
+            Object.values(c.orders).forEach((o) => {
+                if (typeof o.annoCompetenza === 'number' && Number.isFinite(o.annoCompetenza)) {
+                    years.add(o.annoCompetenza);
+                }
+            });
+        });
+        return years.size > 1;
+    }, [packingData]);
+
+    const updateRow = (cliente: string, orderKey: string, artCode: string, fields: Partial<PackingRow>) => {
         setPackingData(prev => {
             const newGroups = { ...prev };
-            const row = newGroups[cliente].orders[order].articles[artCode];
+            const row = newGroups[cliente].orders[orderKey].articles[artCode];
             Object.assign(row, fields);
             row.theoreticalWeightKg = (row.totalQty * row.unitWeightKg) + (row.numberOfPackages * row.packagingTareWeightKg);
             return { ...newGroups };
@@ -378,11 +395,16 @@ export default function PackingClientPage({ initialJobs }: PackingClientPageProp
                                         </div>
                                         
                                         {Object.values(clienteGroup.orders).map(order => (
-                                            <Card key={order.numeroODL} className="overflow-hidden border-2 border-primary/10 shadow-md">
+                                            <Card key={order.orderKey} className="overflow-hidden border-2 border-primary/10 shadow-md">
                                                 <div className="bg-primary/5 px-4 py-3 font-bold text-sm flex items-center justify-between border-b">
                                                     <div className="flex items-center gap-2 flex-wrap">
                                                         <ListTodo className="h-4 w-4 text-primary" /> 
                                                         Ordine PF: <span className="text-primary">{order.numeroODL}</span>
+                                                        {hasMultipleYearsInPacking && order.annoCompetenza ? (
+                                                            <Badge variant="outline" className="text-[10px] font-mono">
+                                                                {order.annoCompetenza}
+                                                            </Badge>
+                                                        ) : null}
                                                         {(order.isNcOrder || order.ncShippingReason) && (
                                                             <Badge
                                                                 variant="outline"
@@ -424,15 +446,15 @@ export default function PackingClientPage({ initialJobs }: PackingClientPageProp
                                                                 <div className="space-y-3">
                                                                     <Label className="text-[10px] font-black uppercase tracking-widest text-muted-foreground">Numero Colli</Label>
                                                                     <div className="flex items-center gap-2">
-                                                                        <Button variant="outline" size="icon" className="h-10 w-10 shrink-0" onClick={() => updateRow(clienteGroup.cliente, order.numeroODL, row.articleCode, { numberOfPackages: Math.max(1, row.numberOfPackages - 1) })}>-</Button>
+                                                                        <Button variant="outline" size="icon" className="h-10 w-10 shrink-0" onClick={() => updateRow(clienteGroup.cliente, order.orderKey, row.articleCode, { numberOfPackages: Math.max(1, row.numberOfPackages - 1) })}>-</Button>
                                                                         <Input 
                                                                             type="number" 
                                                                             min={1} 
                                                                             value={row.numberOfPackages}
-                                                                            onChange={(e) => updateRow(clienteGroup.cliente, order.numeroODL, row.articleCode, { numberOfPackages: parseInt(e.target.value) || 1 })}
+                                                                            onChange={(e) => updateRow(clienteGroup.cliente, order.orderKey, row.articleCode, { numberOfPackages: parseInt(e.target.value) || 1 })}
                                                                             className="h-12 text-center font-bold text-lg"
                                                                         />
-                                                                        <Button variant="outline" size="icon" className="h-10 w-10 shrink-0" onClick={() => updateRow(clienteGroup.cliente, order.numeroODL, row.articleCode, { numberOfPackages: row.numberOfPackages + 1 })}>+</Button>
+                                                                        <Button variant="outline" size="icon" className="h-10 w-10 shrink-0" onClick={() => updateRow(clienteGroup.cliente, order.orderKey, row.articleCode, { numberOfPackages: row.numberOfPackages + 1 })}>+</Button>
                                                                     </div>
                                                                 </div>
 
@@ -457,7 +479,7 @@ export default function PackingClientPage({ initialJobs }: PackingClientPageProp
                                                                             type="number" 
                                                                             step="0.01"
                                                                             value={row.actualWeightKg}
-                                                                            onChange={(e) => updateRow(clienteGroup.cliente, order.numeroODL, row.articleCode, { actualWeightKg: parseFloat(e.target.value) || 0 })}
+                                                                            onChange={(e) => updateRow(clienteGroup.cliente, order.orderKey, row.articleCode, { actualWeightKg: parseFloat(e.target.value) || 0 })}
                                                                             className="h-12 pl-10 border-2 border-primary ring-offset-primary font-black text-xl text-primary bg-primary/5 focus-visible:ring-primary"
                                                                         />
                                                                     </div>

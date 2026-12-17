@@ -136,6 +136,7 @@ import {
 import { isJobEligibleForArticleSync, computeArticleCycleSyncForJob, buildInitialJobPhasesFromMaster } from '@/lib/article-cycle-sync';
 import { syncJobBOMItems, calculateBOMRequirement } from '@/lib/inventory-utils';
 import { getCleanOdlValue, getJobCleanOdl } from '@/lib/odl-numerator';
+import { isSameJobAnnoCompetenza } from '@/lib/odl-unification-utils';
 import { evaluateJobStartEligibility } from '@/lib/job-status';
 import { quickArticleCache } from '@/lib/quick-article-cache';
 import {
@@ -224,6 +225,7 @@ import {
   updateJobExecutionStatus,
   updateJobOdlNumber,
   checkUniqueODL,
+  assignUnifiedOdlForPrint,
   updateJobStatus,
   updateJobNote,
   updateJobDeliveryDate,
@@ -5271,9 +5273,12 @@ export default function ProgrammazioneClientPage({
 
     // Se l'utente imposta un valore ODL, convalida l'unicità
     if (cleanDraft) {
-      // 1. Controllo rapido in memoria locale sulle commesse caricate
+      // 1. Controllo rapido in memoria locale sulle commesse caricate dello stesso annoCompetenza
       const localConflict = jobs.find(
-        (j) => j.id !== job.id && getJobCleanOdl(j).toLowerCase() === cleanDraft.toLowerCase()
+        (j) =>
+          j.id !== job.id &&
+          isSameJobAnnoCompetenza(j, job) &&
+          getJobCleanOdl(j).toLowerCase() === cleanDraft.toLowerCase()
       );
       if (localConflict) {
         toast({
@@ -6040,7 +6045,8 @@ export default function ProgrammazioneClientPage({
   // FASE 112: Preparazione dati 100% read-only per Anteprima ODL (zero scritture, zero incremento Prossimo ODL, zero flag verde)
   const buildOdlPreviewData = useCallback(async (job: JobOrder): Promise<OdlPreviewPayload> => {
     const prepared = await prepareJobForPrint(job);
-    const cleanOdl = getJobCleanOdl(prepared.enrichedJob);
+    const rawCleanOdl = getJobCleanOdl(prepared.enrichedJob);
+    const cleanOdl = rawCleanOdl.toUpperCase() === 'BOZZA' ? '' : rawCleanOdl;
     const previewJob: JobOrder = {
       ...prepared.enrichedJob,
       numeroODL: cleanOdl || 'BOZZA',
@@ -6069,13 +6075,17 @@ export default function ProgrammazioneClientPage({
     const selectedJobs = bulkPrintSelectionSummary.orderedSelectedJobs;
     if (selectedJobs.length === 0) return;
 
-    // Validazione N° ODL obbligatorio su TUTTE le commesse selezionate
-    const missingOdlJobs = selectedJobs.filter((j) => !getJobCleanOdl(j));
-    if (missingOdlJobs.length > 0) {
+    // FASE 146: Per commesse prive di ODL (vuoto/N/D/BOZZA), verifica la presenza di ordinePF per l'assegnazione unificata automatica
+    const missingOdlJobs = selectedJobs.filter((j) => {
+      const c = getJobCleanOdl(j);
+      return !c || c.toUpperCase() === 'BOZZA';
+    });
+    const missingPfJobs = missingOdlJobs.filter((j) => !String(j.ordinePF || '').trim());
+    if (missingPfJobs.length > 0) {
       toast({
         variant: "destructive",
-        title: "Attenzione: N° ODL Mancante",
-        description: `Attenzione: inserire il N° ODL per tutte le commesse selezionate prima di stampare (${missingOdlJobs.map(j => j.ordinePF || j.id).join(', ')}).`,
+        title: "Attenzione: Ordine PF Mancante",
+        description: `Impossibile assegnare automaticamente il N° ODL per commesse prive di Ordine PF (${missingPfJobs.map(j => j.id).join(', ')}).`,
       });
       return;
     }
@@ -6087,24 +6097,81 @@ export default function ProgrammazioneClientPage({
     setPdfProgress(null);
 
     try {
+      let effectiveSelectedJobs = selectedJobs;
+      if (missingOdlJobs.length > 0) {
+        const assignRes = await assignUnifiedOdlForPrint(missingOdlJobs.map((j) => j.id));
+        if (!assignRes.success) {
+          throw new Error(assignRes.message || "Impossibile assegnare automaticamente il N° ODL.");
+        }
+        const assignedById = new Map(assignRes.assignments.map((a) => [a.id, a]));
+        effectiveSelectedJobs = selectedJobs.map((j) => {
+          const assigned = assignedById.get(j.id);
+          if (!assigned) return j;
+          return {
+            ...j,
+            numeroODL: assigned.numeroODLInterno,
+            numeroODLInterno: assigned.numeroODLInterno,
+            updatedAt: assigned.updatedAt as any,
+          };
+        });
+
+        assignRes.assignments.forEach((a) => {
+          const prev = jobsRef.current.find((j) => j.id === a.id) || null;
+          recordPendingJobMutation({
+            jobId: a.id,
+            patch: { numeroODL: a.numeroODLInterno, numeroODLInterno: a.numeroODLInterno },
+            prevJob: prev,
+            serverUpdatedAt: a.updatedAt,
+          });
+        });
+        setJobs((prev) =>
+          prev.map((j) => {
+            const assigned = assignedById.get(j.id);
+            return assigned
+              ? {
+                  ...j,
+                  numeroODL: assigned.numeroODLInterno,
+                  numeroODLInterno: assigned.numeroODLInterno,
+                  updatedAt: assigned.updatedAt as any,
+                }
+              : j;
+          })
+        );
+        acknowledgeLocalMutation('jobsBom', 'local:assignUnifiedOdlForPrint', assignRes.assignments.length);
+      }
+
       toast({
         title: mode === 'print' ? "Preparazione Stampa ODL" : "Generazione PDF ODL in corso",
-        description: `Pre-caricamento massivo parallelo per ${selectedJobs.length} commesse...`,
+        description: `Pre-caricamento massivo parallelo per ${effectiveSelectedJobs.length} commesse...`,
       });
 
-      const preparedJobsBatch = await prepareBulkJobsForPrint(selectedJobs);
+      const preparedJobsBatch = await prepareBulkJobsForPrint(effectiveSelectedJobs);
       const printTimestamp = new Date();
+      const effectiveById = new Map(effectiveSelectedJobs.map((j) => [j.id, j]));
 
       setPdfData(
-        preparedJobsBatch.map((item) => ({
-          job: item.enrichedJob,
-          article: item.article,
-          materials: item.materials,
-          contoLavoroMap: item.contoLavoroMap,
-          materialsByCode: item.materialsByCode,
-          articlesByCode: item.articlesByCode,
-          printDate: printTimestamp,
-        }))
+        preparedJobsBatch.map((item) => {
+          const effectiveSource = effectiveById.get(item.enrichedJob.id);
+          const resolvedOdl =
+            (effectiveSource && getJobCleanOdl(effectiveSource)) ||
+            getJobCleanOdl(item.enrichedJob);
+          const enrichedJobWithOdl: JobOrder = resolvedOdl
+            ? {
+                ...item.enrichedJob,
+                numeroODL: resolvedOdl,
+                numeroODLInterno: resolvedOdl,
+              }
+            : item.enrichedJob;
+          return {
+            job: enrichedJobWithOdl,
+            article: item.article,
+            materials: item.materials,
+            contoLavoroMap: item.contoLavoroMap,
+            materialsByCode: item.materialsByCode,
+            articlesByCode: item.articlesByCode,
+            printDate: printTimestamp,
+          };
+        })
       );
 
       const container = await waitForOdlDomAndImagesReady(preparedJobsBatch.length);
@@ -6113,9 +6180,9 @@ export default function ProgrammazioneClientPage({
       }
 
       const documentTitle =
-        selectedJobs.length === 1
-          ? buildSingleOdlDocumentTitle(getJobCleanOdl(selectedJobs[0]), selectedJobs[0].ordinePF)
-          : buildBulkOdlDocumentTitle(selectedJobs.length, printTimestamp);
+        effectiveSelectedJobs.length === 1
+          ? buildSingleOdlDocumentTitle(getJobCleanOdl(effectiveSelectedJobs[0]), effectiveSelectedJobs[0].ordinePF)
+          : buildBulkOdlDocumentTitle(effectiveSelectedJobs.length, printTimestamp);
 
       if (mode === 'print') {
         await printOdlContainerViaIframe(container, { documentTitle });
@@ -6814,14 +6881,15 @@ export default function ProgrammazioneClientPage({
       return;
     }
 
-    // Risolvi il N° ODL dal valore salvato della commessa (esclude N/D o vuoto)
-    const currentOdl = getJobCleanOdl(job);
+    // FASE 146: Se la commessa ha N° ODL vuoto/N/D/BOZZA, assegna automaticamente ordinePF su Firestore prima della stampa
+    const rawOdl = getJobCleanOdl(job);
+    let currentOdl = rawOdl.toUpperCase() === 'BOZZA' ? '' : rawOdl;
 
-    if (!currentOdl) {
+    if (!currentOdl && (!job.ordinePF || !String(job.ordinePF).trim())) {
       toast({
         variant: "destructive",
-        title: "N° ODL Mancante",
-        description: "Inserire N° ODL prima di stampare.",
+        title: "Ordine PF Mancante",
+        description: "Impossibile assegnare automaticamente il N° ODL senza Ordine PF.",
       });
       return;
     }
@@ -6833,6 +6901,43 @@ export default function ProgrammazioneClientPage({
     setPdfProgress(null);
 
     try {
+      let effectiveJobForPrint = job;
+      if (!currentOdl) {
+        const assignRes = await assignUnifiedOdlForPrint([job.id]);
+        if (!assignRes.success || assignRes.assignments.length === 0) {
+          throw new Error(assignRes.message || "Impossibile assegnare automaticamente il N° ODL.");
+        }
+        const assigned = assignRes.assignments[0];
+        currentOdl = assigned.numeroODLInterno;
+        effectiveJobForPrint = {
+          ...job,
+          numeroODL: currentOdl,
+          numeroODLInterno: currentOdl,
+          updatedAt: assigned.updatedAt as any,
+        };
+
+        const prevBeforeAssign = jobsRef.current.find((j) => j.id === job.id) || job;
+        recordPendingJobMutation({
+          jobId: job.id,
+          patch: { numeroODL: currentOdl, numeroODLInterno: currentOdl },
+          prevJob: prevBeforeAssign,
+          serverUpdatedAt: assigned.updatedAt,
+        });
+        setJobs((prevJobs) =>
+          prevJobs.map((j) =>
+            j.id === job.id
+              ? {
+                  ...j,
+                  numeroODL: currentOdl,
+                  numeroODLInterno: currentOdl,
+                  updatedAt: assigned.updatedAt as any,
+                }
+              : j
+          )
+        );
+        acknowledgeLocalMutation('jobsBom', 'local:assignUnifiedOdlForPrint');
+      }
+
       const {
         enrichedJob,
         article,
@@ -6840,11 +6945,17 @@ export default function ProgrammazioneClientPage({
         contoLavoroMap,
         materialsByCode,
         articlesByCode,
-      } = await prepareJobForPrint(job);
+      } = await prepareJobForPrint(effectiveJobForPrint);
+
+      const finalEnrichedJob: JobOrder = {
+        ...enrichedJob,
+        numeroODL: currentOdl,
+        numeroODLInterno: currentOdl,
+      };
 
       setPdfData([
         {
-          job: enrichedJob,
+          job: finalEnrichedJob,
           article,
           materials,
           contoLavoroMap,
@@ -6920,7 +7031,7 @@ export default function ProgrammazioneClientPage({
       setPdfProgress(null);
       setIsDownloadingPdf(null);
     }
-  }, [prepareJobForPrint, waitForOdlDomAndImagesReady, toast, isDownloadingPdf, isBulkPrinting, isBulkProcessing]);
+  }, [prepareJobForPrint, waitForOdlDomAndImagesReady, toast, isDownloadingPdf, isBulkPrinting, isBulkProcessing, recordPendingJobMutation, acknowledgeLocalMutation]);
 
   const handleTogglePrintODL = useCallback((job: JobOrder) => {
     return executeSingleOdl(job, 'print');
@@ -9478,7 +9589,10 @@ export default function ProgrammazioneClientPage({
               ? articleMap.get(((jobToSplit as any).articolo || jobToSplit.details || '').trim().toUpperCase())
               : undefined
           }
-          existingOrdiniPF={jobs.map((j) => j.ordinePF).filter(Boolean)}
+          existingOrdiniPF={jobs
+            .filter((j) => !jobToSplit || isSameJobAnnoCompetenza(j, jobToSplit))
+            .map((j) => j.ordinePF)
+            .filter(Boolean)}
           onSplitSuccess={handleJobSplitSuccess}
         />
 

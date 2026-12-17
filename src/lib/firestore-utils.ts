@@ -1,5 +1,6 @@
 import * as admin from 'firebase-admin';
 import { generateJobDocumentId, extractAnnoCompetenza } from '@/lib/utils';
+import { isConcludedJobStatus, selectPreferredJobOrderDoc } from '@/lib/odl-unification-utils';
 
 /**
  * FASE 31: Verifica unicità composita (ordinePF + annoCompetenza) su Firestore.
@@ -99,35 +100,38 @@ export async function getJobOrderRefAndSnap(
     adminDb: admin.firestore.Firestore,
     rawId: string, 
     transaction?: admin.firestore.Transaction
-): Promise<{ jobRef: admin.firestore.DocumentReference; jobSnap: admin.firestore.DocumentSnapshot }> {
+): Promise<{ jobRef: admin.firestore.DocumentReference; jobSnap: FirebaseFirestore.DocumentSnapshot }> {
     const sanitizedId = rawId.replace(/\//g, '-');
+    const hasYearSuffix = /_\d{4}$/.test(sanitizedId);
     let jobRef = adminDb.collection('jobOrders').doc(sanitizedId);
     let jobSnap = transaction ? await transaction.get(jobRef) : await jobRef.get();
 
-    // FALLBACK 1: Ricerca per campo testuale esatto (Risolve disallineamento ID/campo e ID compositi)
-    if (!jobSnap.exists) {
+    // FALLBACK 1 & Isolamento Legacy Multi-Anno (FASE 146):
+    // Se il doc diretto non esiste OPPURE se rawId è privo di suffisso anno _YYYY e il doc legacy trovato è già concluso/spedito,
+    // interroga comunque `where('ordinePF', '==', rawId)` per preferire eventuali commesse attive o di anno più recente (es. 1000-PF_2027).
+    const shouldQueryByPf =
+        !jobSnap.exists ||
+        (!hasYearSuffix && isConcludedJobStatus(jobSnap.data()?.status));
+
+    if (shouldQueryByPf) {
         const querySnap = await adminDb.collection('jobOrders')
             .where('ordinePF', '==', rawId)
             .get();
-        
-        if (!querySnap.empty) {
-            let selectedDoc = querySnap.docs[0];
-            if (querySnap.docs.length > 1) {
-                const finishedStatuses = ['completed', 'CHIUSO', 'FINE PRODUZIONE', 'FINE_PRODUZIONE', 'SPEDITA', 'Spedito', 'shipped'];
-                const activeDoc = querySnap.docs.find(d => !finishedStatuses.includes(d.data().status));
-                if (activeDoc) {
-                    selectedDoc = activeDoc;
-                } else {
-                    const sorted = [...querySnap.docs].sort((a, b) => {
-                        const yearA = a.data().annoCompetenza || 0;
-                        const yearB = b.data().annoCompetenza || 0;
-                        return yearB - yearA;
-                    });
-                    selectedDoc = sorted[0];
-                }
+
+        const candidateDocs = [...querySnap.docs];
+        if (jobSnap.exists && !candidateDocs.some((d) => d.id === jobSnap.id)) {
+            candidateDocs.push(jobSnap as FirebaseFirestore.QueryDocumentSnapshot);
+        }
+
+        if (candidateDocs.length > 0) {
+            const preferred = selectPreferredJobOrderDoc(
+                candidateDocs.map((d) => ({ id: d.id, ...(d.data() as Record<string, any>), _doc: d }))
+            );
+            const selectedDoc = preferred?._doc;
+            if (selectedDoc && (!jobSnap.exists || selectedDoc.id !== jobSnap.id)) {
+                jobRef = selectedDoc.ref;
+                jobSnap = transaction ? await transaction.get(jobRef) : selectedDoc;
             }
-            jobRef = selectedDoc.ref;
-            jobSnap = transaction ? await transaction.get(jobRef) : selectedDoc;
         }
     }
 

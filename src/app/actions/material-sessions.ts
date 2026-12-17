@@ -19,6 +19,7 @@ import {
 } from '@/lib/stock-logic';
 import { requireAuthenticatedOperator } from '@/lib/server-auth';
 import { assertCanManageMaterialSession } from '@/lib/server-auth-guards';
+import { selectPreferredJobOrderDoc } from '@/lib/odl-unification-utils';
 
 export async function startIndependentSession(data: Omit<IndependentMaterialSession, 'id' | 'startedAt' | 'status'>) {
     try {
@@ -33,10 +34,15 @@ export async function startIndependentSession(data: Omit<IndependentMaterialSess
         const inputIds = data.linkedJobOrderIds || [];
         for (const input of inputIds) {
             if (input && input.includes('/PF')) {
-                const jobSnap = await adminDb.collection('jobOrders').where('ordinePF', '==', input).limit(1).get();
+                const jobSnap = await adminDb.collection('jobOrders').where('ordinePF', '==', input).get();
                 if (!jobSnap.empty) {
-                    resolvedIds.push(jobSnap.docs[0].id);
-                    resolvedPFs.push(input);
+                    const preferred = selectPreferredJobOrderDoc(
+                        jobSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Record<string, any>) }))
+                    );
+                    if (preferred) {
+                        resolvedIds.push(preferred.id);
+                        resolvedPFs.push(input);
+                    }
                 }
             } else if (input) {
                 resolvedIds.push(input);
@@ -145,10 +151,15 @@ export async function addJobsToSession(sessionId: string, jobIdsOrPFs: string[])
             for (const input of jobIdsOrPFs) {
                 if (input.includes('/PF')) {
                     const jobSnap = await transaction.get(
-                        adminDb.collection('jobOrders').where('ordinePF', '==', input).limit(1)
+                        adminDb.collection('jobOrders').where('ordinePF', '==', input)
                     );
                     if (!jobSnap.empty) {
-                        resolvedIds.push(jobSnap.docs[0].id);
+                        const preferred = selectPreferredJobOrderDoc(
+                            jobSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Record<string, any>) }))
+                        );
+                        if (preferred) {
+                            resolvedIds.push(preferred.id);
+                        }
                     } else {
                         throw new Error(`Commessa con PF ${input} non trovata.`);
                     }

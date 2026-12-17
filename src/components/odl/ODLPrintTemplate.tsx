@@ -18,6 +18,10 @@ import {
   type OdlPaginatedPage,
   type OdlSectionType,
 } from '@/lib/odl-pagination-logic';
+import {
+  isUnifiedOdlNumber,
+  mergeUnifiedHeaderColumns,
+} from '@/lib/odl-unification-utils';
 
 interface ODLPrintTemplateProps {
   job: JobOrder;
@@ -542,7 +546,10 @@ function ODLPrintTemplate({
 
   const getCellFlexStyles = (colConfig?: any) => cellFlexCache.get(colConfig);
 
-  const activeHeaderCols = config.header.columns?.filter(c => c.visible) || [];
+  const displayOdl = String(job.numeroODLInterno || '').trim();
+  const isUnifiedOdl = isUnifiedOdlNumber(job.ordinePF, displayOdl);
+  const visibleHeaderCols = config.header.columns?.filter(c => c.visible) || [];
+  const activeHeaderCols = mergeUnifiedHeaderColumns(visibleHeaderCols, isUnifiedOdl);
 
   const renderHeader = (isContinuation: boolean = false, isMeasureProbe: boolean = false, stationLabel?: string) => {
     const logoSrc = config.header.logoBase64 || config.header.logoUrl;
@@ -611,16 +618,37 @@ function ODLPrintTemplate({
                                         <col width="50%" />
                                     </colgroup>
                                     <tbody>
-                                        {[0, 2].map((startIdx) => (
-                                            <tr key={startIdx}>
-                                                {contFields.slice(startIdx, startIdx + 2).map((f) => (
-                                                    <td key={f.label} style={{ ...contCellStyle, backgroundColor: f.bg || 'white' }}>
-                                                        <div style={contLabelStyle}>{f.label}</div>
-                                                        <div style={contValueStyle}>{f.value}</div>
+                                        {isUnifiedOdl ? (
+                                            <>
+                                                <tr>
+                                                    <td colSpan={2} style={{ ...contCellStyle, backgroundColor: config.colors.bgValueGreen }}>
+                                                        <div style={contLabelStyle}>Ordine PF</div>
+                                                        <div style={contValueStyle}>{job.ordinePF || '---'}</div>
                                                     </td>
-                                                ))}
-                                            </tr>
-                                        ))}
+                                                </tr>
+                                                <tr>
+                                                    <td style={{ ...contCellStyle, backgroundColor: 'white' }}>
+                                                        <div style={contLabelStyle}>Codice Articolo</div>
+                                                        <div style={contValueStyle}>{job.details || '---'}</div>
+                                                    </td>
+                                                    <td style={{ ...contCellStyle, backgroundColor: 'white' }}>
+                                                        <div style={contLabelStyle}>QT</div>
+                                                        <div style={contValueStyle}>{`${job.qta || 0}`}</div>
+                                                    </td>
+                                                </tr>
+                                            </>
+                                        ) : (
+                                            [0, 2].map((startIdx) => (
+                                                <tr key={startIdx}>
+                                                    {contFields.slice(startIdx, startIdx + 2).map((f) => (
+                                                        <td key={f.label} style={{ ...contCellStyle, backgroundColor: f.bg || 'white' }}>
+                                                            <div style={contLabelStyle}>{f.label}</div>
+                                                            <div style={contValueStyle}>{f.value}</div>
+                                                        </td>
+                                                    ))}
+                                                </tr>
+                                            ))
+                                        )}
                                     </tbody>
                                 </table>
                             </td>

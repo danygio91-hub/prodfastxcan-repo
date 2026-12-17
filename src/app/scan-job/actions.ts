@@ -23,6 +23,7 @@ import { bumpMrpSyncVersion } from '@/lib/mrp-sync';
 import { dissolveWorkGroup as dissolveWorkGroupInternal } from '@/app/admin/work-group-management/actions';
 import { ensureAdmin, requireAuthenticatedOperator, requireFastForwardOperator } from '@/lib/server-auth';
 import { assertCanWorkOnPhase, assertValidPackagingUpdateTargets } from '@/lib/server-auth-guards';
+import { isConcludedJobStatus, selectPreferredJobOrderDoc } from '@/lib/odl-unification-utils';
 import { getDerivedJobStatus } from '@/lib/job-status';
 import { getOverallStatus } from '@/lib/types';
 import {
@@ -94,32 +95,33 @@ async function getJobOrderRefAndSnap(
     transaction?: admin.firestore.Transaction
 ): Promise<{ jobRef: admin.firestore.DocumentReference; jobSnap: admin.firestore.DocumentSnapshot }> {
     const sanitizedId = rawId.replace(/\//g, '-');
+    const hasYearSuffix = /_\d{4}$/.test(sanitizedId);
     let jobRef = adminDb.collection('jobOrders').doc(sanitizedId);
     let jobSnap = transaction ? await transaction.get(jobRef) : await jobRef.get();
 
-    if (!jobSnap.exists) {
+    const shouldQueryByPf =
+        !jobSnap.exists ||
+        (!hasYearSuffix && isConcludedJobStatus(jobSnap.data()?.status));
+
+    if (shouldQueryByPf) {
         const querySnap = await adminDb.collection('jobOrders')
             .where('ordinePF', '==', rawId)
             .get();
 
-        if (!querySnap.empty) {
-            let selectedDoc = querySnap.docs[0];
-            if (querySnap.docs.length > 1) {
-                const finishedStatuses = ['completed', 'CHIUSO', 'FINE PRODUZIONE', 'FINE_PRODUZIONE', 'SPEDITA', 'Spedito', 'shipped'];
-                const activeDoc = querySnap.docs.find(d => !finishedStatuses.includes(d.data().status));
-                if (activeDoc) {
-                    selectedDoc = activeDoc;
-                } else {
-                    const sorted = [...querySnap.docs].sort((a, b) => {
-                        const yearA = a.data().annoCompetenza || 0;
-                        const yearB = b.data().annoCompetenza || 0;
-                        return yearB - yearA;
-                    });
-                    selectedDoc = sorted[0];
-                }
+        const candidateDocs = [...querySnap.docs];
+        if (jobSnap.exists && !candidateDocs.some((d) => d.id === jobSnap.id)) {
+            candidateDocs.push(jobSnap as FirebaseFirestore.QueryDocumentSnapshot);
+        }
+
+        if (candidateDocs.length > 0) {
+            const preferred = selectPreferredJobOrderDoc(
+                candidateDocs.map((d) => ({ id: d.id, ...(d.data() as Record<string, any>), _doc: d }))
+            );
+            const selectedDoc = preferred?._doc;
+            if (selectedDoc && (!jobSnap.exists || selectedDoc.id !== jobSnap.id)) {
+                jobRef = selectedDoc.ref;
+                jobSnap = transaction ? await transaction.get(jobRef) : selectedDoc;
             }
-            jobRef = selectedDoc.ref;
-            jobSnap = transaction ? await transaction.get(jobRef) : selectedDoc;
         }
     }
 

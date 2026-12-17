@@ -227,7 +227,7 @@ export async function getOperatorDetailReport(operatorId: string, date: string) 
             });
         }
         
-        if (phasesWorkedOn.length > 0) jobsWorkedOn.push({ id: job.ordinePF, details: job.details, cliente: job.cliente, phases: phasesWorkedOn });
+        if (phasesWorkedOn.length > 0) jobsWorkedOn.push({ id: job.id, ordinePF: job.ordinePF || job.id, details: job.details, cliente: job.cliente, phases: phasesWorkedOn });
     });
 
     return { operator, timeToday: operatorMetrics?.timeToday || '00:00:00', timeWeek: operatorMetrics?.timeWeek || '00:00:00', timeMonth: operatorMetrics?.timeMonth || '00:00:00', dateLabels: { today: format(labelAnchorDate, 'dd MMMM yyyy', { locale: it }), week: `Settimana ${getWeek(labelAnchorDate, { weekStartsOn: 1 })}`, month: format(labelAnchorDate, 'MMMM yyyy', { locale: it }) }, jobsWorkedOn };

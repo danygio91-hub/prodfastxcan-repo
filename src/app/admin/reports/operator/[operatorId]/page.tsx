@@ -142,7 +142,7 @@ export default function OperatorReportDetailPage({ params }: { params: { operato
                             <TableRow key={`${job.id}-${phase.date}-${phase.name}`}>
                               {index === 0 ? (
                                 <>
-                                  <TableCell rowSpan={job.phases.length} className="font-medium align-top border-b">{job.id}</TableCell>
+                                  <TableCell rowSpan={job.phases.length} className="font-medium align-top border-b">{job.ordinePF || job.id}</TableCell>
                                   <TableCell rowSpan={job.phases.length} className="align-top border-b">{job.details}</TableCell>
                                   <TableCell rowSpan={job.phases.length} className="align-top border-b">{job.cliente}</TableCell>
                                 </>
