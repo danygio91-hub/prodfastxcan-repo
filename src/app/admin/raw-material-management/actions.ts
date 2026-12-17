@@ -28,6 +28,14 @@ import { recalculateMaterialStock } from '@/lib/stock-sync';
 import { fetchInChunks } from '@/lib/firestore-utils';
 import { getDerivedJobStatus } from '@/lib/job-status';
 import { bumpMrpSyncVersion } from '@/lib/mrp-sync';
+import {
+    getOrLoadServerCache,
+    invalidateAllWarehouseMetricCaches,
+    invalidateReorderAlertsCache,
+    OPERATIONAL_METRICS_CACHE_TTL_MS,
+    REORDER_ALERTS_CACHE_TTL_MS,
+    SERVER_CACHE_KEYS,
+} from '@/lib/server-read-cache';
 import { resolvePurchaseOrderDate, resolvePurchaseOrderYear } from '@/lib/purchase-order-utils';
 import { parseRobustDate } from '@/lib/utils';
 import {
@@ -162,6 +170,7 @@ export async function bulkUpdateRawMaterials(items: any[], uid: string): Promise
             await recalculateMaterialStock(mid, undefined, undefined, globalSettings);
         }
 
+        invalidateAllWarehouseMetricCaches();
         await bumpMrpSyncVersion('stock', 'raw-material-management:bulkUpdateRawMaterials');
         revalidatePath('/admin/raw-material-management');
         const recalcSuffix = recalcIds.size > 0 ? ` (${recalcIds.size} giacenze ricalcolate)` : '';
@@ -333,6 +342,7 @@ export async function saveRawMaterial(formData: FormData): Promise<{ success: bo
             });
         }
 
+        invalidateAllWarehouseMetricCaches();
         await bumpMrpSyncVersion('stock', 'raw-material-management:saveRawMaterial');
         revalidatePath('/admin/raw-material-management');
         return { success: true, message: 'Materia prima salvata.' };
@@ -423,6 +433,7 @@ export async function updateBatchInRawMaterial(formData: FormData): Promise<{ su
                 globalSettings,
             });
         });
+        invalidateAllWarehouseMetricCaches();
         await bumpMrpSyncVersion('stock', 'raw-material-management:updateBatchInRawMaterial');
         revalidatePath('/admin/raw-material-management');
         revalidatePath('/admin/batch-management');
@@ -522,6 +533,7 @@ export async function addBatchToRawMaterial(formData: FormData): Promise<{ succe
                 globalSettings,
             });
         });
+        invalidateAllWarehouseMetricCaches();
         await bumpMrpSyncVersion('stock', 'raw-material-management:addBatchToRawMaterial');
         revalidatePath('/admin/raw-material-management');
         revalidatePath('/admin/batch-management');
@@ -607,6 +619,7 @@ export async function returnMaterialToBatch(formData: FormData): Promise<{ succe
             });
         });
 
+        invalidateAllWarehouseMetricCaches();
         await bumpMrpSyncVersion('stock', 'raw-material-management:returnMaterialToBatch');
         revalidatePath('/admin/raw-material-management');
         revalidatePath('/admin/batch-management');
@@ -660,6 +673,7 @@ export async function deleteBatchFromRawMaterial(materialId: string, batchId: st
             });
         });
 
+        invalidateAllWarehouseMetricCaches();
         await bumpMrpSyncVersion('stock', 'raw-material-management:deleteBatchFromRawMaterial');
         revalidatePath('/admin/raw-material-management');
         revalidatePath('/admin/batch-management');
@@ -724,6 +738,7 @@ export async function deleteRawMaterial(id: string): Promise<{ success: boolean;
             t.delete(matRef);
         });
 
+        invalidateAllWarehouseMetricCaches();
         await bumpMrpSyncVersion('stock', 'raw-material-management:deleteRawMaterial');
         revalidatePath('/admin/raw-material-management');
         revalidatePath('/admin/batch-management');
@@ -784,10 +799,7 @@ export type MaterialLiveMetrics = {
     earliestNeedDate?: string | null;
 };
 
-export async function calculateLiveAggregatedMetrics(materials: RawMaterial[]): Promise<MaterialLiveMetrics[]> {
-    await ensureAdmin();
-    if (!materials || materials.length === 0) return [];
-
+async function loadOperationalMetricsSnapshot() {
     const activeStatuses = [
         "DA_INIZIARE", "IN_PREPARAZIONE", "PRONTO_PROD", "IN_PRODUZIONE", "FINE_PRODUZIONE", "QLTY_PACK", 
         "Da Iniziare", "In Preparazione", "Pronto per Produzione", "In Lavorazione", "Fine Produzione", "Pronto per Finitura",
@@ -820,21 +832,37 @@ export async function calculateLiveAggregatedMetrics(materials: RawMaterial[]): 
         adminDb.collection("materialSessions").where("status", "==", "open").get()
     ]);
 
-    const jobsSnap = { docs: [...jobsSnap1.docs, ...jobsSnap2.docs] };
+    return {
+        activeJobs: [...jobsSnap1.docs, ...jobsSnap2.docs].map(d => ({ ...(d.data() as JobOrder), id: d.id })),
+        purchaseOrders: posSnap.docs.map(doc => ({ ...(doc.data() as PurchaseOrder), id: doc.id })),
+        settings,
+        activeSessions: activeSessionsSnap.docs.map(doc => ({ ...doc.data() as any, id: doc.id })),
+    };
+}
+
+export async function calculateLiveAggregatedMetrics(materials: RawMaterial[]): Promise<MaterialLiveMetrics[]> {
+    await ensureAdmin();
+    if (!materials || materials.length === 0) return [];
 
     const mIds = materials.map(m => m.id);
-    const withdrawals = await fetchInChunks<MaterialWithdrawal>(
-        adminDb.collection("materialWithdrawals"),
-        "materialId",
-        mIds
-    );
+    const [{ activeJobs, purchaseOrders, settings, activeSessions }, withdrawals] = await Promise.all([
+        getOrLoadServerCache(
+            SERVER_CACHE_KEYS.OPERATIONAL_METRICS_SNAPSHOT,
+            OPERATIONAL_METRICS_CACHE_TTL_MS,
+            loadOperationalMetricsSnapshot
+        ),
+        fetchInChunks<MaterialWithdrawal>(
+            adminDb.collection("materialWithdrawals"),
+            "materialId",
+            mIds
+        ),
+    ]);
 
     const codeToMat = new Map<string, RawMaterial>();
     materials.forEach(mat => {
         codeToMat.set(mat.code.toLowerCase().trim(), mat);
     });
 
-    const activeSessions = activeSessionsSnap.docs.map(doc => ({ ...doc.data() as any, id: doc.id }));
     const sessionsByMaterial = new Map<string, any[]>();
     activeSessions.forEach(s => {
         const code = (s.materialCode || '').toUpperCase().trim();
@@ -845,8 +873,7 @@ export async function calculateLiveAggregatedMetrics(materials: RawMaterial[]): 
     const impMap = new Map<string, number>();
     const earliestNeedDateMap = new Map<string, Date>();
 
-    jobsSnap.docs.forEach(d => {
-        const job = { ...(d.data() as JobOrder), id: d.id };
+    activeJobs.forEach(job => {
         const derivedStatus = getDerivedJobStatus(job);
         
         // [MRP COMMITMENT DROP] Drop commitment if Prep is finished
@@ -899,9 +926,8 @@ export async function calculateLiveAggregatedMetrics(materials: RawMaterial[]): 
     });
 
     const ordMap = new Map<string, number>();
-    posSnap.forEach(doc => {
-        const po = doc.data() as PurchaseOrder;
-        const code = po.materialCode.toLowerCase().trim();
+    purchaseOrders.forEach(po => {
+        const code = (po.materialCode || '').toLowerCase().trim();
         const rem = po.quantity - (po.receivedQuantity || 0);
         if (rem > 0) ordMap.set(code, (ordMap.get(code) || 0) + rem);
     });
@@ -1263,6 +1289,7 @@ export async function deleteSingleWithdrawalAndRestoreStock(withdrawalId: string
             }
         });
 
+        invalidateAllWarehouseMetricCaches();
         await bumpMrpSyncVersion('stock', 'raw-material-management:deleteSingleWithdrawalAndRestoreStock');
         revalidatePath('/admin/raw-material-management');
         revalidatePath('/admin/batch-management');
@@ -1409,6 +1436,7 @@ export async function adjustRawMaterialStock(materialId: string, newStockUnits: 
             });
         });
 
+        invalidateAllWarehouseMetricCaches();
         await bumpMrpSyncVersion('stock', 'raw-material-management:adjustRawMaterialStock');
         revalidatePath('/admin/raw-material-management');
         revalidatePath('/admin/batch-management');
@@ -1437,60 +1465,73 @@ export type ReorderAlert = {
     unitOfMeasure: string;
 };
 
-export async function getReorderAlerts(): Promise<ReorderAlert[]> {
+export async function getReorderAlerts(options?: { bypassCache?: boolean }): Promise<ReorderAlert[]> {
     await ensureAdmin();
-    const materialsSnap = await adminDb.collection("rawMaterials").get();
-    const allMaterials = materialsSnap.docs.map(d => ({ ...d.data(), id: d.id } as RawMaterial));
-
-    // Considera i materiali con soglia sottoscorta attiva > 0
-    const materialsWithThreshold = allMaterials.filter(m => m.minStockLevel && m.minStockLevel > 0);
-    if (materialsWithThreshold.length === 0) return [];
-
-    // FASE 65 - PUNTO 1: Unificazione del Motore di Calcolo (utilizza la stessa aggregazione live)
-    const metrics = await calculateLiveAggregatedMetrics(materialsWithThreshold);
-
-    const { subtractWorkingMinutes } = await import('@/lib/calendar-utils');
-    const alerts: ReorderAlert[] = [];
-
-    for (const m of metrics) {
-        const threshold = m.minStockLevel || 0;
-        if (threshold <= 0) continue;
-
-        const stock = m.stock;
-        const impegnato = m.impegnato;
-        const ordinato = m.ordinato;
-
-        // FASE 65 - PUNTO 2: Correzione Formula "Proiezione Sottoscorta" (Saldo Futuro)
-        // Formula tassativa: Proiezione = Stock - Impegnato + Ordinato
-        const projectedStock = Number((stock - impegnato + ordinato).toFixed(3));
-
-        // FASE 65 - PUNTO 3: Genera alert SOLO SE Proiezione < Soglia Sottoscorta
-        if (projectedStock < threshold) {
-            // Formula tassativa: Quantità Suggerita = Soglia Sottoscorta - Proiezione (>= 0)
-            const suggestedQuantity = Math.max(0, Number((threshold - projectedStock).toFixed(3)));
-
-            // Data Necessità e Data Limite Ordine
-            const dateOfNeedDate = m.earliestNeedDate ? new Date(m.earliestNeedDate) : new Date();
-            const leadTimeMins = (m.leadTimeDays || 0) * 8 * 60; // 8h lavorative / giorno
-            const deadline = subtractWorkingMinutes(dateOfNeedDate, leadTimeMins);
-
-            alerts.push({
-                materialId: m.id,
-                code: m.code,
-                description: m.description,
-                currentStock: stock,
-                impegnato: impegnato,
-                ordinato: ordinato,
-                projectedStock: projectedStock,
-                minStockLevel: threshold,
-                reorderLot: m.reorderLot || 0,
-                dateOfNeed: dateOfNeedDate.toISOString(),
-                deadlineDate: deadline.toISOString(),
-                suggestedQuantity: suggestedQuantity,
-                unitOfMeasure: m.unitOfMeasure,
-            });
-        }
+    if (options?.bypassCache) {
+        invalidateReorderAlertsCache();
     }
 
-    return alerts.sort((a, b) => new Date(a.deadlineDate).getTime() - new Date(b.deadlineDate).getTime());
+    return getOrLoadServerCache(
+        SERVER_CACHE_KEYS.REORDER_ALERTS,
+        REORDER_ALERTS_CACHE_TTL_MS,
+        async () => {
+            // Query mirata su indice singolo automatico (`minStockLevel > 0`, zero indici compositi, zero full-scan)
+            const materialsSnap = await adminDb
+                .collection("rawMaterials")
+                .where("minStockLevel", ">", 0)
+                .get();
+            const materialsWithThreshold = materialsSnap.docs
+                .map(d => ({ ...d.data(), id: d.id } as RawMaterial))
+                .filter(m => typeof m.minStockLevel === 'number' && m.minStockLevel > 0);
+            if (materialsWithThreshold.length === 0) return [];
+
+            // FASE 65 - PUNTO 1: Unificazione del Motore di Calcolo (utilizza la stessa aggregazione live)
+            const metrics = await calculateLiveAggregatedMetrics(materialsWithThreshold);
+
+            const { subtractWorkingMinutes } = await import('@/lib/calendar-utils');
+            const alerts: ReorderAlert[] = [];
+
+            for (const m of metrics) {
+                const threshold = m.minStockLevel || 0;
+                if (threshold <= 0) continue;
+
+                const stock = m.stock;
+                const impegnato = m.impegnato;
+                const ordinato = m.ordinato;
+
+                // FASE 65 - PUNTO 2: Correzione Formula "Proiezione Sottoscorta" (Saldo Futuro)
+                // Formula tassativa: Proiezione = Stock - Impegnato + Ordinato
+                const projectedStock = Number((stock - impegnato + ordinato).toFixed(3));
+
+                // FASE 65 - PUNTO 3: Genera alert SOLO SE Proiezione < Soglia Sottoscorta
+                if (projectedStock < threshold) {
+                    // Formula tassativa: Quantità Suggerita = Soglia Sottoscorta - Proiezione (>= 0)
+                    const suggestedQuantity = Math.max(0, Number((threshold - projectedStock).toFixed(3)));
+
+                    // Data Necessità e Data Limite Ordine
+                    const dateOfNeedDate = m.earliestNeedDate ? new Date(m.earliestNeedDate) : new Date();
+                    const leadTimeMins = (m.leadTimeDays || 0) * 8 * 60; // 8h lavorative / giorno
+                    const deadline = subtractWorkingMinutes(dateOfNeedDate, leadTimeMins);
+
+                    alerts.push({
+                        materialId: m.id,
+                        code: m.code,
+                        description: m.description,
+                        currentStock: stock,
+                        impegnato: impegnato,
+                        ordinato: ordinato,
+                        projectedStock: projectedStock,
+                        minStockLevel: threshold,
+                        reorderLot: m.reorderLot || 0,
+                        dateOfNeed: dateOfNeedDate.toISOString(),
+                        deadlineDate: deadline.toISOString(),
+                        suggestedQuantity: suggestedQuantity,
+                        unitOfMeasure: m.unitOfMeasure,
+                    });
+                }
+            }
+
+            return alerts.sort((a, b) => new Date(a.deadlineDate).getTime() - new Date(b.deadlineDate).getTime());
+        }
+    );
 }

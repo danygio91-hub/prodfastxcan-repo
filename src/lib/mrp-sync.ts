@@ -6,6 +6,7 @@ import {
   type MrpSyncDomain,
   type MrpSyncMeta,
 } from './mrp-sync-utils';
+import { invalidateAllWarehouseMetricCaches } from './server-read-cache';
 
 export type { MrpSyncDomain, MrpSyncMeta };
 export { DEFAULT_MRP_SYNC_META, normalizeMrpSyncMeta };
@@ -25,6 +26,7 @@ export async function bumpMrpSyncVersion(
   source: string
 ): Promise<void> {
   try {
+    invalidateAllWarehouseMetricCaches();
     const domains = Array.isArray(domain) ? domain : [domain];
     const payload: Record<string, any> = {
       version: admin.firestore.FieldValue.increment(1),
@@ -70,3 +72,4 @@ export async function readMrpSyncMeta(): Promise<MrpSyncMeta> {
     return { ...DEFAULT_MRP_SYNC_META };
   }
 }
+

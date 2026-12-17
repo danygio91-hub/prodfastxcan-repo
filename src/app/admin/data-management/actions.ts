@@ -1714,6 +1714,7 @@ export async function saveSmartJobOrder(data: {
                 ? billOfMaterials
                 : (article?.billOfMaterials || []);
 
+        let savedArticleForClient: Partial<Article> | null = null;
         if (!articleSnap.exists) {
             const newArticleData: Partial<Article> = {
                 id: articleCode.toUpperCase().trim(),
@@ -1724,6 +1725,7 @@ export async function saveSmartJobOrder(data: {
                 phaseTimes: phaseTimes,
             };
             await articleRef.set(newArticleData);
+            savedArticleForClient = newArticleData;
         } else {
             // FASE 105-BIS: Non sovrascrivere MAI billOfMaterials di un articolo esistente da Commessa Rapida
             // a meno che non sia richiesto esplicitamente con una distinta non vuota
@@ -1738,6 +1740,10 @@ export async function saveSmartJobOrder(data: {
                 existingArticleUpdate.billOfMaterials = billOfMaterials;
             }
             await articleRef.update(existingArticleUpdate);
+            savedArticleForClient = {
+                ...(article || {}),
+                ...existingArticleUpdate,
+            };
         }
 
         const compCodes = effectiveBomForJob.map(item => item.component.toUpperCase().trim());
@@ -1805,7 +1811,12 @@ export async function saveSmartJobOrder(data: {
         revalidatePath('/admin/resource-planning');
         revalidatePath('/admin/programmazione');
 
-        return { success: true, message: 'Commessa Rapida creata con successo.', job: serializeForClient(finalJobData) };
+        return {
+            success: true,
+            message: 'Commessa Rapida creata con successo.',
+            job: serializeForClient(finalJobData),
+            article: savedArticleForClient ? serializeForClient(savedArticleForClient) : null,
+        };
     } catch (error) {
         console.error("Error saving smart job order:", error);
         return { success: false, message: "Errore durante il salvataggio: " + (error instanceof Error ? error.message : "Errore sconosciuto") };

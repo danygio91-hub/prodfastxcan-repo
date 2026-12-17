@@ -26,8 +26,13 @@ export default function ReorderAlertsPage() {
     const loadAlerts = async () => {
         setIsLoading(true);
         try {
-            const data = await getReorderAlerts();
+            const data = await getReorderAlerts({ bypassCache: true });
             setAlerts(data);
+            if (typeof window !== 'undefined') {
+                window.dispatchEvent(
+                    new CustomEvent('reorder-alerts:updated', { detail: { count: data.length } })
+                );
+            }
         } catch (error) {
             console.error("Error loading alerts:", error);
         } finally {

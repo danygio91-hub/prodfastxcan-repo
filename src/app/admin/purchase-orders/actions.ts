@@ -8,6 +8,7 @@ import type { PurchaseOrder } from '@/types';
 import { ensureAdmin } from '@/lib/server-auth';
 import { parse, isValid } from 'date-fns';
 import { bumpMrpSyncVersion } from '@/lib/mrp-sync';
+import { invalidateAllWarehouseMetricCaches } from '@/lib/server-read-cache';
 import { parseRobustDate } from '@/lib/utils';
 import {
   isOrderDateValidNotFuture,
@@ -137,6 +138,7 @@ export async function closePurchaseOrder(id: string, uid: string): Promise<{ suc
             });
         });
 
+        invalidateAllWarehouseMetricCaches();
         await bumpMrpSyncVersion('po', 'purchase-orders:closePurchaseOrder');
         revalidatePath('/admin/purchase-orders');
         revalidatePath('/admin/raw-material-management');
@@ -311,6 +313,7 @@ export async function savePurchaseOrder(data: {
     }
 
     await commitBatchedOperations(operations);
+    invalidateAllWarehouseMetricCaches();
     await bumpMrpSyncVersion('po', 'purchase-orders:savePurchaseOrder');
     revalidatePath('/admin/purchase-orders');
     revalidatePath('/admin/raw-material-management');
@@ -348,6 +351,7 @@ export async function deleteOrderGroup(orderNumber: string, orderYear: number, u
 
         if (docsToDelete.length > 0) {
           await commitBatchedOperations(docsToDelete.map(d => (batch) => batch.delete(d.ref)));
+          invalidateAllWarehouseMetricCaches();
           await bumpMrpSyncVersion('po', 'purchase-orders:deleteOrderGroup');
         }
 
@@ -363,6 +367,7 @@ export async function deletePurchaseOrder(id: string, uid: string): Promise<{ su
   await ensureAdmin(uid);
   try {
     await adminDb.collection("purchaseOrders").doc(id).delete();
+    invalidateAllWarehouseMetricCaches();
     await bumpMrpSyncVersion('po', 'purchase-orders:deletePurchaseOrder');
     revalidatePath('/admin/purchase-orders');
     return { success: true, message: 'Riga ordine eliminata.' };
@@ -463,6 +468,7 @@ export async function importPurchaseOrders(data: any[], uid: string): Promise<{ 
 
     if (added > 0) {
         await commitBatchedOperations(operations);
+        invalidateAllWarehouseMetricCaches();
         await bumpMrpSyncVersion('po', 'purchase-orders:importPurchaseOrders');
     }
     revalidatePath('/admin/purchase-orders');

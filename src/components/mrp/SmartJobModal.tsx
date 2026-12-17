@@ -44,7 +44,7 @@ interface SmartJobModalProps {
   onClose: () => void;
   settings: GlobalSettings | null;
   initialJob?: any;
-  onJobSaved?: (savedJob: any) => void;
+  onJobSaved?: (savedJob: any, savedArticle?: any) => void;
 }
 
 export function SmartJobModal({ isOpen, onClose, settings: globalSettings, initialJob, onJobSaved }: SmartJobModalProps) {
@@ -208,7 +208,7 @@ export function SmartJobModal({ isOpen, onClose, settings: globalSettings, initi
         toast({ title: initialJob ? "Aggiornato" : "Creato", description: res.message });
         if (onJobSaved) {
           if ((res as any).job) {
-            onJobSaved((res as any).job);
+            onJobSaved((res as any).job, (res as any).article || undefined);
           }
           onClose();
         } else {

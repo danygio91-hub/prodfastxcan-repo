@@ -63,6 +63,74 @@ const supervisorNavItems = [
   // { href: '/admin/data-management', label: 'Gestione ODL', icon: ListChecks }, // FASE 62: Deprecato
 ];
 
+const REORDER_ALERTS_CLIENT_CACHE_KEY = 'pfx_header_reorder_alerts_v1';
+const REORDER_ALERTS_CLIENT_TTL_MS = 5 * 60 * 1000;
+
+interface ReorderAlertsClientCacheEntry {
+  hasAlerts: boolean;
+  count: number;
+  expiresAt: number;
+}
+
+let memoryReorderAlertsCache: ReorderAlertsClientCacheEntry | null = null;
+let inFlightReorderAlertsPromise: Promise<ReorderAlertsClientCacheEntry> | null = null;
+
+function readReorderAlertsClientCache(): ReorderAlertsClientCacheEntry | null {
+  const now = Date.now();
+  if (memoryReorderAlertsCache && now < memoryReorderAlertsCache.expiresAt) {
+    return memoryReorderAlertsCache;
+  }
+  if (typeof window !== 'undefined') {
+    try {
+      const raw = window.sessionStorage.getItem(REORDER_ALERTS_CLIENT_CACHE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as ReorderAlertsClientCacheEntry;
+        if (
+          parsed &&
+          typeof parsed.hasAlerts === 'boolean' &&
+          typeof parsed.expiresAt === 'number' &&
+          now < parsed.expiresAt
+        ) {
+          memoryReorderAlertsCache = parsed;
+          return parsed;
+        }
+        window.sessionStorage.removeItem(REORDER_ALERTS_CLIENT_CACHE_KEY);
+      }
+    } catch {
+      // sessionStorage non disponibile o corrotto: fallback silenzioso
+    }
+  }
+  return null;
+}
+
+function writeReorderAlertsClientCache(count: number): ReorderAlertsClientCacheEntry {
+  const entry: ReorderAlertsClientCacheEntry = {
+    hasAlerts: count > 0,
+    count,
+    expiresAt: Date.now() + REORDER_ALERTS_CLIENT_TTL_MS,
+  };
+  memoryReorderAlertsCache = entry;
+  if (typeof window !== 'undefined') {
+    try {
+      window.sessionStorage.setItem(REORDER_ALERTS_CLIENT_CACHE_KEY, JSON.stringify(entry));
+    } catch {
+      // Ignora errori di quota/storage privato
+    }
+  }
+  return entry;
+}
+
+function clearReorderAlertsClientCache(): void {
+  memoryReorderAlertsCache = null;
+  if (typeof window !== 'undefined') {
+    try {
+      window.sessionStorage.removeItem(REORDER_ALERTS_CLIENT_CACHE_KEY);
+    } catch {
+      // Ignora errori storage
+    }
+  }
+}
+
 export default function Header() {
   const { operator, user, logout } = useAuth();
   const { activeJob } = useActiveJob();
@@ -110,15 +178,82 @@ export default function Header() {
   const [openNcCount, setOpenNcCount] = React.useState(0);
 
   const isAdminPage = pathname.startsWith('/admin') || pathname.startsWith('/supervisor');
+  const isReorderAlertsPage = pathname.startsWith('/admin/reorder-alerts');
 
   React.useEffect(() => {
-    if (isAdminPage) {
-      getReorderAlerts().then((alerts: any[]) => {
-        setHasAlerts(alerts.length > 0);
-      }).catch((err: any) => console.error("Error fetching alerts for header:", err));
+    if (!isAdminPage || !isAdmin || !user?.uid) {
+      setHasAlerts(false);
+      return;
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isAdminPage]);
+
+    let active = true;
+
+    const loadHeaderAlerts = (forceFresh: boolean) => {
+      if (!forceFresh) {
+        const cached = readReorderAlertsClientCache();
+        if (cached) {
+          setHasAlerts(cached.hasAlerts);
+          return;
+        }
+      } else {
+        clearReorderAlertsClientCache();
+      }
+
+      const pending =
+        !forceFresh && inFlightReorderAlertsPromise
+          ? inFlightReorderAlertsPromise
+          : (() => {
+              const p = getReorderAlerts({ bypassCache: forceFresh })
+                .then((alerts: any[]) => writeReorderAlertsClientCache(Array.isArray(alerts) ? alerts.length : 0))
+                .finally(() => {
+                  if (inFlightReorderAlertsPromise === p) {
+                    inFlightReorderAlertsPromise = null;
+                  }
+                });
+              inFlightReorderAlertsPromise = p;
+              return p;
+            })();
+
+      pending
+        .then((entry) => {
+          if (active) setHasAlerts(entry.hasAlerts);
+        })
+        .catch((err: any) => console.error("Error fetching alerts for header:", err));
+    };
+
+    if (isReorderAlertsPage) {
+      const cached = readReorderAlertsClientCache();
+      if (cached) {
+        setHasAlerts(cached.hasAlerts);
+      }
+    } else {
+      loadHeaderAlerts(false);
+    }
+
+    const handleExplicitRefresh = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ silentBackground?: boolean }>)?.detail;
+      if (detail?.silentBackground) return;
+      loadHeaderAlerts(true);
+    };
+
+    const handleReorderAlertsUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ count?: number }>)?.detail;
+      if (typeof detail?.count === 'number') {
+        const entry = writeReorderAlertsClientCache(detail.count);
+        if (active) setHasAlerts(entry.hasAlerts);
+      } else {
+        loadHeaderAlerts(true);
+      }
+    };
+
+    window.addEventListener('app:refresh', handleExplicitRefresh);
+    window.addEventListener('reorder-alerts:updated', handleReorderAlertsUpdated);
+    return () => {
+      active = false;
+      window.removeEventListener('app:refresh', handleExplicitRefresh);
+      window.removeEventListener('reorder-alerts:updated', handleReorderAlertsUpdated);
+    };
+  }, [isAdminPage, isAdmin, user?.uid, isReorderAlertsPage]);
 
   React.useEffect(() => {
     if (!isAdminPage || !isAdmin || !user?.uid) {

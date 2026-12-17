@@ -417,13 +417,16 @@ export default function RawMaterialManagementClientPage({
     setIsEditDialogOpen(true);
   }, [effectiveGlobalSettings, form]);
 
-  const lastQueryKeyRef = useRef(`${debouncedSearchTerm}::${selectedTypeFilter}`);
+  const trimmedDebouncedSearch = debouncedSearchTerm.trim();
+  const lastQueryKeyRef = useRef<string>(`${trimmedDebouncedSearch}::${selectedTypeFilter}`);
+  const lastCompletedFetchKeyRef = useRef<string | null>(null);
 
   const refreshData = useCallback(async () => {
-    const currentSearch = debouncedSearchTerm;
+    const currentSearch = trimmedDebouncedSearch;
     const currentType = selectedTypeFilter;
     const queryKey = `${currentSearch}::${currentType}`;
     lastQueryKeyRef.current = queryKey;
+    lastCompletedFetchKeyRef.current = queryKey;
     setIsSearching(true);
 
     try {
@@ -438,14 +441,17 @@ export default function RawMaterialManagementClientPage({
       }
     } catch (error) {
       if (queryKey === lastQueryKeyRef.current) {
+        if (lastCompletedFetchKeyRef.current === queryKey) {
+          lastCompletedFetchKeyRef.current = null;
+        }
         setIsSearching(false);
         toast({ variant: 'destructive', title: 'Errore', description: 'Magazzino non caricato.' });
       }
     }
-  }, [debouncedSearchTerm, selectedTypeFilter, toast]);
+  }, [trimmedDebouncedSearch, selectedTypeFilter, toast]);
 
   const handleSilentOrdersChanged = useCallback(async () => {
-    const currentSearch = debouncedSearchTerm;
+    const currentSearch = trimmedDebouncedSearch;
     const currentType = selectedTypeFilter;
     const queryKey = `${currentSearch}::${currentType}`;
     try {
@@ -458,14 +464,14 @@ export default function RawMaterialManagementClientPage({
     } catch {
       // Refresh silenzioso: non disturba il flusso del cassetto laterale aperto
     }
-  }, [debouncedSearchTerm, selectedTypeFilter]);
+  }, [trimmedDebouncedSearch, selectedTypeFilter]);
 
   const handleLoadMore = async () => {
     if (rawMaterials.length === 0) return;
     setIsLoadingMore(true);
     try {
       const lastCode = rawMaterials[rawMaterials.length - 1].code;
-      const result = await searchMaterialsAndGetStatus(debouncedSearchTerm, lastCode, selectedTypeFilter);
+      const result = await searchMaterialsAndGetStatus(trimmedDebouncedSearch, lastCode, selectedTypeFilter);
       setRawMaterials(prev => {
         const newIds = new Set(result.materials.map((m: RawMaterial) => m.id));
         const filteredPrev = prev.filter(m => !newIds.has(m.id));
@@ -481,8 +487,12 @@ export default function RawMaterialManagementClientPage({
   };
 
   useEffect(() => {
-    refreshData();
-  }, [debouncedSearchTerm, selectedTypeFilter, refreshData]);
+    const queryKey = `${trimmedDebouncedSearch}::${selectedTypeFilter}`;
+    if (lastCompletedFetchKeyRef.current === queryKey) {
+      return;
+    }
+    void refreshData();
+  }, [trimmedDebouncedSearch, selectedTypeFilter, refreshData]);
 
   const onEditSubmit = async (values: z.infer<typeof rawMaterialFormSchema>) => {
     const formData = new FormData();

@@ -3109,56 +3109,8 @@ export default function ProgrammazioneClientPage({
     return classifyBulkSelection(selectedJobs);
   }, [jobs, selectedJobIds]);
 
-  // =========================================================================
-  // FASE 14 & FASE 91: LIVE DATA FEED ANAGRAFICA ARTICOLI (Real-Time Listener)
-  // =========================================================================
-  useEffect(() => {
-    let unsub: (() => void) | null = null;
-    try {
-      // Sincronizzazione in tempo reale con Firestore per recepire nuovi articoli all'istante
-      unsub = onSnapshot(
-        collection(db, "articles"),
-        (snapshot) => {
-          try {
-            emitNetworkStatus({ reconnecting: false });
-            const liveArticles = snapshot.docs.map((docSnap) => {
-              const data = docSnap.data();
-              const code = (data.code || docSnap.id || '').trim();
-              return {
-                ...data,
-                id: docSnap.id,
-                code: code,
-              } as Article;
-            });
-            setArticles(liveArticles);
-
-            // Mantieni allineata anche la cache locale articoli per il motore MRP
-            liveArticles.forEach((art) => {
-              if (art.code) {
-                articlesCacheRef.current.set(art.code.toUpperCase().trim(), art);
-              }
-            });
-          } catch (snapErr) {
-            handleFirestoreListenerError('articles:parse', snapErr);
-          }
-        },
-        (error) => {
-          // FASE 91: Calo connessione / Connection closed silenziato verso React
-          handleFirestoreListenerError('articles', error);
-        }
-      );
-    } catch (subErr) {
-      handleFirestoreListenerError('articles:subscribe', subErr);
-    }
-
-    return () => {
-      try {
-        unsub?.();
-      } catch {
-        // Ignora errori in fase di cleanup listener
-      }
-    };
-  }, []);
+  // FASE 147: Anagrafica articoli inizializzata da SSR (initialArticles) e aggiornata localmente
+  // su salvataggi da QuickArticleEditDrawer / SmartJobModal senza listener onSnapshot su tutta la collezione.
 
   // =========================================================================
   // FASE 67 & FASE 91: LIVE DATA FEED SESSIONI ATTIVE MATERIALI (Real-Time Listener)
@@ -9250,7 +9202,35 @@ export default function ProgrammazioneClientPage({
             isOpen={isSmartJobOpen}
             onClose={() => setIsSmartJobOpen(false)}
             settings={globalSettings}
-            onJobSaved={(newJob) => {
+            onJobSaved={(newJob, savedArticle) => {
+              if (savedArticle) {
+                const normalizedSaved = savedArticle as Article;
+                const savedKey = (normalizedSaved.code || normalizedSaved.id || '').trim().toUpperCase();
+                setArticles((prev) => {
+                  const exists = prev.some(
+                    (a) =>
+                      (normalizedSaved.id && a.id === normalizedSaved.id) ||
+                      (normalizedSaved.code && a.code === normalizedSaved.code)
+                  );
+                  if (exists) {
+                    return prev.map((a) =>
+                      (normalizedSaved.id && a.id === normalizedSaved.id) ||
+                      (normalizedSaved.code && a.code === normalizedSaved.code)
+                        ? { ...a, ...normalizedSaved }
+                        : a
+                    );
+                  }
+                  return [normalizedSaved, ...prev];
+                });
+                if (savedKey) {
+                  articlesCacheRef.current.set(savedKey, normalizedSaved);
+                  quickArticleCache.updateArticle(normalizedSaved, {
+                    workCycles,
+                    phaseTemplates,
+                    globalSettings,
+                  });
+                }
+              }
               recordPendingJobMutation({
                 jobId: newJob.id,
                 patch: newJob,
