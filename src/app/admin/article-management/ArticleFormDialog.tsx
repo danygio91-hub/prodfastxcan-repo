@@ -46,7 +46,6 @@ import {
   resolveArticleRoutingFieldsForSave,
 } from '@/lib/article-quick-edit-utils';
 import {
-  CUT_LENGTH_MAX_THRESHOLD_MM,
   doesMaterialRequireCutLength,
   getCutLengthGuardrailStatus,
   optionalCutLengthMmSchema,
@@ -505,7 +504,7 @@ export default function ArticleFormDialog({
         }
       }
 
-      // FASE 147: Guardrail obbligatorietà L. Taglio su materiali a lunghezza (kg/mt / BOB) e soglia max > 15000 mm
+      // FASE 147: Guardrail obbligatorietà L. Taglio su materiali a lunghezza (kg/mt / BOB)
       let hasBomCutLengthError = false;
       for (const { item, origIdx } of indexedNonEmptyRows) {
         const compCode = (item.component || '').trim().toUpperCase();
@@ -524,19 +523,13 @@ export default function ArticleFormDialog({
             message: 'Obbligatorio per calcolare i kg',
           });
           hasBomCutLengthError = true;
-        } else if (Number.isFinite(cutVal) && cutVal > CUT_LENGTH_MAX_THRESHOLD_MM) {
-          form.setError(`billOfMaterials.${origIdx}.lunghezzaTaglioMm`, {
-            type: 'manual',
-            message: 'Valore fuori scala (> 15 m): verifica se hai inserito millimetri corretti',
-          });
-          hasBomCutLengthError = true;
         }
       }
 
       if (hasBomCutLengthError) {
         toast({
           title: "Verifica Distinta Base",
-          description: "Compila la L. Taglio (mm) obbligatoria per i materiali a lunghezza o correggi i valori fuori scala (> 15 m).",
+          description: "Compila la L. Taglio (mm) obbligatoria per i materiali a lunghezza prima di salvare.",
           variant: "destructive",
         });
         setIsPending(false);
@@ -863,7 +856,7 @@ export default function ArticleFormDialog({
                                   onWheel={(e) => e.currentTarget.blur()}
                                   onKeyDown={(e) => handleKeyDown(e, index, 'lunghezzaTaglioMm')}
                                   className={cn(
-                                    (isMissingRequiredCut || cutGuardrail.level === 'error' || fieldState.error) &&
+                                    (isMissingRequiredCut || fieldState.error) &&
                                     "border-destructive focus-visible:ring-destructive",
                                     !isMissingRequiredCut &&
                                     !fieldState.error &&
@@ -876,11 +869,6 @@ export default function ArticleFormDialog({
                               {!fieldState.error && isMissingRequiredCut && (
                                 <p className="text-[11px] font-medium text-destructive">
                                   Obbligatorio per calcolare i kg
-                                </p>
-                              )}
-                              {!fieldState.error && cutGuardrail.level === 'error' && (
-                                <p className="text-[11px] font-medium text-destructive">
-                                  {cutGuardrail.message}
                                 </p>
                               )}
                               {!fieldState.error && cutGuardrail.level === 'warning' && (

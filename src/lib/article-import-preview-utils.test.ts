@@ -290,7 +290,7 @@ describe('FASE 145: article-import-preview-utils', () => {
     expect(part.readyToCommitItems[0].payload.billOfMaterials[0].component).toBe('CONN-A');
   });
 
-  it('FASE 147: rifiuta "100.000" ambiguo, consente 7000 mm con warning, blocca 100000 mm e riga BOB (kg/mt) senza L. Taglio', () => {
+  it('FASE 147: rifiuta "100.000" ambiguo e riga BOB senza L. Taglio, ma consente 7000 mm e 100000 mm con avviso non bloccante in metri', () => {
     const bobMaterial: RawMaterial = {
       id: 'm-bob',
       code: '50X020X28FT',
@@ -353,16 +353,18 @@ describe('FASE 145: article-import-preview-utils', () => {
     expect(item.isValid).toBe(false);
     expect(item.errors.some((e) => /ambiguo/i.test(e))).toBe(true);
 
-    // 3. 100000 mm -> bloccato (> 15000 mm)
+    // 3. 100000 mm -> valido e importabile con avviso non bloccante (100 m)
     item = updateEditableItemBomRow(item, rowId, { cutLengthInput: '100000' }, previewCatalogs);
-    expect(item.isValid).toBe(false);
-    expect(item.errors.some((e) => /fuori scala/i.test(e))).toBe(true);
+    expect(item.isValid).toBe(true);
+    expect(item.errors).toHaveLength(0);
+    expect(item.payload.billOfMaterials[0].lunghezzaTaglioMm).toBe(100000);
+    expect(item.warnings.some((w) => w.includes('Attenzione: corrisponde a 100 m'))).toBe(true);
 
-    // 4. 7000 mm -> consentito con warning (> 5000 mm)
+    // 4. 7000 mm -> valido con avviso non bloccante (7 m)
     item = updateEditableItemBomRow(item, rowId, { cutLengthInput: '7000' }, previewCatalogs);
     expect(item.isValid).toBe(true);
     expect(item.payload.billOfMaterials[0].lunghezzaTaglioMm).toBe(7000);
-    expect(item.warnings.some((w) => w.includes('7,00 metri'))).toBe(true);
+    expect(item.warnings.some((w) => w.includes('Attenzione: corrisponde a 7 m'))).toBe(true);
   });
 });
 

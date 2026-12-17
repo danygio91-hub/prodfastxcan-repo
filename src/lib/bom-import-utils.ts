@@ -2,9 +2,17 @@ import * as z from 'zod';
 import type { Article, BillOfMaterialsItem } from '@/types';
 
 export const CUT_LENGTH_WARNING_THRESHOLD_MM = 5000;
-export const CUT_LENGTH_MAX_THRESHOLD_MM = 15000;
 
 const AMBIGUOUS_DOT_THOUSANDS_REGEX = /^[+-]?\d{1,3}(\.\d{3})+$/;
+
+/**
+ * Formatta una lunghezza in millimetri nel corrispondente valore pulito in metri (formato italiano con virgola,
+ * senza zeri finali superflui: es. 100000 -> "100", 10500 -> "10,5", 7000 -> "7").
+ */
+export function formatMetersFromMm(lengthMm: number): string {
+    const meters = Number((lengthMm / 1000).toFixed(3));
+    return String(meters).replace('.', ',');
+}
 
 /**
  * Rileva stringhe con separatore a punto seguito da blocchi esatti di 3 cifre senza virgola
@@ -42,34 +50,27 @@ export function doesMaterialRequireCutLength(
 }
 
 export interface CutLengthGuardrailStatus {
-    level: 'none' | 'ok' | 'warning' | 'error';
+    level: 'none' | 'ok' | 'warning';
     meters?: number;
     message?: string;
 }
 
 /**
- * Valuta le soglie di guardia su `lunghezzaTaglioMm`:
+ * Valuta l'avviso non bloccante su `lunghezzaTaglioMm`:
  * - <= 5000 mm: ok
- * - 5001..15000 mm: warning visivo ("Verifica misura: X,XX metri")
- * - > 15000 mm: errore bloccante ("Valore fuori scala (> 15 m): verifica se hai inserito millimetri corretti")
+ * - > 5000 mm (senza tetto massimo, incluse matasse da 100000 mm = 100 m):
+ *   avviso visivo ambra non bloccante ("Attenzione: corrisponde a X m").
  */
 export function getCutLengthGuardrailStatus(lengthMm?: number | null): CutLengthGuardrailStatus {
     if (lengthMm === null || lengthMm === undefined || !Number.isFinite(lengthMm) || lengthMm <= 0) {
         return { level: 'none' };
-    }
-    if (lengthMm > CUT_LENGTH_MAX_THRESHOLD_MM) {
-        return {
-            level: 'error',
-            meters: lengthMm / 1000,
-            message: 'Valore fuori scala (> 15 m): verifica se hai inserito millimetri corretti',
-        };
     }
     if (lengthMm > CUT_LENGTH_WARNING_THRESHOLD_MM) {
         const meters = lengthMm / 1000;
         return {
             level: 'warning',
             meters,
-            message: `Verifica misura: ${meters.toFixed(2).replace('.', ',')} metri`,
+            message: `Attenzione: corrisponde a ${formatMetersFromMm(lengthMm)} m`,
         };
     }
     return { level: 'ok', meters: lengthMm / 1000 };
@@ -112,10 +113,6 @@ export const optionalCutLengthMmSchema = z.preprocess(
                 'L. Taglio (mm) non valida: usa un numero pulito senza separatore migliaia (es. 1500 oppure 100,5).',
         })
         .positive('La lunghezza di taglio deve essere maggiore di 0.')
-        .max(
-            CUT_LENGTH_MAX_THRESHOLD_MM,
-            'Valore fuori scala (> 15 m): verifica se hai inserito millimetri corretti'
-        )
         .optional()
         .nullable()
 );
@@ -302,7 +299,7 @@ export function parseExcelBomRows(rows: Record<string, any>[]): Omit<Article, 'i
         if (explicitUnit) {
             bomItem._hasExplicitUnit = true;
         }
-        if (cutParsed.lengthMm !== undefined && cutParsed.lengthMm <= CUT_LENGTH_MAX_THRESHOLD_MM) {
+        if (cutParsed.lengthMm !== undefined) {
             bomItem.lunghezzaTaglioMm = cutParsed.lengthMm;
         }
         if (mergedNote) {

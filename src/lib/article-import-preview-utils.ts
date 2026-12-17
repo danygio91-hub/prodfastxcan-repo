@@ -16,9 +16,9 @@ import {
 import { normalizeDepartmentCode } from './department-utils';
 import { findMaterialTypeConfig, type GlobalSettings } from './settings-types';
 import {
-  CUT_LENGTH_MAX_THRESHOLD_MM,
   CUT_LENGTH_WARNING_THRESHOLD_MM,
   doesMaterialRequireCutLength,
+  formatMetersFromMm,
   isAmbiguousDotThousandsString,
   parseStrictCutLengthMm,
 } from './bom-import-utils';
@@ -517,19 +517,10 @@ export function revalidateEditableImportItem(
         }
       }
 
-      if (requiresCut && validCutLength !== null) {
-        if (validCutLength > CUT_LENGTH_MAX_THRESHOLD_MM) {
-          errors.push(
-            `BOM riga ${rowNum} (${comp}): Valore fuori scala (> 15 m): verifica se hai inserito millimetri corretti (${validCutLength} mm).`
-          );
-          return;
-        }
-        if (validCutLength > CUT_LENGTH_WARNING_THRESHOLD_MM) {
-          const metersStr = (validCutLength / 1000).toFixed(2).replace('.', ',');
-          warnings.push(
-            `BOM riga ${rowNum} (${comp}): L. Taglio (mm) elevata (${validCutLength} mm = ${metersStr} metri) — verifica misura.`
-          );
-        }
+      if (requiresCut && validCutLength !== null && validCutLength > CUT_LENGTH_WARNING_THRESHOLD_MM) {
+        warnings.push(
+          `BOM riga ${rowNum} (${comp}): Attenzione: corrisponde a ${formatMetersFromMm(validCutLength)} m (${validCutLength} mm).`
+        );
       }
 
       let validScrap: number | null = null;

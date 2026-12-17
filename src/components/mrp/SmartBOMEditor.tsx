@@ -233,16 +233,13 @@ export default function SmartBOMEditor({ bom, onChange }: SmartBOMEditorProps) {
                       disabled={(material?.unitOfMeasure || item.unit) === 'n'}
                       className={cn(
                         "bg-slate-950 border-slate-800 h-9 text-xs disabled:opacity-30",
-                        (isMissingRequiredCut || cutGuardrail.level === 'error') && "border-red-500 focus-visible:ring-red-500",
+                        isMissingRequiredCut && "border-red-500 focus-visible:ring-red-500",
                         !isMissingRequiredCut && cutGuardrail.level === 'warning' && "border-amber-500 focus-visible:ring-amber-500"
                       )}
                       placeholder="-"
                     />
                     {isMissingRequiredCut && (
                       <p className="text-[10px] font-medium text-red-400">Obbligatorio per calcolare i kg</p>
-                    )}
-                    {cutGuardrail.level === 'error' && (
-                      <p className="text-[10px] font-medium text-red-400">{cutGuardrail.message}</p>
                     )}
                     {cutGuardrail.level === 'warning' && (
                       <p className="text-[10px] font-medium text-amber-400">{cutGuardrail.message}</p>

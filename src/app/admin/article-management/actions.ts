@@ -16,7 +16,6 @@ import type { PhaseTypeConfig } from '@/lib/phase-utils';
 import { bumpMrpSyncVersion } from '@/lib/mrp-sync';
 import { normalizeDepartmentCode } from '@/lib/department-utils';
 import {
-    CUT_LENGTH_MAX_THRESHOLD_MM,
     doesMaterialRequireCutLength,
     optionalCutLengthMmSchema,
     optionalScrapPercentageSchema,
@@ -197,7 +196,7 @@ export async function saveArticle(data: any): Promise<{ success: boolean; messag
 
         const globalSettings = await getGlobalSettings();
 
-        // FASE 147: Guardrail lato server su L. Taglio (mm) obbligatoria per kg/mt (es. BOB) e soglia fuori scala > 15000 mm
+        // FASE 147: Guardrail lato server su L. Taglio (mm) obbligatoria per kg/mt (es. BOB)
         for (const item of billOfMaterials) {
             const compUpper = item.component.toUpperCase().trim();
             const mat = materialByCodeMap.get(compUpper);
@@ -210,12 +209,6 @@ export async function saveArticle(data: any): Promise<{ success: boolean; messag
                 return {
                     success: false,
                     message: `Componente ${compUpper}: L. Taglio (mm) obbligatoria per calcolare i kg.`,
-                };
-            }
-            if (Number.isFinite(cutVal) && cutVal > CUT_LENGTH_MAX_THRESHOLD_MM) {
-                return {
-                    success: false,
-                    message: `Componente ${compUpper}: Valore fuori scala (> 15 m): verifica se hai inserito millimetri corretti.`,
                 };
             }
         }

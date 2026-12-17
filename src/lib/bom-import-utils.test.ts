@@ -1,8 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import {
-  CUT_LENGTH_MAX_THRESHOLD_MM,
   CUT_LENGTH_WARNING_THRESHOLD_MM,
   doesMaterialRequireCutLength,
+  formatMetersFromMm,
   getCutLengthGuardrailStatus,
   isAmbiguousDotThousandsString,
   normalizeOptionalCutLengthMm,
@@ -102,26 +102,37 @@ describe('FASE 147: Guardrail BOM & Anti-Parsing 100.000 -> 100000', () => {
     expect(parsedFlat[0].billOfMaterials[0].lunghezzaTaglioMm).toBeUndefined();
   });
 
-  it('2) applica soglie di guardia: 7000 mm consentito con warning (> 5000), 100000 mm bloccato (> 15000)', () => {
+  it('2) applica avviso non bloccante sopra 5000 mm (es. 7000 -> 7 m, 10500 -> 10,5 m, 100000 -> 100 m) e blocca solo formato ambiguo "100.000"', () => {
     expect(CUT_LENGTH_WARNING_THRESHOLD_MM).toBe(5000);
-    expect(CUT_LENGTH_MAX_THRESHOLD_MM).toBe(15000);
+    expect(formatMetersFromMm(7000)).toBe('7');
+    expect(formatMetersFromMm(10500)).toBe('10,5');
+    expect(formatMetersFromMm(100000)).toBe('100');
 
     expect(getCutLengthGuardrailStatus(450).level).toBe('ok');
     expect(getCutLengthGuardrailStatus(7000)).toMatchObject({
       level: 'warning',
       meters: 7,
+      message: 'Attenzione: corrisponde a 7 m',
+    });
+    expect(getCutLengthGuardrailStatus(10500)).toMatchObject({
+      level: 'warning',
+      meters: 10.5,
+      message: 'Attenzione: corrisponde a 10,5 m',
     });
     expect(getCutLengthGuardrailStatus(100000)).toMatchObject({
-      level: 'error',
+      level: 'warning',
+      meters: 100,
+      message: 'Attenzione: corrisponde a 100 m',
     });
 
+    // 7000 mm e 100000 mm (es. matasse 100 m come PF2R-16) sono entrambi validi nello schema Zod
     expect(optionalCutLengthMmSchema.parse(7000)).toBe(7000);
-    expect(() => optionalCutLengthMmSchema.parse(100000)).toThrow(/fuori scala/i);
+    expect(optionalCutLengthMmSchema.parse(100000)).toBe(100000);
 
     const parsed = parseUnifiedArticlesSheets({
       Articoli: [
         { 'Codice Articolo*': 'ART-7M', 'Reparto Predefinito': 'CG' },
-        { 'Codice Articolo*': 'ART-100K', 'Reparto Predefinito': 'CG' },
+        { 'Codice Articolo*': 'PF2R-16', 'Reparto Predefinito': 'CG' },
         { 'Codice Articolo*': 'ART-AMB', 'Reparto Predefinito': 'CG' },
       ],
       Distinta_Base_BOM: [
@@ -132,9 +143,9 @@ describe('FASE 147: Guardrail BOM & Anti-Parsing 100.000 -> 100000', () => {
           'L. Taglio (mm)': '7000',
         },
         {
-          'Codice Articolo*': 'ART-100K',
+          'Codice Articolo*': 'PF2R-16',
           'Componente*': '100X020X42FT',
-          'Q.tà per Pz*': '5',
+          'Q.tà per Pz*': '1',
           'L. Taglio (mm)': '100000',
         },
         {
@@ -154,13 +165,14 @@ describe('FASE 147: Guardrail BOM & Anti-Parsing 100.000 -> 100000', () => {
       globalSettings: TEST_SETTINGS,
     });
 
-    expect(report.newArticles.map((a) => a.code)).toEqual(['ART-7M']);
+    expect(report.newArticles.map((a) => a.code)).toEqual(['ART-7M', 'PF2R-16']);
     expect(report.newArticles[0].payload.billOfMaterials[0].lunghezzaTaglioMm).toBe(7000);
-    expect(report.newArticles[0].warnings.some((w) => w.includes('7,00 metri'))).toBe(true);
+    expect(report.newArticles[0].warnings.some((w) => w.includes('Attenzione: corrisponde a 7 m'))).toBe(true);
+    expect(report.newArticles[1].payload.billOfMaterials[0].lunghezzaTaglioMm).toBe(100000);
+    expect(report.newArticles[1].warnings.some((w) => w.includes('Attenzione: corrisponde a 100 m'))).toBe(true);
 
-    expect(report.invalidArticles.map((a) => a.code)).toEqual(['ART-100K', 'ART-AMB']);
-    expect(report.invalidArticles[0].errors.join('\n')).toMatch(/fuori scala/i);
-    expect(report.invalidArticles[1].errors.join('\n')).toMatch(/formato ambiguo/i);
+    expect(report.invalidArticles.map((a) => a.code)).toEqual(['ART-AMB']);
+    expect(report.invalidArticles[0].errors.join('\n')).toMatch(/formato ambiguo/i);
   });
 
   it('3) blocca riga BOB (kg/mt) senza lunghezzaTaglioMm mentre consente TUBI (n / kg/unit) senza lunghezza', () => {

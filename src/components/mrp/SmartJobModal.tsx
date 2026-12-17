@@ -38,7 +38,6 @@ import { Separator } from '@/components/ui/separator';
 import { cn } from '@/lib/utils';
 import SmartBOMEditor from './SmartBOMEditor';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
-import { CUT_LENGTH_MAX_THRESHOLD_MM } from '@/lib/bom-import-utils';
 
 interface SmartJobModalProps {
   isOpen: boolean;
@@ -184,18 +183,6 @@ export function SmartJobModal({ isOpen, onClose, settings: globalSettings, initi
 
     if (!expectedMinutes || Number(expectedMinutes) <= 0) {
       toast({ variant: "destructive", title: "Tempo Mancante", description: "Inserisci il Tempo Previsto (minuti) per procedere." });
-      return;
-    }
-
-    const outOfScaleItem = (bom || []).find(
-      (b) => typeof b.lunghezzaTaglioMm === 'number' && b.lunghezzaTaglioMm > CUT_LENGTH_MAX_THRESHOLD_MM
-    );
-    if (outOfScaleItem) {
-      toast({
-        variant: "destructive",
-        title: "Lunghezza di taglio fuori scala",
-        description: `Componente ${outOfScaleItem.component}: Valore fuori scala (> 15 m): verifica se hai inserito millimetri corretti.`,
-      });
       return;
     }
 
@@ -426,23 +413,7 @@ export function SmartJobModal({ isOpen, onClose, settings: globalSettings, initi
                       <SmartBOMEditor bom={bom} onChange={setBom} />
                     </div>
                     <DialogFooter className="p-4 bg-slate-900 border-t border-white/5">
-                      <Button
-                        onClick={() => {
-                          const invalidRow = (bom || []).find(
-                            (b) => typeof b.lunghezzaTaglioMm === 'number' && b.lunghezzaTaglioMm > CUT_LENGTH_MAX_THRESHOLD_MM
-                          );
-                          if (invalidRow) {
-                            toast({
-                              variant: "destructive",
-                              title: "Lunghezza di taglio fuori scala",
-                              description: `Componente ${invalidRow.component}: Valore fuori scala (> 15 m): verifica se hai inserito millimetri corretti.`,
-                            });
-                            return;
-                          }
-                          setIsBOMDialogOpen(false);
-                        }}
-                        className="bg-emerald-600 hover:bg-emerald-500 text-white gap-2"
-                      >
+                      <Button onClick={() => setIsBOMDialogOpen(false)} className="bg-emerald-600 hover:bg-emerald-500 text-white gap-2">
                         <CheckCircle2 className="h-4 w-4" />
                         Salva Distinta Base
                       </Button>
