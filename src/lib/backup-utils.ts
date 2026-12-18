@@ -870,3 +870,4 @@ export function chunkArray<T>(items: T[], chunkSize: number = FIRESTORE_BATCH_LI
 export function isGzipBuffer(buf: Buffer | Uint8Array): boolean {
   return buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b;
 }
+

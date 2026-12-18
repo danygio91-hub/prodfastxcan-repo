@@ -137,3 +137,4 @@ describe('local-drawing-store pure matching engine (FASE 115-TER Step B)', () =>
     expect(matchLocalDrawingFileName('ART.100', ['ART.100.jpeg', 'ART.100.jpg'])).toBe('ART.100.jpg');
   });
 });
+

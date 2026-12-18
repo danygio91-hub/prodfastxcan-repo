@@ -94,3 +94,4 @@ export function getNcAdminResolutionLabel(reason?: string | null): string {
   const key = reason.trim().toUpperCase() as NcAdminResolutionReason;
   return NC_ADMIN_RESOLUTION_LABELS[key] || reason;
 }
+

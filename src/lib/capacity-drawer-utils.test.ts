@@ -96,3 +96,4 @@ describe('FASE 122 — capacity-drawer-utils (propagazione e anteprima live)', (
     });
   });
 });
+

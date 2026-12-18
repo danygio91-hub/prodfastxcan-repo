@@ -45,45 +45,45 @@ function OperatorNavMenu() {
 
   return (
     <div className="w-full bg-card rounded-lg shadow-sm mb-6">
-        <TooltipProvider delayDuration={0}>
-            <div className="flex items-center sm:justify-center p-1 overflow-x-auto no-scrollbar sm:flex-wrap">
-              {navItems.map((item) => (
-                <Tooltip key={item.href}>
-                    <TooltipTrigger asChild>
-                    <Link href={item.href} passHref>
-                        <Button
-                        variant={pathname.startsWith(item.href) ? 'default' : 'ghost'}
-                        size="lg"
-                        className="h-14 w-14 m-1 flex-shrink-0"
-                        aria-label={item.label}
-                        >
-                        <item.icon className="h-6 w-6" />
-                        </Button>
-                    </Link>
-                    </TooltipTrigger>
-                    <TooltipContent>
-                    <p>{item.label}</p>
-                    </TooltipContent>
-                </Tooltip>
-              ))}
-               <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button
-                      variant="ghost"
-                      size="lg"
-                      className="h-14 w-14 m-1 text-muted-foreground flex-shrink-0"
-                      aria-label="Timbratrice"
-                      disabled
-                    >
-                      <Clock className="h-6 w-6" />
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent>
-                    <p>Timbratrice (Prossimamente)</p>
-                  </TooltipContent>
-              </Tooltip>
-            </div>
-        </TooltipProvider>
+      <TooltipProvider delayDuration={0}>
+        <div className="flex items-center sm:justify-center p-1 overflow-x-auto no-scrollbar sm:flex-wrap">
+          {navItems.map((item) => (
+            <Tooltip key={item.href}>
+              <TooltipTrigger asChild>
+                <Link href={item.href} passHref>
+                  <Button
+                    variant={pathname.startsWith(item.href) ? 'default' : 'ghost'}
+                    size="lg"
+                    className="h-14 w-14 m-1 flex-shrink-0"
+                    aria-label={item.label}
+                  >
+                    <item.icon className="h-6 w-6" />
+                  </Button>
+                </Link>
+              </TooltipTrigger>
+              <TooltipContent>
+                <p>{item.label}</p>
+              </TooltipContent>
+            </Tooltip>
+          ))}
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                variant="ghost"
+                size="lg"
+                className="h-14 w-14 m-1 text-muted-foreground flex-shrink-0"
+                aria-label="Timbratrice"
+                disabled
+              >
+                <Clock className="h-6 w-6" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>
+              <p>Timbratrice (Prossimamente)</p>
+            </TooltipContent>
+          </Tooltip>
+        </div>
+      </TooltipProvider>
     </div>
   );
 }

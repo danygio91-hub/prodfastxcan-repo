@@ -321,3 +321,4 @@ describe('FASE 103-BIS: Backup & Ripristino Completo v2 (Portabilit√†, Integrit√
     expect(isGzipBuffer(Buffer.from('{"schemaVersion":2}', 'utf8'))).toBe(false);
   });
 });
+

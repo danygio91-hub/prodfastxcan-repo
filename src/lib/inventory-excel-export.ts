@@ -679,3 +679,4 @@ export async function exportInventorySnapshotToExcel(
   triggerBrowserExcelDownload(arrayBuffer, fileName);
   return { fileName, buffer: arrayBuffer };
 }
+

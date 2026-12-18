@@ -301,3 +301,4 @@ describe('inventory-excel-export (FASE 132-BIS)', () => {
     expect(buf.byteLength).toBeGreaterThan(800);
   });
 });
+

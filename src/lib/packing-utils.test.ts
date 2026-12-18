@@ -95,3 +95,4 @@ describe('packing-utils (FASE 144-B2)', () => {
     expect(isJobEligibleInPackingList({ id: '6', status: 'IN_PRODUZIONE', macroArea: 'QLTY_PACK' })).toBe(true);
   });
 });
+

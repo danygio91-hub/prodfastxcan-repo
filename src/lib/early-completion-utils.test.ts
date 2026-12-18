@@ -249,3 +249,4 @@ describe('computeEarlyCompletionSchedulePatch (FASE 114)', () => {
     expect(summary.visibleTotalHours).toBe(16);
   });
 });
+

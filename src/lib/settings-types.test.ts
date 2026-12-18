@@ -67,3 +67,4 @@ describe('FASE 120-BIS — Problem types scopes & fallbacks', () => {
     expect(getProblemTypesForScope(undefined, 'client')).toEqual(DEFAULT_CLIENT_PROBLEM_TYPES);
   });
 });
+

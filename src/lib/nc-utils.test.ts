@@ -35,3 +35,4 @@ describe('FASE 120-TER — nc-utils numerazione annuale e causali', () => {
     expect(getNcAdminResolutionLabel('ACCETTATA_DEROGA')).toBe('Accettata in Deroga');
   });
 });
+

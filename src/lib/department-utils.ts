@@ -174,3 +174,4 @@ export function resolveDepartmentForNewJob(params: {
 
   return normalizeDepartmentCode(fallback, departments) || fallback;
 }
+
