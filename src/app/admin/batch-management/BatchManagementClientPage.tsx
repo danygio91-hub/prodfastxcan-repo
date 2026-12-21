@@ -14,6 +14,10 @@ import {
   shouldShowSecondaryWeight,
   type LotStatusFilter,
 } from '@/lib/batch-view-utils';
+import {
+  getAutoExpandMaterialIdsForLotSearch,
+  shouldHighlightLotMatch,
+} from '@/lib/batch-search-utils';
 
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from '@/components/ui/card';
 import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from '@/components/ui/accordion';
@@ -179,14 +183,19 @@ export default function BatchManagementClientPage({ initialGroupedBatches }: Bat
         const results = await getAllGroupedBatches(trimmed, selectedTypeFilter);
         if (seq !== fetchSeqRef.current) return;
         setGroupedBatches(results);
-        if (codeFromUrl) {
+        const nextExpandedIds = new Set<string>();
+        if (codeFromUrl && isUrlExactMatch) {
           const targetUpper = codeFromUrl.trim().toUpperCase();
           const matched = results.filter(g => g.materialCode.toUpperCase() === targetUpper);
           if (matched.length > 0) {
-            setExpandedMaterialIds(matched.map(m => m.materialId));
+            matched.forEach(m => nextExpandedIds.add(m.materialId));
           } else if (results.length === 1) {
-            setExpandedMaterialIds([results[0].materialId]);
+            nextExpandedIds.add(results[0].materialId);
           }
+        }
+        getAutoExpandMaterialIdsForLotSearch(results, trimmed).forEach(id => nextExpandedIds.add(id));
+        if (nextExpandedIds.size > 0) {
+          setExpandedMaterialIds(Array.from(nextExpandedIds));
         }
       } finally {
         if (seq === fetchSeqRef.current) {
@@ -361,13 +370,28 @@ export default function BatchManagementClientPage({ initialGroupedBatches }: Bat
                         <div className="rounded-md border border-dashed bg-card px-4 py-6 text-center text-sm text-muted-foreground">
                           Nessun lotto caricato per questo materiale. Usa &quot;Carica Lotto&quot; per registrarne uno.
                         </div>
-                      ) : group.lots.map((lotInfo) => (
-                        <Collapsible key={lotInfo.lotto} className="border rounded-md bg-card shadow-sm">
+                      ) : group.lots.map((lotInfo) => {
+                        const isLotHighlighted = shouldHighlightLotMatch(group.materialCode, lotInfo.lotto, searchTerm);
+                        return (
+                        <Collapsible
+                          key={lotInfo.lotto}
+                          className={cn(
+                            "border rounded-md bg-card shadow-sm transition-colors",
+                            isLotHighlighted && "border-amber-500/80 bg-amber-500/10 ring-1 ring-amber-500/40 dark:border-amber-400/70 dark:bg-amber-500/15"
+                          )}
+                        >
                             <CollapsibleTrigger className="p-3 flex justify-between items-center w-full group hover:bg-accent/50">
                               <div className="flex items-center gap-4">
                                 <ChevronRight className="h-4 w-4 transition-transform duration-200 group-data-[state=open]:rotate-90" />
                                 <div className="text-left">
-                                  <p className="font-semibold font-mono">{lotInfo.lotto}</p>
+                                  <div className="flex items-center gap-2">
+                                    <p className="font-semibold font-mono">{lotInfo.lotto}</p>
+                                    {isLotHighlighted && (
+                                      <Badge variant="outline" className="text-[10px] h-4 px-1.5 border-amber-500/60 bg-amber-500/15 text-amber-800 dark:text-amber-300">
+                                        Lotto cercato
+                                      </Badge>
+                                    )}
+                                  </div>
                                   <p className="text-xs text-muted-foreground">
                                     Primo carico: {(() => {
                                       const d = parseRobustDate(lotInfo.firstLoadDate);
@@ -468,7 +492,8 @@ export default function BatchManagementClientPage({ initialGroupedBatches }: Bat
                               </div>
                             </CollapsibleContent>
                         </Collapsible>
-                      ))}
+                        );
+                      })}
                     </div>
                   </AccordionContent>
                 </AccordionItem>

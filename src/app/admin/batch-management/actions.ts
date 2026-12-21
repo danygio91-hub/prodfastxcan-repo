@@ -9,6 +9,7 @@ import { ensureAdmin, requireAuthenticatedOperator } from '@/lib/server-auth';
 import { getGlobalSettings } from '@/lib/settings-actions';
 import { resolveWithdrawalBaseUnits } from '@/lib/material-history-utils';
 import { normBatchLot } from '@/lib/batch-mutation-guards';
+import { shouldIncludeInventoryFallbackMaterial } from '@/lib/batch-search-utils';
 import { findMaterialTypeConfig, type GlobalSettings } from '@/lib/settings-types';
 
 export type EnrichedBatch = RawMaterialBatch & {
@@ -159,14 +160,19 @@ export async function getAllGroupedBatches(
             }
         });
 
-        // Fetch missing materials found via lot search
+        // Fetch missing materials found via lot fallback search (Query 3: inventoryRecords)
+        // FASE 148-A: includi solo se il materiale contiene realmente il lotto in `batches`
+        // oppure se codice/descrizione matcha la ricerca (stop false card "0 Lotti").
         if (missingMaterialIds.size > 0) {
             const missingIdsArray = Array.from(missingMaterialIds);
             for (let i = 0; i < missingIdsArray.length; i += 10) {
                 const chunk = missingIdsArray.slice(i, i + 10);
                 const extraMaterialsSnap = await materialsCol.where(admin.firestore.FieldPath.documentId(), 'in', chunk).get();
                 extraMaterialsSnap.docs.forEach(doc => {
-                    materialsMap.set(doc.id, { id: doc.id, ...doc.data() } as RawMaterial);
+                    const candidate = { id: doc.id, ...doc.data() } as RawMaterial;
+                    if (shouldIncludeInventoryFallbackMaterial(candidate, searchTerm!)) {
+                        materialsMap.set(doc.id, candidate);
+                    }
                 });
             }
         }
