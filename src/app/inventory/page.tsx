@@ -255,24 +255,42 @@ export default function InventoryPage() {
     void refreshSessionStatus();
   }, [authLoading, operator, refreshSessionStatus]);
 
-  // Debounced manual search for materials & lots (solo a campagna OPEN attiva)
+  // Debounced manual search for materials & lots (solo a campagna OPEN attiva e query >= 2 caratteri)
   useEffect(() => {
     if (authLoading || !operator || !canAccessInventory(operator)) return;
     if (!sessionInfo?.activeSession) return;
     if (step !== 'scan_material') return;
+
+    const trimmedQuery = searchQuery.trim();
+    if (trimmedQuery.length < 2) {
+      setSearchResults([]);
+      setIsSearchingMaterials(false);
+      return;
+    }
+
+    let isCancelled = false;
     const timer = setTimeout(async () => {
       setIsSearchingMaterials(true);
       try {
-        const res = await searchInventoryMaterials(searchQuery);
-        setSearchResults(res);
+        const res = await searchInventoryMaterials(trimmedQuery);
+        if (!isCancelled) {
+          setSearchResults(res);
+        }
       } catch {
-        setSearchResults([]);
+        if (!isCancelled) {
+          setSearchResults([]);
+        }
       } finally {
-        setIsSearchingMaterials(false);
+        if (!isCancelled) {
+          setIsSearchingMaterials(false);
+        }
       }
-    }, 250);
-    return () => clearTimeout(timer);
-  }, [searchQuery, step, authLoading, operator]);
+    }, 450);
+    return () => {
+      isCancelled = true;
+      clearTimeout(timer);
+    };
+  }, [searchQuery, step, authLoading, operator, sessionInfo?.activeSession]);
 
   const selectMaterialAndLot = useCallback(
     (material: RawMaterial, preselectedLotto?: string) => {
@@ -708,6 +726,10 @@ export default function InventoryPage() {
                           <div className="flex items-center justify-center py-8 text-muted-foreground gap-2">
                             <Loader2 className="h-5 w-5 animate-spin" />
                             <span>Ricerca in corso...</span>
+                          </div>
+                        ) : searchQuery.trim().length < 2 ? (
+                          <div className="text-center py-8 text-sm text-muted-foreground">
+                            Scansiona barcode o digita almeno 2 caratteri per cercare un materiale o lotto.
                           </div>
                         ) : searchResults.length === 0 ? (
                           <div className="text-center py-8 text-sm text-muted-foreground">

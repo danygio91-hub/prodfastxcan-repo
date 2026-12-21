@@ -10,10 +10,12 @@ export interface ServerReadCacheOptions {
 export const SERVER_CACHE_KEYS = {
   REORDER_ALERTS: 'warehouse:reorder-alerts',
   OPERATIONAL_METRICS_SNAPSHOT: 'warehouse:operational-metrics-snapshot',
+  RAW_MATERIALS_LOOKUP: 'warehouse:raw-materials-lookup-index',
 } as const;
 
 export const REORDER_ALERTS_CACHE_TTL_MS = 5 * 60 * 1000;
 export const OPERATIONAL_METRICS_CACHE_TTL_MS = 60 * 1000;
+export const RAW_MATERIALS_LOOKUP_CACHE_TTL_MS = 3 * 60 * 1000;
 
 /**
  * Cache in memoria server-side con TTL e deduplica delle chiamate concorrenti in-flight.
@@ -154,8 +156,13 @@ export function invalidateOperationalMetricsSnapshotCache(): void {
   invalidateServerCache(SERVER_CACHE_KEYS.OPERATIONAL_METRICS_SNAPSHOT);
 }
 
+export function invalidateRawMaterialsLookupCache(): void {
+  invalidateServerCache(SERVER_CACHE_KEYS.RAW_MATERIALS_LOOKUP);
+}
+
 export function invalidateAllWarehouseMetricCaches(): void {
   invalidateReorderAlertsCache();
   invalidateOperationalMetricsSnapshotCache();
+  invalidateRawMaterialsLookupCache();
 }
 

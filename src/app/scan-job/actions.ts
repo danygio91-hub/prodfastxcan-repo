@@ -20,6 +20,10 @@ import {
 } from '@/lib/inventory-utils';
 import { recalculateMaterialStock } from '@/lib/stock-sync';
 import { bumpMrpSyncVersion } from '@/lib/mrp-sync';
+import {
+    getCachedRawMaterialsLookupIndex,
+    resolveLotLookupCandidatesWithFallback,
+} from '@/lib/raw-materials-lookup-cache';
 import { dissolveWorkGroup as dissolveWorkGroupInternal } from '@/app/admin/work-group-management/actions';
 import { ensureAdmin, requireAuthenticatedOperator, requireFastForwardOperator } from '@/lib/server-auth';
 import { assertCanWorkOnPhase, assertValidPackagingUpdateTargets } from '@/lib/server-auth-guards';
@@ -1702,11 +1706,34 @@ export async function findLastWeightForLotto(materialId: string | undefined, lot
         buildPayload: buildHydratedLottoPayload,
         scanAllMaterialsFallback: async () => {
             // Solo quando materialId è assente (scansione diretta di un barcode lotto senza materiale noto)
-            const materialsSnap = await adminDb.collection("rawMaterials").get();
+            // FASE 150: prima query indicizzata lotCodesNormalized, poi fallback su indice leggero in cache (TTL 3 min) + rilettura live dei soli doc matchati.
+            const materialsCol = adminDb.collection("rawMaterials");
+            const { materials: candidateMaterials } = await resolveLotLookupCandidatesWithFallback<RawMaterial>({
+                targetLot: targetNorm,
+                fetchIndexedByLot: async (lotUpper) => {
+                    const indexedSnap = await materialsCol
+                        .where("lotCodesNormalized", "array-contains", lotUpper)
+                        .limit(5)
+                        .get();
+                    return indexedSnap.docs.map(
+                        (doc) => ({ id: doc.id, ...convertTimestampsToDates(doc.data()) } as RawMaterial)
+                    );
+                },
+                fetchCachedLookupIndex: () => getCachedRawMaterialsLookupIndex(),
+                fetchMaterialsByIds: async (ids) => {
+                    const uniqueIds = Array.from(new Set(ids)).slice(0, 20);
+                    if (uniqueIds.length === 0) return [];
+                    const refs = uniqueIds.map((id) => materialsCol.doc(id));
+                    const snaps = await adminDb.getAll(...refs);
+                    return snaps
+                        .filter((s) => s.exists)
+                        .map((s) => ({ id: s.id, ...convertTimestampsToDates(s.data()) } as RawMaterial));
+                },
+            });
+
             let fallbackExhaustedPayload: any = null;
 
-            for (const mDoc of materialsSnap.docs) {
-                const mData = { id: mDoc.id, ...convertTimestampsToDates(mDoc.data()) } as RawMaterial;
+            for (const mData of candidateMaterials) {
                 const hasMatchingBatch = (mData.batches || []).some((b) => normStockLot(b.lotto) === targetNorm);
                 if (hasMatchingBatch) {
                     const payload = await buildHydratedLottoPayload(mData);

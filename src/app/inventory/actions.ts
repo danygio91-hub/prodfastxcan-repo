@@ -32,6 +32,12 @@ import {
   type InventoryScanTargetResult,
 } from '@/lib/inventory-scan-utils';
 import { requireInventoryOperator } from '@/lib/server-auth';
+import {
+  getCachedRawMaterialsLookupIndex,
+  invalidateRawMaterialsLookupCache,
+  matchMaterialsInLookupIndex,
+  resolveLotLookupCandidatesWithFallback,
+} from '@/lib/raw-materials-lookup-cache';
 
 function serializeFirestoreData<T>(obj: T): T {
   return JSON.parse(JSON.stringify(obj));
@@ -67,11 +73,11 @@ async function resolveCurrentInventorySessionStates(): Promise<ActiveOperatorInv
   return {
     activeSession: openSession
       ? {
-          id: openSession.id,
-          name: openSession.name,
-          scope: normalizeInventorySessionScope(openSession.scope),
-          openedAt: openSession.openedAt,
-        }
+        id: openSession.id,
+        name: openSession.name,
+        scope: normalizeInventorySessionScope(openSession.scope),
+        openedAt: openSession.openedAt,
+      }
       : null,
     reviewSessionName: reviewSession ? reviewSession.name : null,
   };
@@ -111,54 +117,60 @@ export async function getPackagingItems(): Promise<Packaging[]> {
 
 /**
  * Fallback search for Operator Inventory: searches materials by code, description, or lot number,
- * returning hydrated materials with live SSoT batch quantities.
+ * returning hydrated materials with live SSoT batch quantities — without uncached full-collection scans.
  */
 export async function searchInventoryMaterials(query: string): Promise<RawMaterial[]> {
   const cleanQuery = (query || '').trim().toLowerCase();
-  const materialsSnap = await adminDb.collection('rawMaterials').get();
+  if (cleanQuery.length < 2) {
+    return [];
+  }
 
-  // FASE 119-BIS: filtra prima i materiali corrispondenti (max 30), poi legge gli scarichi SOLO per quei materialId
-  const matched: RawMaterial[] = [];
-  for (const doc of materialsSnap.docs) {
-    const raw = { ...(doc.data() as RawMaterial), id: doc.id };
-    const codeMatch = (raw.code || '').toLowerCase().includes(cleanQuery);
-    const descMatch = (raw.description || '').toLowerCase().includes(cleanQuery);
-    const lotMatch = (raw.batches || []).some((b) =>
-      (b.lotto || '').toLowerCase().includes(cleanQuery)
-    );
-    if (!cleanQuery || codeMatch || descMatch || lotMatch) {
-      matched.push(raw);
+  const cleanQueryUpper = cleanQuery.toUpperCase();
+  const materialsCol = adminDb.collection('rawMaterials');
+
+  const [codePrefixSnap, lotIndexedSnap, lookupIndex] = await Promise.all([
+    materialsCol
+      .where('code_normalized', '>=', cleanQuery)
+      .where('code_normalized', '<=', cleanQuery + '\uf8ff')
+      .limit(30)
+      .get(),
+    materialsCol
+      .where('lotCodesNormalized', 'array-contains', cleanQueryUpper)
+      .limit(20)
+      .get(),
+    getCachedRawMaterialsLookupIndex(),
+  ]);
+
+  const liveById = new Map<string, RawMaterial>();
+  for (const doc of [...codePrefixSnap.docs, ...lotIndexedSnap.docs]) {
+    if (!liveById.has(doc.id)) {
+      liveById.set(doc.id, { ...(doc.data() as RawMaterial), id: doc.id });
     }
   }
 
-  matched.sort((a, b) => (a.code || '').localeCompare(b.code || ''));
-  const topMaterials = matched.slice(0, 30);
+  // Integra match su descrizione e sui 560+ materiali storici privi di lotCodesNormalized tramite indice leggero in cache (TTL 3 min)
+  const indexMatches = matchMaterialsInLookupIndex(lookupIndex, cleanQuery, 30);
+  const missingIds = indexMatches
+    .map((entry) => entry.id)
+    .filter((id) => !liveById.has(id))
+    .slice(0, Math.max(0, 30 - liveById.size));
+
+  if (missingIds.length > 0) {
+    const refs = missingIds.map((id) => materialsCol.doc(id));
+    const missingSnaps = await adminDb.getAll(...refs);
+    for (const snap of missingSnaps) {
+      if (snap.exists && !liveById.has(snap.id)) {
+        liveById.set(snap.id, { ...(snap.data() as RawMaterial), id: snap.id });
+      }
+    }
+  }
+
+  const topMaterials = Array.from(liveById.values())
+    .sort((a, b) => (a.code || '').localeCompare(b.code || ''))
+    .slice(0, 30);
   if (topMaterials.length === 0) return [];
 
-  const matIds = topMaterials.map((m) => m.id);
-  const withdrawalsByMaterial = new Map<string, MaterialWithdrawal[]>();
-  const idChunks: string[][] = [];
-  for (let i = 0; i < matIds.length; i += 30) {
-    idChunks.push(matIds.slice(i, i + 30));
-  }
-  const withdrawalSnaps = await Promise.all(
-    idChunks.map((chunk) =>
-      adminDb.collection('materialWithdrawals').where('materialId', 'in', chunk).get()
-    )
-  );
-  for (const snap of withdrawalSnaps) {
-    snap.docs.forEach((doc) => {
-      const data = doc.data() as MaterialWithdrawal;
-      if (!data.materialId || data.status === 'cancelled') return;
-      const list = withdrawalsByMaterial.get(data.materialId) || [];
-      list.push({ ...data, id: doc.id });
-      withdrawalsByMaterial.set(data.materialId, list);
-    });
-  }
-
-  const results = topMaterials.map((raw) =>
-    hydrateMaterialWithWithdrawals(raw, withdrawalsByMaterial.get(raw.id) || [])
-  );
+  const results = await hydrateMaterialsList(topMaterials);
   return serializeFirestoreData(results);
 }
 
@@ -272,7 +284,7 @@ export async function resolveInventoryScanTarget(
     }
   }
 
-  // 3. Fallback Lookup Lotto esatto nei batches[]
+  // 3. Fallback Lookup Lotto esatto (indice Firestore -> indice leggero cachato TTL 3 min -> rilettura live dei soli doc matchati)
   const lotSearchToken = parsed.lotToken;
   if (!lotSearchToken) {
     return {
@@ -281,17 +293,36 @@ export async function resolveInventoryScanTarget(
     };
   }
 
-  const allMatSnap = await adminDb.collection('rawMaterials').get();
-  const allMaterials = allMatSnap.docs.map(
-    (doc) => ({ ...(doc.data() as RawMaterial), id: doc.id })
-  );
-
-  // Trova tutti i materiali che contengono il lotto (su batches[].lotto o batches[].id)
   const targetNormLot = normInventoryLot(lotSearchToken);
   const targetIdLower = lotSearchToken.toLowerCase();
   const isExplicitSenzaLotto = lotSearchToken.toUpperCase() === 'SENZA_LOTTO';
+  const materialsCol = adminDb.collection('rawMaterials');
 
-  const rawMatchingMaterials = allMaterials.filter((mat) =>
+  const { materials: candidateMaterials } = await resolveLotLookupCandidatesWithFallback<RawMaterial>({
+    targetLot: lotSearchToken,
+    fetchIndexedByLot: async (lotUpper) => {
+      const indexedSnap = await materialsCol
+        .where('lotCodesNormalized', 'array-contains', lotUpper)
+        .limit(5)
+        .get();
+      return indexedSnap.docs.map(
+        (doc) => ({ ...(doc.data() as RawMaterial), id: doc.id })
+      );
+    },
+    fetchCachedLookupIndex: () => getCachedRawMaterialsLookupIndex(),
+    fetchMaterialsByIds: async (ids) => {
+      const uniqueIds = Array.from(new Set(ids)).slice(0, 30);
+      if (uniqueIds.length === 0) return [];
+      const refs = uniqueIds.map((id) => materialsCol.doc(id));
+      const snaps = await adminDb.getAll(...refs);
+      return snaps
+        .filter((s) => s.exists)
+        .map((s) => ({ ...(s.data() as RawMaterial), id: s.id }));
+    },
+  });
+
+  // Verifica puntuale sui batches[] live dei soli materiali candidati
+  const rawMatchingMaterials = candidateMaterials.filter((mat) =>
     (mat.batches || []).some((b) => {
       if (!b) return false;
       if (b.id && b.id.trim().toLowerCase() === targetIdLower) return true;
@@ -521,12 +552,12 @@ export async function registerInventoryBatch(
       packagingChanged: pkgEval.packagingChanged,
       ...(pkgEval.packagingChanged
         ? {
-            ...(pkgEval.previousPackagingId
-              ? { previousPackagingId: pkgEval.previousPackagingId }
-              : {}),
-            previousTareName: pkgEval.previousTareName,
-            previousTareWeight: pkgEval.previousTareWeight,
-          }
+          ...(pkgEval.previousPackagingId
+            ? { previousPackagingId: pkgEval.previousPackagingId }
+            : {}),
+          previousTareName: pkgEval.previousTareName,
+          previousTareWeight: pkgEval.previousTareWeight,
+        }
         : {}),
       ...(hydratedMaterial.conversionFactor
         ? { conversionFactor: hydratedMaterial.conversionFactor }
@@ -537,6 +568,7 @@ export async function registerInventoryBatch(
     };
 
     await inventoryRef.add(newInventoryRecord);
+    invalidateRawMaterialsLookupCache();
 
     revalidatePath('/admin/inventory-management');
     revalidatePath('/admin/inventory-ledger');
