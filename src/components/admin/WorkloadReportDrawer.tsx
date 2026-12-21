@@ -66,8 +66,15 @@ import {
   type SimulatorDept,
   type SimulatorHoursMode,
   type SimulatorProductionDept,
+  type WeeklyStaffAdjustments,
   type WhatIfAdjustment,
 } from '@/lib/workload-simulator-utils';
+import {
+  buildCapacitySimulatorMatrix,
+  getExtendedSimulatorDateRange,
+  type CellSeverity,
+  type ExtendedSimulatorPresetKey,
+} from '@/lib/capacity-simulator-matrix';
 import { exportWorkloadReportToExcel } from '@/lib/workload-report-excel-export';
 import { getCapacityBucketsForWeeks } from '@/app/admin/programmazione/actions';
 
@@ -79,14 +86,31 @@ interface WorkloadReportDrawerProps {
   phaseTypes?: PhaseTypeConfig[] | null;
   capacitiesByBucket: Record<string, DayCapacityConfigData>;
   officialClosures?: CompanyClosure[];
+  mrpBlockedJobIds?: ReadonlySet<string> | Readonly<Record<string, boolean>>;
 }
 
-const PRESET_OPTIONS: Array<{ key: DateRangePresetKey; label: string }> = [
+const PRESET_OPTIONS: Array<{ key: ExtendedSimulatorPresetKey; label: string }> = [
   { key: 'WEEK_END', label: 'Fine Settimana' },
   { key: 'NEXT_7_DAYS', label: 'Prossimi 7 gg' },
   { key: 'NEXT_15_DAYS', label: 'Prossimi 15 gg' },
   { key: 'MONTH_END', label: 'Fine Mese' },
+  { key: 'NEXT_MONTH', label: 'Mese Prossimo' },
+  { key: 'NEXT_4_WEEKS', label: 'Prossime 4 Sett.' },
 ];
+
+function getSeverityBarClass(severity: CellSeverity): string {
+  if (severity === 'overload') return 'bg-red-500';
+  if (severity === 'warning') return 'bg-amber-500';
+  if (severity === 'ok') return 'bg-emerald-500';
+  return 'bg-muted-foreground/30';
+}
+
+function formatEqOps(eq: number | null): string {
+  if (eq === null || !Number.isFinite(eq)) return '';
+  const sign = eq > 0 ? '+' : '';
+  const prefix = eq < 0 ? '≈ ' : '';
+  return `(${prefix}${sign}${eq.toFixed(1)} add.)`;
+}
 
 function formatDateIt(isoDate: string): string {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(isoDate || '');
@@ -108,11 +132,14 @@ export function WorkloadReportDrawer({
   phaseTypes,
   capacitiesByBucket,
   officialClosures = [],
+  mrpBlockedJobIds,
 }: WorkloadReportDrawerProps) {
   const { toast } = useToast();
 
   // Parametri periodo & filtri report
-  const [activePreset, setActivePreset] = useState<DateRangePresetKey | 'CUSTOM'>('NEXT_15_DAYS');
+  const [activePreset, setActivePreset] = useState<ExtendedSimulatorPresetKey | 'CUSTOM'>(
+    'NEXT_15_DAYS'
+  );
   const [startDate, setStartDate] = useState<string>(
     () => getDateRangeForPreset('NEXT_15_DAYS').startDate
   );
@@ -132,6 +159,8 @@ export function WorkloadReportDrawer({
   const [whatIfByDept, setWhatIfByDept] = useState<
     Partial<Record<SimulatorDept, WhatIfAdjustment>>
   >({});
+  const [weeklyStaffAdjustments, setWeeklyStaffAdjustments] =
+    useState<WeeklyStaffAdjustments>({});
   const [simulatedClosures, setSimulatedClosures] = useState<CompanyClosure[]>([]);
   const [isWhatIfClosuresModalOpen, setIsWhatIfClosuresModalOpen] = useState(false);
 
@@ -238,6 +267,7 @@ export function WorkloadReportDrawer({
       hoursMode,
       hoursPerDayPerOperator: safeHoursPerDay,
       whatIfByDept,
+      weeklyStaffAdjustments,
       jobs,
       articles,
       phaseTypes,
@@ -255,6 +285,7 @@ export function WorkloadReportDrawer({
     hoursMode,
     safeHoursPerDay,
     whatIfByDept,
+    weeklyStaffAdjustments,
     jobs,
     articles,
     phaseTypes,
@@ -263,6 +294,16 @@ export function WorkloadReportDrawer({
     officialClosures,
     simulatedClosures,
   ]);
+
+  const weeklyMatrix = useMemo(
+    () =>
+      buildCapacitySimulatorMatrix({
+        simulationResult,
+        weeklyStaffAdjustments,
+        mrpBlockedJobIds,
+      }),
+    [simulationResult, weeklyStaffAdjustments, mrpBlockedJobIds]
+  );
 
   const officialHolidaysInPeriod = useMemo(() => {
     const validStart = startDate || getDateRangeForPreset('NEXT_15_DAYS').startDate;
@@ -278,16 +319,38 @@ export function WorkloadReportDrawer({
       simulatedClosures.length > 0 ||
       Object.values(whatIfByDept).some(
         (adj) => adj && (adj.deltaOperators !== 0 || adj.extraHours !== 0)
+      ) ||
+      Object.values(weeklyStaffAdjustments).some((byDept) =>
+        Object.values(byDept || {}).some((val) => (val || 0) !== 0)
       ),
-    [whatIfByDept, simulatedClosures]
+    [whatIfByDept, weeklyStaffAdjustments, simulatedClosures]
   );
 
-  const handleSelectPreset = useCallback((preset: DateRangePresetKey) => {
-    const nextRange = getDateRangeForPreset(preset);
+  const handleSelectPreset = useCallback((preset: ExtendedSimulatorPresetKey) => {
+    const nextRange = getExtendedSimulatorDateRange(preset);
     setActivePreset(preset);
     setStartDate(nextRange.startDate);
     setEndDate(nextRange.endDate);
   }, []);
+
+  const handleWeeklyDeltaOperatorChange = useCallback(
+    (weekKey: string, dept: SimulatorDept, delta: number) => {
+      setWeeklyStaffAdjustments((prev) => {
+        const currentWeek = prev[weekKey] ?? {};
+        const nextVal = Math.max(-50, Math.min(50, (currentWeek[dept] || 0) + delta));
+        const nextWeek = { ...currentWeek, [dept]: nextVal };
+        if (nextVal === 0) {
+          delete nextWeek[dept];
+        }
+        const nextAll = { ...prev, [weekKey]: nextWeek };
+        if (Object.keys(nextWeek).length === 0) {
+          delete nextAll[weekKey];
+        }
+        return nextAll;
+      });
+    },
+    []
+  );
 
   const handleToggleProdDept = useCallback((dept: SimulatorProductionDept) => {
     setSelectedProductionDepts((prev) => {
@@ -371,6 +434,7 @@ export function WorkloadReportDrawer({
 
   const handleResetWhatIf = useCallback(() => {
     setWhatIfByDept({});
+    setWeeklyStaffAdjustments({});
     setSimulatedClosures([]);
   }, []);
 
@@ -830,7 +894,7 @@ export function WorkloadReportDrawer({
                     className="h-7 px-2.5 text-[11px] font-semibold gap-1 cursor-pointer"
                   >
                     <RotateCcw className="h-3 w-3" />
-                    <span>Ripristina Reali</span>
+                    <span>Reset simulazione</span>
                   </Button>
                 )}
               </div>
@@ -1095,7 +1159,7 @@ export function WorkloadReportDrawer({
                         : 'bg-background text-muted-foreground border-border hover:text-foreground'
                     )}
                   >
-                    Spaccato Settimanale ({simulationResult.weeklyBreakdown.length})
+                    Matrice Settimanale ({weeklyMatrix.rows.length} sett.)
                   </button>
                   <button
                     type="button"
@@ -1146,78 +1210,415 @@ export function WorkloadReportDrawer({
               </div>
 
               {bottomTab === 'WEEKLY' ? (
-                <div className="overflow-x-auto max-h-[260px]">
-                  <table className="w-full text-xs">
-                    <thead className="bg-muted/40 text-[11px] text-muted-foreground border-b sticky top-0">
+                <div className="overflow-x-auto max-h-[420px]">
+                  <table className="w-full text-xs border-collapse">
+                    <thead className="bg-muted/40 text-[11px] text-muted-foreground border-b sticky top-0 z-10">
                       <tr>
-                        <th className="text-left px-3 py-2 font-semibold">Settimana</th>
-                        <th className="text-left px-2.5 py-2 font-semibold">Reparto</th>
-                        <th className="text-center px-2.5 py-2 font-semibold">Gg Lav.</th>
-                        <th className="text-left px-2.5 py-2 font-semibold">Festivi / Chiusure</th>
-                        <th className="text-right px-2.5 py-2 font-semibold">Cap. Reale</th>
-                        <th className="text-right px-2.5 py-2 font-semibold">Cap. Sim.</th>
-                        <th className="text-right px-2.5 py-2 font-semibold">Carico Tot.</th>
-                        <th className="text-right px-3 py-2 font-semibold">Bilancio Sim.</th>
+                        <th className="text-left px-3 py-2 font-semibold min-w-[148px]">
+                          Settimana
+                        </th>
+                        {weeklyMatrix.depts.map((dept) => (
+                          <th
+                            key={dept}
+                            className={cn(
+                              'text-left px-2.5 py-2 font-semibold min-w-[168px] border-l border-border/50',
+                              dept === 'MAG' && 'bg-purple-500/5 text-purple-700 dark:text-purple-300'
+                            )}
+                          >
+                            <div className="flex items-center justify-between gap-1">
+                              <span className="font-mono font-bold">{dept}</span>
+                              <span className="text-[10px] font-normal opacity-80">
+                                Carico / Cap. Sim.
+                              </span>
+                            </div>
+                          </th>
+                        ))}
+                        <th className="text-right px-2.5 py-2 font-semibold min-w-[120px] border-l border-border/50">
+                          Totale Sett.
+                        </th>
+                        <th className="text-left px-3 py-2 font-semibold min-w-[145px] border-l border-border/50">
+                          Suggerimento
+                        </th>
                       </tr>
                     </thead>
                     <tbody className="divide-y">
-                      {simulationResult.weeklyBreakdown.length === 0 ? (
+                      {weeklyMatrix.rows.length === 0 ? (
                         <tr>
                           <td
-                            colSpan={8}
+                            colSpan={weeklyMatrix.depts.length + 3}
                             className="text-center py-6 text-muted-foreground text-xs"
                           >
                             Nessuna settimana nel periodo selezionato.
                           </td>
                         </tr>
                       ) : (
-                        simulationResult.weeklyBreakdown.map((wRow) => (
-                          <tr key={`${wRow.weekKey}_${wRow.dept}`} className="hover:bg-muted/20">
-                            <td className="px-3 py-1.5 font-mono font-semibold">
-                              Sett. {wRow.isoWeek} / {wRow.weekYear}
-                            </td>
-                            <td className="px-2.5 py-1.5">
-                              <Badge variant="outline" className="font-mono text-[10px] px-1.5 py-0">
-                                {wRow.dept}
-                              </Badge>
-                            </td>
-                            <td className="px-2.5 py-1.5 text-center font-mono">
-                              {wRow.workingDaysCount} gg
-                            </td>
-                            <td className="px-2.5 py-1.5 text-[11px] text-muted-foreground">
-                              {wRow.excludedHolidaysLabels.length > 0
-                                ? wRow.excludedHolidaysLabels.join(', ')
-                                : '-'}
-                            </td>
-                            <td className="px-2.5 py-1.5 text-right font-mono">
-                              {formatHours(wRow.realCapacity)} h
-                            </td>
-                            <td className="px-2.5 py-1.5 text-right font-mono font-semibold text-indigo-700 dark:text-indigo-300">
-                              {formatHours(wRow.simulatedCapacity)} h
-                            </td>
-                            <td className="px-2.5 py-1.5 text-right font-mono">
-                              {formatHours(wRow.totalLoadHours)} h
-                              {wRow.overdueHours > 0 && (
-                                <span className="text-[10px] text-amber-600 dark:text-amber-400 ml-1">
-                                  ({formatHours(wRow.overdueHours)} arr.)
-                                </span>
-                              )}
-                            </td>
-                            <td
+                        weeklyMatrix.rows.map((wRow) => {
+                          const totSatLabel =
+                            wRow.weekTotal.saturationPct !== null
+                              ? `${wRow.weekTotal.saturationPct}%`
+                              : wRow.weekTotal.loadHours > 0
+                                ? '>100%'
+                                : '0%';
+                          const isClosedWeek = wRow.workingDaysCount <= 0;
+
+                          return (
+                            <tr
+                              key={wRow.weekKey}
                               className={cn(
-                                'px-3 py-1.5 text-right font-mono font-bold',
-                                wRow.balanceSimulated < 0
+                                'hover:bg-muted/20 align-top transition-colors',
+                                isClosedWeek && 'bg-muted/15'
+                              )}
+                            >
+                              {/* Colonna 1: Settimana + intervallo date + gg lav + chiusure tooltip */}
+                              <td className="px-3 py-2">
+                                <div className="font-mono font-bold text-foreground leading-tight">
+                                  Sett. {wRow.isoWeek} / {wRow.weekYear}
+                                </div>
+                                <div className="text-[10px] font-mono text-muted-foreground mt-0.5">
+                                  {wRow.dateRangeLabel}
+                                </div>
+                                <div className="flex items-center gap-1 flex-wrap mt-1">
+                                  <Badge
+                                    variant="secondary"
+                                    className="text-[10px] px-1.5 py-0 font-mono"
+                                  >
+                                    {wRow.workingDaysCount} gg lav.
+                                  </Badge>
+                                  {wRow.excludedHolidaysCount > 0 && (
+                                    <Tooltip>
+                                      <TooltipTrigger asChild>
+                                        <Badge
+                                          variant="outline"
+                                          title={wRow.excludedHolidaysLabels.join(', ')}
+                                          className="text-[10px] px-1.5 py-0 border-amber-500/50 bg-amber-500/10 text-amber-800 dark:text-amber-300 cursor-help"
+                                        >
+                                          {wRow.excludedHolidaysCount}{' '}
+                                          {wRow.excludedHolidaysCount === 1
+                                            ? 'chiusura'
+                                            : 'chiusure'}
+                                        </Badge>
+                                      </TooltipTrigger>
+                                      <TooltipContent side="right" className="max-w-xs text-xs space-y-1">
+                                        <div className="font-bold">Festivi / Chiusure nella settimana:</div>
+                                        {wRow.excludedHolidaysLabels.map((lbl, idx) => (
+                                          <div key={idx} className="font-mono text-[11px]">
+                                            • {lbl}
+                                          </div>
+                                        ))}
+                                      </TooltipContent>
+                                    </Tooltip>
+                                  )}
+                                </div>
+                              </td>
+
+                              {/* Colonne Reparti (CP, CG, BF + eventuale MAG) */}
+                              {weeklyMatrix.depts.map((dept) => {
+                                const cell = wRow.cellsByDept[dept];
+                                if (!cell) {
+                                  return (
+                                    <td
+                                      key={dept}
+                                      className="px-2.5 py-2 border-l border-border/50 text-muted-foreground"
+                                    >
+                                      —
+                                    </td>
+                                  );
+                                }
+                                const satLabel =
+                                  cell.saturationPct !== null
+                                    ? `${cell.saturationPct}%`
+                                    : cell.loadHours > 0
+                                      ? '>100%'
+                                      : '0%';
+                                const barWidthPct =
+                                  cell.saturationPct !== null
+                                    ? Math.min(100, Math.max(0, cell.saturationPct))
+                                    : cell.loadHours > 0
+                                      ? 100
+                                      : 0;
+                                const eqText = formatEqOps(cell.equivalentOperators);
+
+                                return (
+                                  <td
+                                    key={dept}
+                                    className={cn(
+                                      'px-2.5 py-2 border-l border-border/50 space-y-1',
+                                      dept === 'MAG' && 'bg-purple-500/5',
+                                      cell.weeklyDeltaOperators !== 0 &&
+                                        'bg-indigo-500/5'
+                                    )}
+                                  >
+                                    {/* Carico / Cap. Sim. + % */}
+                                    <div className="flex items-baseline justify-between gap-1 font-mono text-[11px]">
+                                      <span>
+                                        <strong className="text-foreground">
+                                          {formatHours(cell.loadHours)}h
+                                        </strong>
+                                        <span className="text-muted-foreground">
+                                          {' '}
+                                          / {formatHours(cell.simulatedCapacity)}h
+                                        </span>
+                                      </span>
+                                      <span
+                                        className={cn(
+                                          'font-bold text-[10px]',
+                                          cell.severity === 'overload'
+                                            ? 'text-red-600 dark:text-red-400'
+                                            : cell.severity === 'warning'
+                                              ? 'text-amber-600 dark:text-amber-400'
+                                              : cell.severity === 'ok'
+                                                ? 'text-emerald-600 dark:text-emerald-400'
+                                                : 'text-muted-foreground'
+                                        )}
+                                      >
+                                        {satLabel}
+                                      </span>
+                                    </div>
+
+                                    {/* Mini barra saturazione colorata */}
+                                    <div className="h-1.5 w-full rounded-full bg-muted overflow-hidden">
+                                      <div
+                                        className={cn(
+                                          'h-full rounded-full transition-all',
+                                          getSeverityBarClass(cell.severity)
+                                        )}
+                                        style={{ width: `${barWidthPct}%` }}
+                                      />
+                                    </div>
+
+                                    {/* Saldo ore + addetti equivalenti */}
+                                    <div
+                                      className={cn(
+                                        'text-[10px] font-mono font-semibold leading-tight',
+                                        cell.balanceSimulated < -0.1
+                                          ? 'text-red-600 dark:text-red-400'
+                                          : cell.balanceSimulated > 0.1
+                                            ? 'text-emerald-600 dark:text-emerald-400'
+                                            : 'text-muted-foreground'
+                                      )}
+                                    >
+                                      {cell.balanceSimulated >= 0 ? '+' : ''}
+                                      {formatHours(cell.balanceSimulated)} h{' '}
+                                      {eqText && (
+                                        <span className="font-normal opacity-90">{eqText}</span>
+                                      )}
+                                    </div>
+
+                                    {/* Badge avvisi operativi (MRP + s/tempo) */}
+                                    {(cell.mrpBlockedHours > 0 || cell.missingTimeCount > 0) && (
+                                      <div className="flex items-center gap-1 flex-wrap pt-0.5">
+                                        {cell.mrpBlockedHours > 0 && (
+                                          <Badge
+                                            variant="outline"
+                                            title={`${formatHours(cell.mrpBlockedHours)} h bloccate da materiale mancante (${cell.mrpBlockedJobsCount} comm.)`}
+                                            className="text-[9px] px-1 py-0 h-4 border-amber-500/60 bg-amber-500/15 text-amber-800 dark:text-amber-300 font-mono"
+                                          >
+                                            ⚠ {formatHours(cell.mrpBlockedHours)}h MRP
+                                          </Badge>
+                                        )}
+                                        {cell.missingTimeCount > 0 && (
+                                          <Badge
+                                            variant="outline"
+                                            className="text-[9px] px-1 py-0 h-4 border-red-500/50 bg-red-500/10 text-red-700 dark:text-red-300 font-mono"
+                                          >
+                                            {cell.missingTimeCount} s/tempo
+                                          </Badge>
+                                        )}
+                                      </div>
+                                    )}
+
+                                    {/* Mini controlli What-If granulari per questa settimana */}
+                                    <div className="flex items-center justify-between gap-1 pt-0.5">
+                                      <span className="text-[9px] text-muted-foreground">
+                                        Sett. ±add:
+                                      </span>
+                                      <div className="flex items-center gap-0.5">
+                                        <button
+                                          type="button"
+                                          disabled={isClosedWeek}
+                                          onClick={() =>
+                                            handleWeeklyDeltaOperatorChange(
+                                              wRow.weekKey,
+                                              dept,
+                                              -1
+                                            )
+                                          }
+                                          title={
+                                            isClosedWeek
+                                              ? 'Settimana chiusa (0 gg lav.)'
+                                              : `Rimuovi 1 addetto su ${dept} solo in Sett. ${wRow.isoWeek}`
+                                          }
+                                          className="h-5 w-5 rounded border bg-background hover:bg-muted disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center cursor-pointer"
+                                        >
+                                          <Minus className="h-2.5 w-2.5" />
+                                        </button>
+                                        <span
+                                          className={cn(
+                                            'w-7 text-center font-mono text-[10px] font-bold',
+                                            cell.weeklyDeltaOperators > 0
+                                              ? 'text-emerald-600 dark:text-emerald-400'
+                                              : cell.weeklyDeltaOperators < 0
+                                                ? 'text-red-600 dark:text-red-400'
+                                                : 'text-muted-foreground'
+                                          )}
+                                        >
+                                          {cell.weeklyDeltaOperators > 0
+                                            ? `+${cell.weeklyDeltaOperators}`
+                                            : cell.weeklyDeltaOperators}
+                                        </span>
+                                        <button
+                                          type="button"
+                                          disabled={isClosedWeek}
+                                          onClick={() =>
+                                            handleWeeklyDeltaOperatorChange(
+                                              wRow.weekKey,
+                                              dept,
+                                              1
+                                            )
+                                          }
+                                          title={
+                                            isClosedWeek
+                                              ? 'Settimana chiusa (0 gg lav.)'
+                                              : `Aggiungi 1 addetto su ${dept} solo in Sett. ${wRow.isoWeek}`
+                                          }
+                                          className="h-5 w-5 rounded border bg-background hover:bg-muted disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center cursor-pointer"
+                                        >
+                                          <Plus className="h-2.5 w-2.5" />
+                                        </button>
+                                      </div>
+                                    </div>
+                                  </td>
+                                );
+                              })}
+
+                              {/* Colonna Totale Settimana */}
+                              <td className="px-2.5 py-2 text-right font-mono border-l border-border/50">
+                                <div className="font-bold text-foreground text-[11px]">
+                                  {formatHours(wRow.weekTotal.loadHours)}h /{' '}
+                                  {formatHours(wRow.weekTotal.simulatedCapacity)}h
+                                </div>
+                                <div
+                                  className={cn(
+                                    'text-[10px] font-bold mt-0.5',
+                                    wRow.weekTotal.balanceSimulated < -0.1
+                                      ? 'text-red-600 dark:text-red-400'
+                                      : 'text-emerald-600 dark:text-emerald-400'
+                                  )}
+                                >
+                                  {wRow.weekTotal.balanceSimulated >= 0 ? '+' : ''}
+                                  {formatHours(wRow.weekTotal.balanceSimulated)}h · {totSatLabel}
+                                </div>
+                              </td>
+
+                              {/* Colonna Suggerimento Spostamento (solo CP/CG/BF, mai MAG) */}
+                              <td className="px-3 py-2 border-l border-border/50">
+                                <Badge
+                                  variant="outline"
+                                  className={cn(
+                                    'text-[10px] font-semibold px-2 py-0.5 whitespace-normal text-left leading-tight',
+                                    wRow.suggestion.kind === 'transfer' &&
+                                      'border-indigo-500/60 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300',
+                                    wRow.suggestion.kind === 'covered' &&
+                                      'border-emerald-500/50 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300',
+                                    wRow.suggestion.kind === 'mrp_deficit' &&
+                                      'border-amber-500/60 bg-amber-500/15 text-amber-800 dark:text-amber-300',
+                                    wRow.suggestion.kind === 'overload' &&
+                                      'border-red-500/50 bg-red-500/10 text-red-700 dark:text-red-300',
+                                    wRow.suggestion.kind === 'closed' &&
+                                      'border-border bg-muted/50 text-muted-foreground'
+                                  )}
+                                >
+                                  {wRow.suggestion.text}
+                                </Badge>
+                              </td>
+                            </tr>
+                          );
+                        })
+                      )}
+                    </tbody>
+
+                    {/* RIGA TOTALE PERIODO */}
+                    {weeklyMatrix.rows.length > 0 && (
+                      <tfoot className="border-t-2 bg-muted/35 font-semibold sticky bottom-0">
+                        <tr>
+                          <td className="px-3 py-2 font-bold text-foreground">
+                            <div>Totale Periodo</div>
+                            <div className="text-[10px] font-mono font-normal text-muted-foreground">
+                              {simulationResult.workingDaysCount} gg lav.
+                            </div>
+                          </td>
+                          {weeklyMatrix.depts.map((dept) => {
+                            const dt = weeklyMatrix.periodTotals.byDept[dept];
+                            if (!dt) {
+                              return (
+                                <td key={dept} className="px-2.5 py-2 border-l border-border/50">
+                                  —
+                                </td>
+                              );
+                            }
+                            const dtSat =
+                              dt.saturationPct !== null
+                                ? `${dt.saturationPct}%`
+                                : dt.loadHours > 0
+                                  ? '>100%'
+                                  : '0%';
+                            return (
+                              <td
+                                key={dept}
+                                className={cn(
+                                  'px-2.5 py-2 border-l border-border/50 font-mono',
+                                  dept === 'MAG' && 'bg-purple-500/5'
+                                )}
+                              >
+                                <div className="text-[11px] font-bold text-foreground">
+                                  {formatHours(dt.loadHours)}h /{' '}
+                                  {formatHours(dt.simulatedCapacity)}h{' '}
+                                  <span className="text-[10px] text-muted-foreground">
+                                    ({dtSat})
+                                  </span>
+                                </div>
+                                <div
+                                  className={cn(
+                                    'text-[10px] font-bold',
+                                    dt.balanceSimulated < -0.1
+                                      ? 'text-red-600 dark:text-red-400'
+                                      : 'text-emerald-600 dark:text-emerald-400'
+                                  )}
+                                >
+                                  {dt.balanceSimulated >= 0 ? '+' : ''}
+                                  {formatHours(dt.balanceSimulated)}h{' '}
+                                  {formatEqOps(dt.equivalentOperators)}
+                                </div>
+                              </td>
+                            );
+                          })}
+                          <td className="px-2.5 py-2 text-right font-mono border-l border-border/50">
+                            <div className="text-[11px] font-bold text-foreground">
+                              {formatHours(weeklyMatrix.periodTotals.grandTotal.loadHours)}h /{' '}
+                              {formatHours(weeklyMatrix.periodTotals.grandTotal.simulatedCapacity)}h
+                            </div>
+                            <div
+                              className={cn(
+                                'text-[10px] font-bold',
+                                weeklyMatrix.periodTotals.grandTotal.balanceSimulated < -0.1
                                   ? 'text-red-600 dark:text-red-400'
                                   : 'text-emerald-600 dark:text-emerald-400'
                               )}
                             >
-                              {wRow.balanceSimulated >= 0 ? '+' : ''}
-                              {formatHours(wRow.balanceSimulated)} h
-                            </td>
-                          </tr>
-                        ))
-                      )}
-                    </tbody>
+                              {weeklyMatrix.periodTotals.grandTotal.balanceSimulated >= 0
+                                ? '+'
+                                : ''}
+                              {formatHours(weeklyMatrix.periodTotals.grandTotal.balanceSimulated)}h
+                            </div>
+                          </td>
+                          <td className="px-3 py-2 border-l border-border/50 text-[10px] text-muted-foreground">
+                            {weeklyMatrix.periodTotals.grandTotal.mrpBlockedHours > 0
+                              ? `⚠ ${formatHours(weeklyMatrix.periodTotals.grandTotal.mrpBlockedHours)}h bloccate MRP`
+                              : 'Riepilogo periodo'}
+                          </td>
+                        </tr>
+                      </tfoot>
+                    )}
                   </table>
                 </div>
               ) : (

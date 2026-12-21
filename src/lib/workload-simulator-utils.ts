@@ -37,6 +37,11 @@ export interface WhatIfAdjustment {
   extraHours: number;
 }
 
+export type WeeklyStaffAdjustments = Record<
+  string,
+  Partial<Record<SimulatorDept, number>>
+>;
+
 export interface SimulatorDeptSummary {
   dept: SimulatorDept;
   realCapacity: number;
@@ -116,6 +121,7 @@ export interface WorkloadSimulationInput {
   hoursMode?: SimulatorHoursMode;
   hoursPerDayPerOperator?: number;
   whatIfByDept?: Partial<Record<SimulatorDept, Partial<WhatIfAdjustment>>>;
+  weeklyStaffAdjustments?: WeeklyStaffAdjustments;
   jobs: ReadonlyArray<JobOrder>;
   articles?: ReadonlyArray<Article> | Map<string, Article>;
   phaseTypes?: ReadonlyArray<PhaseTypeConfig> | null;
@@ -242,6 +248,7 @@ export function computeRealCapacityForDateRange(params: {
   companyClosures?: ReadonlyArray<CompanyClosure>;
   simulatedClosures?: ReadonlyArray<CompanyClosure>;
   whatIfByDept?: Partial<Record<SimulatorDept, Partial<WhatIfAdjustment>>>;
+  weeklyStaffAdjustments?: WeeklyStaffAdjustments;
 }): RangeCapacityResult {
   const {
     startDate,
@@ -253,6 +260,7 @@ export function computeRealCapacityForDateRange(params: {
     companyClosures = [],
     simulatedClosures = [],
     whatIfByDept = {},
+    weeklyStaffAdjustments = {},
   } = params;
 
   const safeHoursPerDay =
@@ -390,7 +398,7 @@ export function computeRealCapacityForDateRange(params: {
     }
 
     let rawRealTotal = 0;
-    let rawSimBaseTotal = 0;
+    let rawSimTotal = 0;
     const byWeek: RangeCapacityDepartmentResult['byWeek'] = {};
 
     for (const wkKey of weekOrderKeys) {
@@ -449,7 +457,9 @@ export function computeRealCapacityForDateRange(params: {
           : 0
         : realProratedOvertime;
       const rawWeekSimBase = wkSimOrdinaryHours + simProratedOvertime;
-      rawSimBaseTotal += rawWeekSimBase;
+
+      const weeklyDeltaOperators = Number(weeklyStaffAdjustments?.[wkKey]?.[dept]) || 0;
+      const effectiveWeekDeltaOperators = deltaOperators + weeklyDeltaOperators;
 
       const weekExtraProRata =
         workingDaysCount > 0 && includedSimDays > 0
@@ -458,9 +468,10 @@ export function computeRealCapacityForDateRange(params: {
       const weekSim = Math.max(
         0,
         rawWeekSimBase +
-          deltaOperators * safeHoursPerDay * includedSimDays +
+          effectiveWeekDeltaOperators * safeHoursPerDay * includedSimDays +
           weekExtraProRata
       );
+      rawSimTotal += weekSim;
 
       byWeek[wkKey] = {
         realCapacity: round1(rawWeekReal),
@@ -470,12 +481,8 @@ export function computeRealCapacityForDateRange(params: {
     }
 
     const realCapacity = round1(rawRealTotal);
-    const simulatedBase = round1(rawSimBaseTotal);
     const simulatedCapacity = round1(
-      Math.max(
-        0,
-        simulatedBase + deltaOperators * safeHoursPerDay * workingDaysCount + extraHours
-      )
+      Math.max(0, rawSimTotal + (workingDaysCount === 0 ? extraHours : 0))
     );
 
     byDept[dept] = {
@@ -755,6 +762,7 @@ export function simulateWorkloadReport(
     hoursMode = 'RESIDUAL',
     hoursPerDayPerOperator = HOURS_PER_WORKER_DAY,
     whatIfByDept = {},
+    weeklyStaffAdjustments = {},
     jobs = [],
     articles = [],
     phaseTypes,
@@ -807,6 +815,7 @@ export function simulateWorkloadReport(
     companyClosures,
     simulatedClosures,
     whatIfByDept,
+    weeklyStaffAdjustments,
   });
 
   // 2. Raccolta commesse incluse e carico per reparto e settimana

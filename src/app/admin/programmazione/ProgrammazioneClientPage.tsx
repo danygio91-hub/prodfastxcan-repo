@@ -9542,7 +9542,7 @@ export default function ProgrammazioneClientPage({
         />
 
         {/* =========================================================================
-            7-TER. DRAWER REPORT & SIMULATORE CARICHI DA DESTRA (FASE 133 / 133-BIS)
+            7-TER. DRAWER REPORT & SIMULATORE CARICHI DA DESTRA (FASE 133 / 133-BIS / 151)
         ========================================================================== */}
         <WorkloadReportDrawer
           isOpen={isWorkloadReportOpen}
@@ -9552,6 +9552,24 @@ export default function ProgrammazioneClientPage({
           phaseTypes={globalSettings?.phaseTypes as PhaseTypeConfig[] | undefined}
           capacitiesByBucket={capacitiesByBucket}
           officialClosures={companyClosures}
+          mrpBlockedJobIds={
+            isWorkloadReportOpen
+              ? new Set(
+                  jobs
+                    .filter((j) => {
+                      if (j.status === 'Manca Materiale') return true;
+                      const st = getJobMRPStatus(j).state;
+                      return (
+                        st === 'RED' ||
+                        st === 'SUPPLIER_LATE' ||
+                        st === 'EXPEDITE_NEEDED' ||
+                        st === 'LATE'
+                      );
+                    })
+                    .map((j) => j.id)
+                )
+              : undefined
+          }
         />
 
         {/* =========================================================================
