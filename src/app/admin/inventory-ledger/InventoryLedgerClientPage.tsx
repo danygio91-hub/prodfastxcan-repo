@@ -74,6 +74,7 @@ import {
   FileSpreadsheet,
 } from 'lucide-react';
 import { useAuth } from '@/components/auth/AuthProvider';
+import { useMasterData } from '@/contexts/MasterDataProvider';
 import { useToast } from '@/hooks/use-toast';
 import { cn, formatDisplayStock } from '@/lib/utils';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
@@ -84,6 +85,18 @@ import {
   getAllowedInventoryInputUnits,
   normInventoryLot,
 } from '@/lib/inventory-ledger-logic';
+import {
+  buildDuplicateScanCountMap,
+  buildInventoryPairKey,
+  buildMaterialTypeOptionsWithCounts,
+  filterTab1ActiveLots,
+  filterTab2Records,
+  filterTab3UnscannedLots,
+  normalizeInventoryMaterialType,
+  type Tab1QuickFilter,
+  type Tab2QuickFilter,
+  type Tab3QuickFilter,
+} from '@/lib/inventory-register-filters';
 import {
   exportInventoryCampaignToExcel,
   exportInventorySnapshotToExcel,
@@ -178,7 +191,9 @@ export default function InventoryLedgerClientPage({
   initialData,
 }: InventoryLedgerClientPageProps) {
   const { user, operator } = useAuth();
+  const { globalSettings } = useMasterData();
   const { toast } = useToast();
+  const rawMaterialTypes = globalSettings?.rawMaterialTypes ?? null;
 
   const [data, setData] = useState<InventoryLedgerPageData>(initialData);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(
@@ -189,8 +204,16 @@ export default function InventoryLedgerClientPage({
     'all' | 'pre_existing' | 'post_opened'
   >('all');
 
+  const [activeTab, setActiveTab] = useState<'all_lots' | 'pending_approvals' | 'unscanned_lots'>(
+    'pending_approvals'
+  );
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<'pending' | 'approved' | 'all'>('pending');
+  const [materialTypeFilter, setMaterialTypeFilter] = useState<string>('ALL');
+  const [operatorFilter, setOperatorFilter] = useState<string>('ALL');
+  const [tab1QuickFilter, setTab1QuickFilter] = useState<Tab1QuickFilter>('all');
+  const [tab2QuickFilter, setTab2QuickFilter] = useState<Tab2QuickFilter>('all');
+  const [tab3QuickFilter, setTab3QuickFilter] = useState<Tab3QuickFilter>('all');
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [isMutating, setIsMutating] = useState(false);
 
@@ -317,34 +340,79 @@ export default function InventoryLedgerClientPage({
     return () => window.removeEventListener('app:refresh', handler);
   }, [refreshData]);
 
-  const normQuery = searchTerm.trim().toLowerCase();
+  const tab2StatusScopedRecords = useMemo(() => {
+    const list = sessionEvaluated.recordsForTab2;
+    return statusFilter === 'all'
+      ? list
+      : list.filter((rec) => rec.status === statusFilter);
+  }, [sessionEvaluated.recordsForTab2, statusFilter]);
+
+  const tab2DuplicateCounts = useMemo(
+    () => buildDuplicateScanCountMap(tab2StatusScopedRecords),
+    [tab2StatusScopedRecords]
+  );
+
+  const pendingDuplicateCounts = useMemo(
+    () =>
+      buildDuplicateScanCountMap(
+        sessionEvaluated.recordsForTab2.filter((rec) => rec.status === 'pending')
+      ),
+    [sessionEvaluated.recordsForTab2]
+  );
+
+  const tab2DuplicateRowsCount = useMemo(
+    () =>
+      tab2StatusScopedRecords.filter(
+        (rec) =>
+          (tab2DuplicateCounts.get(buildInventoryPairKey(rec.materialCode, rec.lotto)) ?? 0) > 1
+      ).length,
+    [tab2StatusScopedRecords, tab2DuplicateCounts]
+  );
+
+  const availableOperators = useMemo(() => {
+    const ops = new Set<string>();
+    for (const rec of sessionEvaluated.recordsForTab2) {
+      const name = String(rec.operatorName ?? '').trim();
+      if (name) ops.add(name);
+    }
+    return Array.from(ops).sort((a, b) => a.localeCompare(b, 'it'));
+  }, [sessionEvaluated.recordsForTab2]);
 
   // Filtered items for Tab 1: Tutti i Lotti Attivi (Stato Spunta per la sessione selezionata)
-  const filteredActiveLots = useMemo<LedgerLotCheckoffItem[]>(() => {
-    const list = sessionEvaluated.allActiveLots;
-    if (!normQuery) return list;
-    return list.filter(
-      (item) =>
-        String(item.materialCode ?? '').toLowerCase().includes(normQuery) ||
-        String(item.materialDescription ?? '').toLowerCase().includes(normQuery) ||
-        String(item.lotto ?? '').toLowerCase().includes(normQuery)
-    );
-  }, [sessionEvaluated.allActiveLots, normQuery]);
+  const filteredActiveLots = useMemo<LedgerLotCheckoffItem[]>(
+    () =>
+      filterTab1ActiveLots(sessionEvaluated.allActiveLots, {
+        searchTerm,
+        materialTypeFilter,
+        quickFilter: tab1QuickFilter,
+        rawMaterialTypes,
+      }),
+    [sessionEvaluated.allActiveLots, searchTerm, materialTypeFilter, tab1QuickFilter, rawMaterialTypes]
+  );
 
   // Filtered items for Tab 2: Rilevazioni Operatori della sessione selezionata (Confronto Delta)
-  const filteredRecords = useMemo(() => {
-    const list = sessionEvaluated.recordsForTab2;
-    return list.filter((rec) => {
-      if (statusFilter !== 'all' && rec.status !== statusFilter) return false;
-      if (!normQuery) return true;
-      return (
-        String(rec.materialCode ?? '').toLowerCase().includes(normQuery) ||
-        String(rec.materialDescription ?? '').toLowerCase().includes(normQuery) ||
-        String(rec.lotto ?? '').toLowerCase().includes(normQuery) ||
-        String(rec.operatorName ?? '').toLowerCase().includes(normQuery)
-      );
-    });
-  }, [sessionEvaluated.recordsForTab2, statusFilter, normQuery]);
+  const filteredRecords = useMemo(
+    () =>
+      filterTab2Records(sessionEvaluated.recordsForTab2, {
+        statusFilter,
+        searchTerm,
+        materialTypeFilter,
+        operatorFilter,
+        quickFilter: tab2QuickFilter,
+        duplicateCounts: tab2DuplicateCounts,
+        rawMaterialTypes,
+      }),
+    [
+      sessionEvaluated.recordsForTab2,
+      statusFilter,
+      searchTerm,
+      materialTypeFilter,
+      operatorFilter,
+      tab2QuickFilter,
+      tab2DuplicateCounts,
+      rawMaterialTypes,
+    ]
+  );
 
   const pendingRecordsInView = useMemo(
     () => filteredRecords.filter((r) => r.status === 'pending'),
@@ -352,21 +420,104 @@ export default function InventoryLedgerClientPage({
   );
 
   // Filtered items for Tab 3: Lotti Non Battuti (Caccia ai Fantasmi nella sessione selezionata)
-  const filteredUnscannedLots = useMemo<LedgerLotCheckoffItem[]>(() => {
-    let list = sessionEvaluated.unscannedLots;
-    if (ghostSubFilter === 'pre_existing') {
-      list = list.filter((item) => item.lotTemporalStatus === 'PRE_EXISTING');
-    } else if (ghostSubFilter === 'post_opened') {
-      list = list.filter((item) => item.lotTemporalStatus === 'POST_SESSION_OPENED');
+  const filteredUnscannedLots = useMemo<LedgerLotCheckoffItem[]>(
+    () =>
+      filterTab3UnscannedLots(sessionEvaluated.unscannedLots, {
+        ghostSubFilter,
+        searchTerm,
+        materialTypeFilter,
+        quickFilter: tab3QuickFilter,
+        rawMaterialTypes,
+      }),
+    [
+      sessionEvaluated.unscannedLots,
+      ghostSubFilter,
+      searchTerm,
+      materialTypeFilter,
+      tab3QuickFilter,
+      rawMaterialTypes,
+    ]
+  );
+
+  const materialTypeOptions = useMemo(() => {
+    const sourceItems =
+      activeTab === 'all_lots'
+        ? sessionEvaluated.allActiveLots
+        : activeTab === 'pending_approvals'
+          ? tab2StatusScopedRecords
+          : sessionEvaluated.unscannedLots;
+    return buildMaterialTypeOptionsWithCounts(sourceItems, rawMaterialTypes);
+  }, [
+    activeTab,
+    sessionEvaluated.allActiveLots,
+    tab2StatusScopedRecords,
+    sessionEvaluated.unscannedLots,
+    rawMaterialTypes,
+  ]);
+
+  const hasActiveFilters = Boolean(
+    searchTerm.trim() ||
+      materialTypeFilter !== 'ALL' ||
+      operatorFilter !== 'ALL' ||
+      tab1QuickFilter !== 'all' ||
+      tab2QuickFilter !== 'all' ||
+      tab3QuickFilter !== 'all'
+  );
+
+  const handleResetFilters = useCallback(() => {
+    setSearchTerm('');
+    setMaterialTypeFilter('ALL');
+    setOperatorFilter('ALL');
+    setTab1QuickFilter('all');
+    setTab2QuickFilter('all');
+    setTab3QuickFilter('all');
+  }, []);
+
+  const activeTabCounter = useMemo(() => {
+    if (activeTab === 'all_lots') {
+      return {
+        shown: filteredActiveLots.length,
+        total: sessionEvaluated.allActiveLots.length,
+      };
     }
-    if (!normQuery) return list;
-    return list.filter(
-      (item) =>
-        String(item.materialCode ?? '').toLowerCase().includes(normQuery) ||
-        String(item.materialDescription ?? '').toLowerCase().includes(normQuery) ||
-        String(item.lotto ?? '').toLowerCase().includes(normQuery)
-    );
-  }, [sessionEvaluated.unscannedLots, ghostSubFilter, normQuery]);
+    if (activeTab === 'pending_approvals') {
+      return {
+        shown: filteredRecords.length,
+        total: tab2StatusScopedRecords.length,
+      };
+    }
+    return {
+      shown: filteredUnscannedLots.length,
+      total: sessionEvaluated.unscannedLots.length,
+    };
+  }, [
+    activeTab,
+    filteredActiveLots.length,
+    sessionEvaluated.allActiveLots.length,
+    filteredRecords.length,
+    tab2StatusScopedRecords.length,
+    filteredUnscannedLots.length,
+    sessionEvaluated.unscannedLots.length,
+  ]);
+
+  const renderMaterialTypeBadge = useCallback(
+    (rawType?: string | null) => {
+      const info = normalizeInventoryMaterialType(rawType, rawMaterialTypes);
+      return (
+        <Badge
+          variant="outline"
+          title={info.label}
+          className={cn(
+            'text-[10px] font-bold px-1.5 py-0 h-5 shrink-0 border uppercase tracking-tight',
+            info.badgeClass
+          )}
+        >
+          {info.code}
+        </Badge>
+      );
+    },
+    [rawMaterialTypes]
+  );
 
   // Summary KPIs for the currently selected session
   const kpiStats = useMemo(() => {
@@ -952,15 +1103,6 @@ export default function InventoryLedgerClientPage({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <div className="relative w-64">
-            <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
-            <Input
-              placeholder="Filtra per codice, lotto, operatore..."
-              value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
-              className="pl-9"
-            />
-          </div>
           <Button
             variant="outline"
             onClick={() => refreshData(selectedSessionId)}
@@ -1308,18 +1450,247 @@ export default function InventoryLedgerClientPage({
           </div>
 
           {/* 3 Tab Principali */}
-          <Tabs defaultValue="pending_approvals" className="space-y-4">
+          <Tabs
+            value={activeTab}
+            onValueChange={(val) =>
+              setActiveTab(val as 'all_lots' | 'pending_approvals' | 'unscanned_lots')
+            }
+            className="space-y-4"
+          >
             <TabsList className="grid w-full grid-cols-1 md:grid-cols-3 h-auto gap-1 p-1">
               <TabsTrigger value="all_lots" className="py-2.5 font-semibold">
-                1. Tutti i Lotti Attivi ({filteredActiveLots.length})
+                {hasActiveFilters
+                  ? `1. Tutti i Lotti Attivi (${filteredActiveLots.length} / ${sessionEvaluated.allActiveLots.length})`
+                  : `1. Tutti i Lotti Attivi (${sessionEvaluated.allActiveLots.length})`}
               </TabsTrigger>
               <TabsTrigger value="pending_approvals" className="py-2.5 font-semibold">
-                2. Rilevazioni da Approvare ({kpiStats.pendingApprovals})
+                {hasActiveFilters
+                  ? `2. Rilevazioni da Approvare (${filteredRecords.length} / ${tab2StatusScopedRecords.length})`
+                  : `2. Rilevazioni da Approvare (${kpiStats.pendingApprovals})`}
               </TabsTrigger>
               <TabsTrigger value="unscanned_lots" className="py-2.5 font-semibold">
-                3. Lotti Non Battuti — Caccia ai Fantasmi ({filteredUnscannedLots.length})
+                {hasActiveFilters
+                  ? `3. Lotti Non Battuti — Caccia ai Fantasmi (${filteredUnscannedLots.length} / ${sessionEvaluated.unscannedLots.length})`
+                  : `3. Lotti Non Battuti — Caccia ai Fantasmi (${sessionEvaluated.unscannedLots.length})`}
               </TabsTrigger>
             </TabsList>
+
+            {/* TOOLBAR RICERCA CODICI POTENZIATA & FILTRI RAPIDI (FASE 149) */}
+            <Card className="border-border/80 bg-card/80 shadow-xs">
+              <CardContent className="p-3.5 space-y-3">
+                {/* Riga 1: Barra di ricerca ampia + Contatore + Reset */}
+                <div className="flex flex-col lg:flex-row lg:items-center gap-2.5">
+                  <div className="relative flex-1">
+                    <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
+                    <Input
+                      placeholder="Cerca codice materiale, lotto, descrizione o operatore (anche più codici separati da virgola)..."
+                      value={searchTerm}
+                      onChange={(e) => setSearchTerm(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Escape' && searchTerm) {
+                          e.preventDefault();
+                          setSearchTerm('');
+                        }
+                      }}
+                      className="pl-9 pr-9 h-10 text-sm"
+                    />
+                    {searchTerm && (
+                      <button
+                        type="button"
+                        onClick={() => setSearchTerm('')}
+                        aria-label="Pulisci ricerca"
+                        title="Pulisci ricerca (Esc)"
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded-sm text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
+                      >
+                        <X className="h-4 w-4" />
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="flex items-center justify-between lg:justify-end gap-2 shrink-0">
+                    <Badge
+                      variant="secondary"
+                      className="h-8 px-2.5 text-xs font-mono font-semibold"
+                    >
+                      Visualizzati {activeTabCounter.shown} di {activeTabCounter.total}
+                    </Badge>
+                    {hasActiveFilters && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={handleResetFilters}
+                        className="h-8 text-xs gap-1.5"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" />
+                        Reset filtri
+                      </Button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Riga 2: Filtro Tipologia + Chip Rapidi contestuali al Tab + Operatore (Tab 2) */}
+                <div className="flex flex-col gap-2">
+                  {/* Pill Tipologie Materiale */}
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground mr-1">
+                      Tipologia:
+                    </span>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={materialTypeFilter === 'ALL' ? 'default' : 'outline'}
+                      onClick={() => setMaterialTypeFilter('ALL')}
+                      className="h-7 px-2.5 text-xs"
+                    >
+                      Tutte ({activeTabCounter.total})
+                    </Button>
+                    {materialTypeOptions.map((opt) => {
+                      const isSelected = materialTypeFilter === opt.code;
+                      return (
+                        <Button
+                          key={opt.code}
+                          type="button"
+                          size="sm"
+                          variant={isSelected ? 'default' : 'outline'}
+                          title={opt.label}
+                          onClick={() =>
+                            setMaterialTypeFilter(isSelected ? 'ALL' : opt.code)
+                          }
+                          className={cn(
+                            'h-7 px-2.5 text-xs font-semibold gap-1.5',
+                            !isSelected && opt.badgeClass
+                          )}
+                        >
+                          <span>{opt.code}</span>
+                          <span className="opacity-75 font-mono text-[11px]">
+                            ({opt.count})
+                          </span>
+                        </Button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Chip Rapidi contestuali al Tab attivo */}
+                  <div className="flex items-center justify-between gap-2 flex-wrap pt-1 border-t border-border/50">
+                    {activeTab === 'pending_approvals' && (
+                      <>
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground mr-1">
+                            Filtri rapidi:
+                          </span>
+                          {(
+                            [
+                              { id: 'all', label: 'Tutti' },
+                              { id: 'shortage', label: 'Ammanco (-)' },
+                              { id: 'surplus', label: 'Integrazione (+)' },
+                              { id: 'aligned', label: 'Allineati (0)' },
+                              { id: 'new_lots', label: 'Nuovi Lotti' },
+                              {
+                                id: 'duplicates',
+                                label:
+                                  tab2DuplicateRowsCount > 0
+                                    ? `Doppie Battute (${tab2DuplicateRowsCount})`
+                                    : 'Doppie Battute',
+                              },
+                            ] as const
+                          ).map((chip) => (
+                            <Button
+                              key={chip.id}
+                              type="button"
+                              size="sm"
+                              variant={tab2QuickFilter === chip.id ? 'default' : 'outline'}
+                              onClick={() => setTab2QuickFilter(chip.id)}
+                              className={cn(
+                                'h-7 px-2.5 text-xs',
+                                chip.id === 'duplicates' &&
+                                  tab2DuplicateRowsCount > 0 &&
+                                  tab2QuickFilter !== 'duplicates' &&
+                                  'border-amber-500/60 bg-amber-500/10 text-amber-800 dark:text-amber-300 hover:bg-amber-500/20'
+                              )}
+                            >
+                              {chip.label}
+                            </Button>
+                          ))}
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          <Select
+                            value={operatorFilter}
+                            onValueChange={setOperatorFilter}
+                          >
+                            <SelectTrigger className="h-8 w-[190px] text-xs">
+                              <SelectValue placeholder="Tutti gli operatori" />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="ALL">Tutti gli operatori</SelectItem>
+                              {availableOperators.map((op) => (
+                                <SelectItem key={op} value={op}>
+                                  {op}
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        </div>
+                      </>
+                    )}
+
+                    {activeTab === 'all_lots' && (
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground mr-1">
+                          Filtri rapidi:
+                        </span>
+                        {(
+                          [
+                            { id: 'all', label: 'Tutti' },
+                            { id: 'scanned', label: 'Già Battuti' },
+                            { id: 'unscanned', label: 'Non Battuti' },
+                            { id: 'negative', label: 'Giacenza Negativa (< 0)' },
+                          ] as const
+                        ).map((chip) => (
+                          <Button
+                            key={chip.id}
+                            type="button"
+                            size="sm"
+                            variant={tab1QuickFilter === chip.id ? 'default' : 'outline'}
+                            onClick={() => setTab1QuickFilter(chip.id)}
+                            className="h-7 px-2.5 text-xs"
+                          >
+                            {chip.label}
+                          </Button>
+                        ))}
+                      </div>
+                    )}
+
+                    {activeTab === 'unscanned_lots' && (
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground mr-1">
+                          Filtri rapidi:
+                        </span>
+                        {(
+                          [
+                            { id: 'all', label: 'Tutti' },
+                            { id: 'positive', label: 'Giacenza > 0' },
+                            { id: 'negative', label: 'Giacenza Negativa (< 0)' },
+                          ] as const
+                        ).map((chip) => (
+                          <Button
+                            key={chip.id}
+                            type="button"
+                            size="sm"
+                            variant={tab3QuickFilter === chip.id ? 'default' : 'outline'}
+                            onClick={() => setTab3QuickFilter(chip.id)}
+                            className="h-7 px-2.5 text-xs"
+                          >
+                            {chip.label}
+                          </Button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </CardContent>
+            </Card>
 
             {/* TAB 1: TUTTI I LOTTI ATTIVI (STATO SPUNTA) */}
             <TabsContent value="all_lots">
@@ -1361,7 +1732,10 @@ export default function InventoryLedgerClientPage({
                             return (
                               <TableRow key={lotKey}>
                                 <TableCell className="font-bold font-mono">
-                                  {item.materialCode}
+                                  <div className="flex items-center gap-1.5">
+                                    {renderMaterialTypeBadge(item.materialType)}
+                                    <span>{item.materialCode}</span>
+                                  </div>
                                 </TableCell>
                                 <TableCell className="max-w-[200px] truncate text-xs text-muted-foreground">
                                   {item.materialDescription}
@@ -1621,7 +1995,29 @@ export default function InventoryLedgerClientPage({
                                   )}
                                 </TableCell>
                                 <TableCell>
-                                  <div className="font-bold font-mono">{rec.materialCode || 'N/D'}</div>
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    {renderMaterialTypeBadge(rec.materialType)}
+                                    <span className="font-bold font-mono">{rec.materialCode || 'N/D'}</span>
+                                    {(() => {
+                                      const pairKey = buildInventoryPairKey(rec.materialCode, rec.lotto);
+                                      const dupCount =
+                                        isPending
+                                          ? (pendingDuplicateCounts.get(pairKey) ?? 0)
+                                          : tab2QuickFilter === 'duplicates'
+                                            ? (tab2DuplicateCounts.get(pairKey) ?? 0)
+                                            : 0;
+                                      if (dupCount <= 1) return null;
+                                      return (
+                                        <Badge
+                                          variant="outline"
+                                          title={`Coppia ${rec.materialCode} + ${rec.lotto} presente ${dupCount} volte tra le rilevazioni`}
+                                          className="text-[10px] px-1.5 py-0 h-5 border-amber-500/60 bg-amber-500/15 text-amber-800 dark:text-amber-300 font-semibold"
+                                        >
+                                          {dupCount}x Doppia battuta
+                                        </Badge>
+                                      );
+                                    })()}
+                                  </div>
                                   <div className="text-xs text-muted-foreground truncate max-w-[180px]">
                                     {rec.materialDescription}
                                   </div>
@@ -1964,7 +2360,10 @@ export default function InventoryLedgerClientPage({
                                   />
                                 </TableCell>
                                 <TableCell className="font-bold font-mono">
-                                  {lot.materialCode}
+                                  <div className="flex items-center gap-1.5">
+                                    {renderMaterialTypeBadge(lot.materialType)}
+                                    <span>{lot.materialCode}</span>
+                                  </div>
                                 </TableCell>
                                 <TableCell className="max-w-[200px] truncate text-xs text-muted-foreground">
                                   {lot.materialDescription}
