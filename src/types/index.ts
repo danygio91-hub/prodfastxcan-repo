@@ -276,6 +276,7 @@ export interface RawMaterial {
   minStockLevel?: number;
   reorderLot?: number;
   leadTimeDays?: number;
+  lotNotes?: Record<string, string>; // FASE 153: Note operative/magazzino per lotto (chiave = lotto.trim().toUpperCase())
 }
 
 export interface BillOfMaterialsItem {
@@ -619,6 +620,8 @@ export interface InventoryRecord {
   // FASE 77: Inventory Counting Session Fields
   sessionId?: string | null;
   sessionName?: string | null;
+  // FASE 153: Nota opzionale operatore su segnalazioni magazzino
+  operatorNote?: string;
   // FASE 138: Lot Packaging / Tare Change Tracking & Revert Snapshot
   packagingChanged?: boolean;
   previousPackagingId?: string;

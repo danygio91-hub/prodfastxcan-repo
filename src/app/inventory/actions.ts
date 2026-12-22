@@ -32,6 +32,7 @@ import {
   type InventoryScanTargetResult,
 } from '@/lib/inventory-scan-utils';
 import { requireInventoryOperator } from '@/lib/server-auth';
+import { sanitizeLotNote } from '@/lib/lot-notes-utils';
 import {
   getCachedRawMaterialsLookupIndex,
   invalidateRawMaterialsLookupCache,
@@ -405,6 +406,7 @@ const inventoryBatchSchema = z.object({
     .min(0, 'La quantità inserita non può essere negativa.'),
   packagingId: z.string().optional(),
   inputUnit: z.enum(['n', 'mt', 'kg']),
+  operatorNote: z.string().optional(),
 });
 
 export async function registerInventoryBatch(
@@ -426,7 +428,8 @@ export async function registerInventoryBatch(
     return { success: false, message: firstError };
   }
 
-  const { materialId, lotto, inputQuantity, packagingId, inputUnit } = validatedFields.data;
+  const { materialId, lotto, inputQuantity, packagingId, inputUnit, operatorNote } = validatedFields.data;
+  const cleanOperatorNote = sanitizeLotNote(operatorNote);
   const operatorId = verifiedOp.id;
   const operatorName = verifiedOp.nome || (rawData.operatorName as string) || verifiedOp.email || 'Operatore';
 
@@ -565,6 +568,7 @@ export async function registerInventoryBatch(
       ...(hydratedMaterial.rapportoKgMt
         ? { rapportoKgMt: hydratedMaterial.rapportoKgMt }
         : {}),
+      ...(cleanOperatorNote ? { operatorNote: cleanOperatorNote } : {}),
     };
 
     await inventoryRef.add(newInventoryRecord);

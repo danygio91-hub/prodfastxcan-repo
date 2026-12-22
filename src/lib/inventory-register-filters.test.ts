@@ -203,6 +203,81 @@ describe('inventory-register-filters (FASE 149)', () => {
       const typeCounts = buildMaterialTypeOptionsWithCounts(lots);
       expect(typeCounts.map((t) => `${t.code}:${t.count}`)).toEqual(['BAR:1', 'BOB:1', 'TUB:1']);
     });
+
+    it('filtra per Con Note (with_notes) su Tab 1, Tab 2 e Tab 3 combinato con tipologia e ricerca (FASE 153)', () => {
+      const tab2WithNotes = [
+        { ...sampleRecords[0], operatorNote: 'attenzione spezzoni irregolari' },
+        { ...sampleRecords[1], operatorNote: '   ' },
+        { ...sampleRecords[2], operatorNote: 'spezzoni generici' },
+        { ...sampleRecords[3] },
+      ];
+
+      expect(
+        filterTab2Records(tab2WithNotes, {
+          statusFilter: 'pending',
+          searchTerm: '',
+          materialTypeFilter: 'ALL',
+          operatorFilter: 'ALL',
+          quickFilter: 'with_notes',
+        }).map((r) => r.id)
+      ).toEqual(['1', '3']);
+
+      expect(
+        filterTab2Records(tab2WithNotes, {
+          statusFilter: 'pending',
+          searchTerm: '100X020X42FT',
+          materialTypeFilter: 'BOB',
+          operatorFilter: 'ALL',
+          quickFilter: 'with_notes',
+        }).map((r) => r.id)
+      ).toEqual(['3']);
+
+      const lotsWithNotes = [
+        {
+          materialCode: 'A1',
+          materialType: 'BOB',
+          lotto: 'L1',
+          theoreticalUnits: 10,
+          scanStatus: 'SCANNED_APPROVED',
+          lotTemporalStatus: 'PRE_EXISTING',
+          lotNote: 'bobina parziale',
+        },
+        {
+          materialCode: 'B1',
+          materialType: 'BARRA',
+          lotto: 'L2',
+          theoreticalUnits: 5,
+          scanStatus: 'UNSCANNED',
+          lotTemporalStatus: 'PRE_EXISTING',
+        },
+        {
+          materialCode: 'C1',
+          materialType: 'BARRA',
+          lotto: 'L3',
+          theoreticalUnits: 8,
+          scanStatus: 'UNSCANNED',
+          lotTemporalStatus: 'PRE_EXISTING',
+          lotNote: 'spezzoni irregolari',
+        },
+      ];
+
+      expect(
+        filterTab1ActiveLots(lotsWithNotes, {
+          searchTerm: '',
+          materialTypeFilter: 'BAR',
+          quickFilter: 'with_notes',
+        }).map((l) => l.materialCode)
+      ).toEqual(['C1']);
+
+      expect(
+        filterTab3UnscannedLots(lotsWithNotes, {
+          ghostSubFilter: 'all',
+          searchTerm: 'C1',
+          materialTypeFilter: 'ALL',
+          quickFilter: 'with_notes',
+        }).map((l) => l.materialCode)
+      ).toEqual(['C1']);
+    });
   });
 });
 

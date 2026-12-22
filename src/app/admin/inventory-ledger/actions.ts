@@ -11,6 +11,11 @@ import { getGlobalSettings } from '@/lib/settings-actions';
 import { parseRobustDate } from '@/lib/utils';
 import { toFirestoreTimestampOrNull } from '@/lib/firestore-timestamp-server-utils';
 import {
+  applyLotNoteToMap,
+  mergeApprovalLotNote,
+  sanitizeLotNote,
+} from '@/lib/lot-notes-utils';
+import {
   applyPackagingUpdateToLotBatches,
   computeInventoryMetrics,
   computePositiveAdjustmentBatchPlan,
@@ -312,6 +317,9 @@ export async function getInventoryLedgerData(): Promise<InventoryLedgerPageData>
             }
             : {}),
           ...(anomalyReason ? { anomalyReason } : {}),
+          ...(sanitizeLotNote(rawRec.operatorNote)
+            ? { operatorNote: sanitizeLotNote(rawRec.operatorNote) }
+            : {}),
         };
 
         enrichedRecords.push(enriched);
@@ -581,6 +589,12 @@ export async function approveLedgerInventoryRecord(
         ? ` Imballo lotto aggiornato a "${recordTareName}".`
         : '';
 
+      // FASE 153: Propagazione opzionale di operatorNote in rawMaterials.lotNotes[normalizedLot]
+      const cleanOperatorNote = sanitizeLotNote(record.operatorNote);
+      const mergedLotNotesForApproval = cleanOperatorNote
+        ? mergeApprovalLotNote(rawMaterial.lotNotes, cleanLotto, cleanOperatorNote)
+        : null;
+
       // 3. WRITES BASED ON DELTA
       if (Math.abs(delta) <= 0.0001) {
         // Delta = 0: Lot is already aligned (apply lot packaging change if requested)
@@ -605,6 +619,10 @@ export async function approveLedgerInventoryRecord(
           withdrawals,
           globalSettings,
         });
+
+        if (mergedLotNotesForApproval) {
+          transaction.update(materialRef, { lotNotes: mergedLotNotesForApproval });
+        }
 
         transaction.update(recordRef, {
           status: 'approved',
@@ -693,6 +711,10 @@ export async function approveLedgerInventoryRecord(
           globalSettings,
         });
 
+        if (mergedLotNotesForApproval) {
+          transaction.update(materialRef, { lotNotes: mergedLotNotesForApproval });
+        }
+
         transaction.update(recordRef, {
           status: 'approved',
           approvedBy: adminUid,
@@ -771,6 +793,10 @@ export async function approveLedgerInventoryRecord(
           withdrawals: updatedWithdrawals,
           globalSettings,
         });
+
+        if (mergedLotNotesForApproval) {
+          transaction.update(materialRef, { lotNotes: mergedLotNotesForApproval });
+        }
 
         transaction.update(recordRef, {
           status: 'approved',
@@ -1368,6 +1394,7 @@ export async function updatePendingLedgerInventoryRecord(
     inputQuantity: number;
     packagingId?: string | null;
     newMaterialFactor?: number | null;
+    operatorNote?: string | null;
   },
   adminUid: string
 ): Promise<{ success: boolean; message: string }> {
@@ -1572,6 +1599,13 @@ export async function updatePendingLedgerInventoryRecord(
         ...(hydrated.rapportoKgMt
           ? { rapportoKgMt: hydrated.rapportoKgMt }
           : { rapportoKgMt: admin.firestore.FieldValue.delete() }),
+        ...(params.operatorNote !== undefined
+          ? {
+            operatorNote: sanitizeLotNote(params.operatorNote)
+              ? sanitizeLotNote(params.operatorNote)
+              : admin.firestore.FieldValue.delete(),
+          }
+          : {}),
       });
 
       finalMessage = didUpdateMaterialFactor
@@ -1592,6 +1626,94 @@ export async function updatePendingLedgerInventoryRecord(
     return {
       success: false,
       message: error instanceof Error ? error.message : 'Errore durante la modifica della riga.',
+    };
+  }
+}
+
+/**
+ * FASE 153: Aggiornamento mirato della nota testuale di segnalazione da parte dell'admin
+ * senza toccare giacenze, batches, MRP o materialWithdrawals:
+ * - su rilevazione `pending`: aggiorna solo `inventoryRecords/{id}.operatorNote`;
+ * - su rilevazione `approved`: aggiorna sia `inventoryRecords/{id}.operatorNote` sia `rawMaterials/{materialId}.lotNotes[key]`;
+ * - su lotto (Tab 1 / Tab 3): aggiorna solo `rawMaterials/{materialId}.lotNotes[key]`.
+ */
+export async function updateInventoryNoteAction(
+  params: {
+    target: 'record' | 'lot';
+    recordId?: string;
+    materialId: string;
+    lotto: string;
+    note: string;
+  },
+  adminUid: string
+): Promise<{ success: boolean; message: string; savedNote: string }> {
+  try {
+    await ensureAdmin(adminUid);
+
+    const cleanNote = sanitizeLotNote(params.note);
+    const cleanMaterialId = String(params.materialId || '').trim();
+    const cleanLotto = String(params.lotto || '').trim() || 'SENZA_LOTTO';
+
+    if (params.target === 'record') {
+      const recordId = String(params.recordId || '').trim();
+      if (!recordId) {
+        return { success: false, message: 'ID rilevazione mancante.', savedNote: cleanNote };
+      }
+
+      await adminDb.runTransaction(async (transaction) => {
+        const recordRef = adminDb.collection('inventoryRecords').doc(recordId);
+        const recordSnap = await transaction.get(recordRef);
+        if (!recordSnap.exists) {
+          throw new Error('Rilevazione inventario non trovata.');
+        }
+
+        const record = recordSnap.data() as InventoryRecord;
+        const targetMatId = String(record.materialId || cleanMaterialId).trim();
+        const targetLotto = String(record.lotto || cleanLotto).trim() || 'SENZA_LOTTO';
+
+        if (record.status === 'approved' && targetMatId) {
+          const materialRef = adminDb.collection('rawMaterials').doc(targetMatId);
+          const materialSnap = await transaction.get(materialRef);
+          if (materialSnap.exists) {
+            const rawMaterial = materialSnap.data() as RawMaterial;
+            const nextLotNotes = applyLotNoteToMap(rawMaterial.lotNotes, targetLotto, cleanNote);
+            transaction.update(materialRef, { lotNotes: nextLotNotes });
+          }
+        }
+
+        transaction.update(recordRef, {
+          operatorNote: cleanNote ? cleanNote : admin.firestore.FieldValue.delete(),
+        });
+      });
+    } else {
+      if (!cleanMaterialId) {
+        return { success: false, message: 'ID materiale mancante.', savedNote: cleanNote };
+      }
+
+      await adminDb.runTransaction(async (transaction) => {
+        const materialRef = adminDb.collection('rawMaterials').doc(cleanMaterialId);
+        const materialSnap = await transaction.get(materialRef);
+        if (!materialSnap.exists) {
+          throw new Error('Materia prima non trovata.');
+        }
+        const rawMaterial = materialSnap.data() as RawMaterial;
+        const nextLotNotes = applyLotNoteToMap(rawMaterial.lotNotes, cleanLotto, cleanNote);
+        transaction.update(materialRef, { lotNotes: nextLotNotes });
+      });
+    }
+
+    revalidatePath('/admin/inventory-ledger');
+    revalidatePath('/admin/batch-management');
+    return {
+      success: true,
+      message: cleanNote ? 'Nota salvata correttamente.' : 'Nota rimossa correttamente.',
+      savedNote: cleanNote,
+    };
+  } catch (error) {
+    return {
+      success: false,
+      message: error instanceof Error ? error.message : 'Errore durante il salvataggio della nota.',
+      savedNote: sanitizeLotNote(params.note),
     };
   }
 }

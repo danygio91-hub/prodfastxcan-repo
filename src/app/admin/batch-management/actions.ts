@@ -3,6 +3,7 @@
 
 import { adminDb } from '@/lib/firebase-admin';
 import * as admin from 'firebase-admin';
+import { revalidatePath } from 'next/cache';
 import type { InventoryRecord, RawMaterial, RawMaterialBatch, MaterialWithdrawal } from '@/types';
 import { hydrateMaterialWithWithdrawals, stripDerivedBatchFields } from '@/lib/stock-logic';
 import { ensureAdmin, requireAuthenticatedOperator } from '@/lib/server-auth';
@@ -11,6 +12,7 @@ import { resolveWithdrawalBaseUnits } from '@/lib/material-history-utils';
 import { normBatchLot } from '@/lib/batch-mutation-guards';
 import { shouldIncludeInventoryFallbackMaterial } from '@/lib/batch-search-utils';
 import { findMaterialTypeConfig, type GlobalSettings } from '@/lib/settings-types';
+import { applyLotNoteToMap, getLotNoteFromMap, sanitizeLotNote } from '@/lib/lot-notes-utils';
 
 export type EnrichedBatch = RawMaterialBatch & {
     materialId: string;
@@ -23,6 +25,7 @@ export type LotInfo = {
     available: number;
     batches: EnrichedBatch[]; // The individual loads for this lot
     firstLoadDate: string;
+    lotNote?: string;
 };
 
 export type GroupedBatches = {
@@ -247,6 +250,7 @@ export async function getAllGroupedBatches(
             const available = Number((initialLoadForLot - totalWithdrawn).toFixed(3));
             
             const firstLoadDate = batchesInLot.sort((a,b) => new Date(a.date).getTime() - new Date(b.date).getTime())[0]?.date;
+            const lotNote = getLotNoteFromMap(rawMaterial.lotNotes, displayLotto);
 
             return {
                 lotto: displayLotto,
@@ -254,7 +258,8 @@ export async function getAllGroupedBatches(
                 totalWithdrawn: Number(totalWithdrawn.toFixed(3)),
                 available,
                 batches: batchesInLot,
-                firstLoadDate
+                firstLoadDate,
+                ...(lotNote ? { lotNote } : {}),
             };
         });
         
@@ -275,6 +280,52 @@ export async function getAllGroupedBatches(
     allGroupedBatches.sort((a, b) => a.materialCode.localeCompare(b.materialCode));
 
     return JSON.parse(JSON.stringify(allGroupedBatches));
+}
+
+/**
+ * FASE 153: Aggiorna esclusivamente `rawMaterials/{materialId}.lotNotes[normalizedLot]`
+ * senza toccare batches, stock o currentStockUnits.
+ */
+export async function updateRawMaterialLotNote(params: {
+    materialId: string;
+    lotto: string;
+    note: string;
+}): Promise<{ success: boolean; message: string; savedNote: string }> {
+    await ensureAdmin();
+    const materialId = String(params.materialId || '').trim();
+    const lotto = String(params.lotto || '').trim() || 'SENZA_LOTTO';
+    const cleanNote = sanitizeLotNote(params.note);
+
+    if (!materialId) {
+        return { success: false, message: 'ID materiale mancante.', savedNote: cleanNote };
+    }
+
+    try {
+        const materialRef = adminDb.collection('rawMaterials').doc(materialId);
+        await adminDb.runTransaction(async (transaction) => {
+            const snap = await transaction.get(materialRef);
+            if (!snap.exists) {
+                throw new Error('Materia prima non trovata.');
+            }
+            const rawMaterial = snap.data() as RawMaterial;
+            const nextLotNotes = applyLotNoteToMap(rawMaterial.lotNotes, lotto, cleanNote);
+            transaction.update(materialRef, { lotNotes: nextLotNotes });
+        });
+
+        revalidatePath('/admin/batch-management');
+        revalidatePath('/admin/inventory-ledger');
+        return {
+            success: true,
+            message: cleanNote ? 'Nota lotto salvata.' : 'Nota lotto rimossa.',
+            savedNote: cleanNote,
+        };
+    } catch (error) {
+        return {
+            success: false,
+            message: error instanceof Error ? error.message : 'Errore durante il salvataggio della nota.',
+            savedNote: cleanNote,
+        };
+    }
 }
 
 

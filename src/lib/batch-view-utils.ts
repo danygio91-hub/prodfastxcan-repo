@@ -1,4 +1,4 @@
-export type LotStatusFilter = 'ALL' | 'ACTIVE' | 'EXHAUSTED' | 'ANOMALOUS';
+export type LotStatusFilter = 'ALL' | 'ACTIVE' | 'EXHAUSTED' | 'ANOMALOUS' | 'WITH_NOTES';
 
 export type LotViewStatus = 'ACTIVE' | 'EXHAUSTED' | 'ANOMALOUS';
 
@@ -7,6 +7,7 @@ export interface LotStatusShape {
   totalLoaded: number;
   totalWithdrawn: number;
   batches?: Array<{ isExhausted?: boolean }>;
+  lotNote?: string | null;
 }
 
 const EPS = 0.001;
@@ -33,6 +34,9 @@ export function filterLotsByStatus<T extends LotStatusShape>(
 ): T[] {
   const safeLots = Array.isArray(lots) ? [...lots] : [];
   if (filter === 'ALL') return safeLots;
+  if (filter === 'WITH_NOTES') {
+    return safeLots.filter((lot) => Boolean(String(lot.lotNote ?? '').trim()));
+  }
   return safeLots.filter((lot) => classifyLotViewStatus(lot) === filter);
 }
 

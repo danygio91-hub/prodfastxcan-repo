@@ -23,6 +23,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { Textarea } from '@/components/ui/textarea';
 import { Checkbox } from '@/components/ui/checkbox';
 import {
   Select,
@@ -72,6 +73,7 @@ import {
   Archive,
   PauseCircle,
   FileSpreadsheet,
+  StickyNote,
 } from 'lucide-react';
 import { useAuth } from '@/components/auth/AuthProvider';
 import { useMasterData } from '@/contexts/MasterDataProvider';
@@ -129,6 +131,7 @@ import {
   rejectMultipleLedgerInventoryRecords,
   reopenInventoryCounting,
   revertLedgerInventoryRecord,
+  updateInventoryNoteAction,
   updatePendingLedgerInventoryRecord,
   writeOffUnscannedLots,
   type EnrichedLedgerInventoryRecord,
@@ -245,7 +248,21 @@ export default function InventoryLedgerClientPage({
   const [editInputQuantity, setEditInputQuantity] = useState('');
   const [editPackagingId, setEditPackagingId] = useState('none');
   const [editMaterialFactor, setEditMaterialFactor] = useState('');
+  const [editOperatorNote, setEditOperatorNote] = useState('');
   const [showAllEditPackaging, setShowAllEditPackaging] = useState(false);
+
+  // Dialog stato lettura/modifica/eliminazione nota (FASE 153)
+  const [noteDialogTarget, setNoteDialogTarget] = useState<{
+    target: 'record' | 'lot';
+    recordId?: string;
+    recordStatus?: string;
+    materialId: string;
+    materialCode: string;
+    lotto: string;
+    currentNote: string;
+  } | null>(null);
+  const [noteDraft, setNoteDraft] = useState('');
+  const [isSavingNote, setIsSavingNote] = useState(false);
 
   // Confirmation modal for write-off of unscanned lots
   const [lotsPendingWriteOff, setLotsPendingWriteOff] = useState<
@@ -367,6 +384,21 @@ export default function InventoryLedgerClientPage({
           (tab2DuplicateCounts.get(buildInventoryPairKey(rec.materialCode, rec.lotto)) ?? 0) > 1
       ).length,
     [tab2StatusScopedRecords, tab2DuplicateCounts]
+  );
+
+  const tab1NotesCount = useMemo(
+    () => sessionEvaluated.allActiveLots.filter((l) => Boolean(String(l.lotNote ?? '').trim())).length,
+    [sessionEvaluated.allActiveLots]
+  );
+
+  const tab2NotesCount = useMemo(
+    () => tab2StatusScopedRecords.filter((rec) => Boolean(String(rec.operatorNote ?? '').trim())).length,
+    [tab2StatusScopedRecords]
+  );
+
+  const tab3NotesCount = useMemo(
+    () => sessionEvaluated.unscannedLots.filter((l) => Boolean(String(l.lotNote ?? '').trim())).length,
+    [sessionEvaluated.unscannedLots]
   );
 
   const availableOperators = useMemo(() => {
@@ -862,7 +894,54 @@ export default function InventoryLedgerClientPage({
           ? rec.liveConversionFactor || rec.conversionFactor || 0
           : 0;
     setEditMaterialFactor(existingFactor > 0 ? String(existingFactor) : '');
+    setEditOperatorNote(rec.operatorNote || '');
     setShowAllEditPackaging(false);
+  };
+
+  const openNoteDialog = (payload: {
+    target: 'record' | 'lot';
+    recordId?: string;
+    recordStatus?: string;
+    materialId: string;
+    materialCode: string;
+    lotto: string;
+    currentNote?: string | null;
+  }) => {
+    const clean = String(payload.currentNote ?? '').trim();
+    setNoteDialogTarget({
+      ...payload,
+      currentNote: clean,
+    });
+    setNoteDraft(clean);
+  };
+
+  const handleSaveNoteDialog = async (overrideText?: string) => {
+    if (!adminUid || !noteDialogTarget) return;
+    const textToSave = overrideText !== undefined ? overrideText : noteDraft;
+    setIsSavingNote(true);
+    try {
+      const res = await updateInventoryNoteAction(
+        {
+          target: noteDialogTarget.target,
+          recordId: noteDialogTarget.recordId,
+          materialId: noteDialogTarget.materialId,
+          lotto: noteDialogTarget.lotto,
+          note: textToSave,
+        },
+        adminUid
+      );
+      toast({
+        title: res.success ? 'Nota Aggiornata' : 'Errore Salvataggio Nota',
+        description: res.message,
+        variant: res.success ? 'default' : 'destructive',
+      });
+      if (res.success) {
+        setNoteDialogTarget(null);
+        await refreshData(selectedSessionId);
+      }
+    } finally {
+      setIsSavingNote(false);
+    }
   };
 
   const allPackagingItems = useMemo<Packaging[]>(
@@ -1013,6 +1092,7 @@ export default function InventoryLedgerClientPage({
               parsedFactor > 0
               ? parsedFactor
               : null,
+          operatorNote: editOperatorNote,
         },
         adminUid
       );
@@ -1593,6 +1673,13 @@ export default function InventoryLedgerClientPage({
                                     ? `Doppie Battute (${tab2DuplicateRowsCount})`
                                     : 'Doppie Battute',
                               },
+                              {
+                                id: 'with_notes',
+                                label:
+                                  tab2NotesCount > 0
+                                    ? `Con Note (${tab2NotesCount})`
+                                    : 'Con Note',
+                              },
                             ] as const
                           ).map((chip) => (
                             <Button
@@ -1606,7 +1693,11 @@ export default function InventoryLedgerClientPage({
                                 chip.id === 'duplicates' &&
                                   tab2DuplicateRowsCount > 0 &&
                                   tab2QuickFilter !== 'duplicates' &&
-                                  'border-amber-500/60 bg-amber-500/10 text-amber-800 dark:text-amber-300 hover:bg-amber-500/20'
+                                  'border-amber-500/60 bg-amber-500/10 text-amber-800 dark:text-amber-300 hover:bg-amber-500/20',
+                                chip.id === 'with_notes' &&
+                                  tab2NotesCount > 0 &&
+                                  tab2QuickFilter !== 'with_notes' &&
+                                  'border-orange-400/75 bg-orange-500/10 text-orange-800 dark:text-orange-300 hover:bg-orange-500/20'
                               )}
                             >
                               {chip.label}
@@ -1646,6 +1737,13 @@ export default function InventoryLedgerClientPage({
                             { id: 'scanned', label: 'Già Battuti' },
                             { id: 'unscanned', label: 'Non Battuti' },
                             { id: 'negative', label: 'Giacenza Negativa (< 0)' },
+                            {
+                              id: 'with_notes',
+                              label:
+                                tab1NotesCount > 0
+                                  ? `Con Note (${tab1NotesCount})`
+                                  : 'Con Note',
+                            },
                           ] as const
                         ).map((chip) => (
                           <Button
@@ -1654,7 +1752,13 @@ export default function InventoryLedgerClientPage({
                             size="sm"
                             variant={tab1QuickFilter === chip.id ? 'default' : 'outline'}
                             onClick={() => setTab1QuickFilter(chip.id)}
-                            className="h-7 px-2.5 text-xs"
+                            className={cn(
+                              'h-7 px-2.5 text-xs',
+                              chip.id === 'with_notes' &&
+                                tab1NotesCount > 0 &&
+                                tab1QuickFilter !== 'with_notes' &&
+                                'border-orange-400/75 bg-orange-500/10 text-orange-800 dark:text-orange-300 hover:bg-orange-500/20'
+                            )}
                           >
                             {chip.label}
                           </Button>
@@ -1672,6 +1776,13 @@ export default function InventoryLedgerClientPage({
                             { id: 'all', label: 'Tutti' },
                             { id: 'positive', label: 'Giacenza > 0' },
                             { id: 'negative', label: 'Giacenza Negativa (< 0)' },
+                            {
+                              id: 'with_notes',
+                              label:
+                                tab3NotesCount > 0
+                                  ? `Con Note (${tab3NotesCount})`
+                                  : 'Con Note',
+                            },
                           ] as const
                         ).map((chip) => (
                           <Button
@@ -1680,7 +1791,13 @@ export default function InventoryLedgerClientPage({
                             size="sm"
                             variant={tab3QuickFilter === chip.id ? 'default' : 'outline'}
                             onClick={() => setTab3QuickFilter(chip.id)}
-                            className="h-7 px-2.5 text-xs"
+                            className={cn(
+                              'h-7 px-2.5 text-xs',
+                              chip.id === 'with_notes' &&
+                                tab3NotesCount > 0 &&
+                                tab3QuickFilter !== 'with_notes' &&
+                                'border-orange-400/75 bg-orange-500/10 text-orange-800 dark:text-orange-300 hover:bg-orange-500/20'
+                            )}
                           >
                             {chip.label}
                           </Button>
@@ -1729,8 +1846,15 @@ export default function InventoryLedgerClientPage({
                         ) : (
                           filteredActiveLots.map((item) => {
                             const lotKey = `${item.materialId}::${item.normLotto}`;
+                            const hasLotNote = Boolean(String(item.lotNote ?? '').trim());
                             return (
-                              <TableRow key={lotKey}>
+                              <TableRow
+                                key={lotKey}
+                                className={cn(
+                                  hasLotNote &&
+                                    'border-l-4 border-l-orange-400 bg-orange-500/[0.06] ring-1 ring-inset ring-orange-400/45'
+                                )}
+                              >
                                 <TableCell className="font-bold font-mono">
                                   <div className="flex items-center gap-1.5">
                                     {renderMaterialTypeBadge(item.materialType)}
@@ -1741,7 +1865,45 @@ export default function InventoryLedgerClientPage({
                                   {item.materialDescription}
                                 </TableCell>
                                 <TableCell className="font-mono font-semibold">
-                                  {item.lotto}
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span>{item.lotto}</span>
+                                    {hasLotNote ? (
+                                      <button
+                                        type="button"
+                                        title={item.lotNote}
+                                        onClick={() =>
+                                          openNoteDialog({
+                                            target: 'lot',
+                                            materialId: item.materialId,
+                                            materialCode: item.materialCode,
+                                            lotto: item.lotto,
+                                            currentNote: item.lotNote,
+                                          })
+                                        }
+                                        className="inline-flex items-center gap-1 max-w-[170px] rounded-full border border-orange-400/80 bg-orange-500/15 px-2 py-0.5 text-[10px] font-sans font-semibold text-orange-800 dark:text-orange-200 hover:bg-orange-500/25 transition-colors"
+                                      >
+                                        <StickyNote className="h-3 w-3 shrink-0" />
+                                        <span className="truncate">{item.lotNote}</span>
+                                      </button>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        title="Aggiungi nota sul lotto"
+                                        onClick={() =>
+                                          openNoteDialog({
+                                            target: 'lot',
+                                            materialId: item.materialId,
+                                            materialCode: item.materialCode,
+                                            lotto: item.lotto,
+                                            currentNote: '',
+                                          })
+                                        }
+                                        className="inline-flex items-center justify-center rounded p-0.5 text-muted-foreground/50 hover:text-orange-600 hover:bg-orange-500/10 transition-colors"
+                                      >
+                                        <StickyNote className="h-3.5 w-3.5" />
+                                      </button>
+                                    )}
+                                  </div>
                                 </TableCell>
                                 <TableCell className="text-xs">
                                   <div className="flex items-center gap-1.5 font-mono">
@@ -1967,9 +2129,17 @@ export default function InventoryLedgerClientPage({
                                     : 'bg-red-500/5';
 
                             const factorLabel = rec.uom === 'mt' ? 'kg/mt' : 'kg/pz';
+                            const hasOperatorNote = Boolean(String(rec.operatorNote ?? '').trim());
 
                             return (
-                              <TableRow key={rec.id} className={rowHighlight}>
+                              <TableRow
+                                key={rec.id}
+                                className={cn(
+                                  rowHighlight,
+                                  hasOperatorNote &&
+                                    'border-l-4 border-l-orange-400 bg-orange-500/[0.07] ring-1 ring-inset ring-orange-400/50'
+                                )}
+                              >
                                 <TableCell>
                                   <Checkbox
                                     disabled={!isPending || isReadOnlySelected}
@@ -2023,7 +2193,51 @@ export default function InventoryLedgerClientPage({
                                   </div>
                                 </TableCell>
                                 <TableCell>
-                                  <div className="font-mono font-bold">{rec.lotto || 'SENZA_LOTTO'}</div>
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span className="font-mono font-bold">{rec.lotto || 'SENZA_LOTTO'}</span>
+                                    {hasOperatorNote ? (
+                                      <button
+                                        type="button"
+                                        title={rec.operatorNote}
+                                        onClick={() =>
+                                          openNoteDialog({
+                                            target: 'record',
+                                            recordId: rec.id,
+                                            recordStatus: rec.status,
+                                            materialId: rec.materialId,
+                                            materialCode: rec.materialCode || 'N/D',
+                                            lotto: rec.lotto || 'SENZA_LOTTO',
+                                            currentNote: rec.operatorNote,
+                                          })
+                                        }
+                                        className="inline-flex items-center gap-1 max-w-[180px] rounded-full border border-orange-400/80 bg-orange-500/15 px-2 py-0.5 text-[10px] font-sans font-semibold text-orange-800 dark:text-orange-200 hover:bg-orange-500/25 transition-colors"
+                                      >
+                                        <StickyNote className="h-3 w-3 shrink-0" />
+                                        <span className="truncate">{rec.operatorNote}</span>
+                                      </button>
+                                    ) : (
+                                      !isReadOnlySelected && (
+                                        <button
+                                          type="button"
+                                          title="Aggiungi nota segnalazione"
+                                          onClick={() =>
+                                            openNoteDialog({
+                                              target: 'record',
+                                              recordId: rec.id,
+                                              recordStatus: rec.status,
+                                              materialId: rec.materialId,
+                                              materialCode: rec.materialCode || 'N/D',
+                                              lotto: rec.lotto || 'SENZA_LOTTO',
+                                              currentNote: '',
+                                            })
+                                          }
+                                          className="inline-flex items-center justify-center rounded p-0.5 text-muted-foreground/50 hover:text-orange-600 hover:bg-orange-500/10 transition-colors"
+                                        >
+                                          <StickyNote className="h-3.5 w-3.5" />
+                                        </button>
+                                      )
+                                    )}
+                                  </div>
                                   <div className="text-[11px] text-muted-foreground flex items-center gap-1">
                                     <Calendar className="h-3 w-3" />
                                     Carico: {formatLotLoadDateShort(rec.lotLoadDate, rec.lotLoadYear)}
@@ -2344,8 +2558,15 @@ export default function InventoryLedgerClientPage({
                               data?.lastInventoryByLot?.[
                               buildMaterialLotKey(lot.materialCode, lot.lotto)
                               ] || null;
+                            const hasLotNote = Boolean(String(lot.lotNote ?? '').trim());
                             return (
-                              <TableRow key={key}>
+                              <TableRow
+                                key={key}
+                                className={cn(
+                                  hasLotNote &&
+                                    'border-l-4 border-l-orange-400 bg-orange-500/[0.06] ring-1 ring-inset ring-orange-400/45'
+                                )}
+                              >
                                 <TableCell>
                                   <Checkbox
                                     disabled={isReadOnlySelected}
@@ -2369,7 +2590,45 @@ export default function InventoryLedgerClientPage({
                                   {lot.materialDescription}
                                 </TableCell>
                                 <TableCell className="font-mono font-bold text-red-600 dark:text-red-400">
-                                  {lot.lotto}
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span>{lot.lotto}</span>
+                                    {hasLotNote ? (
+                                      <button
+                                        type="button"
+                                        title={lot.lotNote}
+                                        onClick={() =>
+                                          openNoteDialog({
+                                            target: 'lot',
+                                            materialId: lot.materialId,
+                                            materialCode: lot.materialCode,
+                                            lotto: lot.lotto,
+                                            currentNote: lot.lotNote,
+                                          })
+                                        }
+                                        className="inline-flex items-center gap-1 max-w-[170px] rounded-full border border-orange-400/80 bg-orange-500/15 px-2 py-0.5 text-[10px] font-sans font-semibold text-orange-800 dark:text-orange-200 hover:bg-orange-500/25 transition-colors"
+                                      >
+                                        <StickyNote className="h-3 w-3 shrink-0" />
+                                        <span className="truncate">{lot.lotNote}</span>
+                                      </button>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        title="Aggiungi nota sul lotto"
+                                        onClick={() =>
+                                          openNoteDialog({
+                                            target: 'lot',
+                                            materialId: lot.materialId,
+                                            materialCode: lot.materialCode,
+                                            lotto: lot.lotto,
+                                            currentNote: '',
+                                          })
+                                        }
+                                        className="inline-flex items-center justify-center rounded p-0.5 text-muted-foreground/50 hover:text-orange-600 hover:bg-orange-500/10 transition-colors"
+                                      >
+                                        <StickyNote className="h-3.5 w-3.5" />
+                                      </button>
+                                    )}
+                                  </div>
                                 </TableCell>
                                 <TableCell className="text-xs font-mono">
                                   <div className="flex items-center gap-1.5">
@@ -2871,6 +3130,29 @@ export default function InventoryLedgerClientPage({
                   </div>
                 )}
 
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <Label htmlFor="edit-pending-operator-note" className="flex items-center gap-1.5">
+                    <StickyNote className="h-3.5 w-3.5 text-orange-500" />
+                    Note segnalazione (opzionale)
+                  </Label>
+                  {editOperatorNote.length > 0 && (
+                    <span className="text-[11px] text-muted-foreground font-mono">
+                      {editOperatorNote.length}/500
+                    </span>
+                  )}
+                </div>
+                <Textarea
+                  id="edit-pending-operator-note"
+                  rows={2}
+                  maxLength={500}
+                  value={editOperatorNote}
+                  onChange={(e) => setEditOperatorNote(e.target.value)}
+                  placeholder="Es. attenzione spezzoni irregolari, spezzoni generici..."
+                  className="min-h-[56px] resize-none text-sm"
+                />
+              </div>
+
               {editPreviewMetrics?.hasNegativeNetWarning && (
                 <Alert variant="destructive">
                   <AlertTriangle className="h-4 w-4" />
@@ -2948,6 +3230,94 @@ export default function InventoryLedgerClientPage({
               {isMutating && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
               Salva Modifiche (Resta in Attesa)
             </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Dialog lettura / modifica / eliminazione nota segnalazione (FASE 153) */}
+      <Dialog
+        open={Boolean(noteDialogTarget)}
+        onOpenChange={(open) => {
+          if (!open && !isSavingNote) setNoteDialogTarget(null);
+        }}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <StickyNote className="h-5 w-5 text-orange-500" />
+              Nota Segnalazione Lotto
+            </DialogTitle>
+            <DialogDescription>
+              {noteDialogTarget && (
+                <>
+                  <span className="font-mono font-bold text-foreground">
+                    {noteDialogTarget.materialCode}
+                  </span>{' '}
+                  · Lotto{' '}
+                  <span className="font-mono font-bold text-foreground">
+                    {noteDialogTarget.lotto}
+                  </span>
+                  {noteDialogTarget.target === 'record' && noteDialogTarget.recordStatus === 'approved'
+                    ? ' (aggiorna sia la rilevazione approvata sia l’anagrafica del lotto)'
+                    : noteDialogTarget.target === 'record'
+                      ? ' (aggiorna la nota sulla rilevazione in attesa)'
+                      : ' (aggiorna la nota in anagrafica lotto)'}
+                </>
+              )}
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="space-y-2 py-2">
+            <div className="flex items-center justify-between">
+              <Label htmlFor="ledger-lot-note-textarea">Testo nota</Label>
+              <span className="text-[11px] text-muted-foreground font-mono">
+                {noteDraft.length}/500
+              </span>
+            </div>
+            <Textarea
+              id="ledger-lot-note-textarea"
+              rows={4}
+              maxLength={500}
+              value={noteDraft}
+              onChange={(e) => setNoteDraft(e.target.value)}
+              placeholder="Es. attenzione spezzoni irregolari, spezzoni generici..."
+            />
+          </div>
+
+          <DialogFooter className="flex items-center justify-between sm:justify-between gap-2">
+            {noteDialogTarget?.currentNote ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="text-destructive border-destructive/40 hover:bg-destructive/10"
+                disabled={isSavingNote}
+                onClick={() => void handleSaveNoteDialog('')}
+              >
+                <Trash2 className="mr-1.5 h-3.5 w-3.5" />
+                Elimina Nota
+              </Button>
+            ) : (
+              <span />
+            )}
+            <div className="flex items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setNoteDialogTarget(null)}
+                disabled={isSavingNote}
+              >
+                Annulla
+              </Button>
+              <Button
+                type="button"
+                disabled={isSavingNote}
+                onClick={() => void handleSaveNoteDialog()}
+              >
+                {isSavingNote && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+                Salva Nota
+              </Button>
+            </div>
           </DialogFooter>
         </DialogContent>
       </Dialog>

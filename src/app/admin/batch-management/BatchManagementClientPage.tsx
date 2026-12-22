@@ -23,6 +23,8 @@ import { Card, CardHeader, CardTitle, CardDescription, CardContent } from '@/com
 import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from '@/components/ui/accordion';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import { Textarea } from '@/components/ui/textarea';
 import { Button } from '@/components/ui/button';
 import { 
   Package, 
@@ -33,7 +35,8 @@ import {
   Trash2, 
   Loader2, 
   ChevronRight, 
-  LinkIcon 
+  LinkIcon,
+  StickyNote,
 } from 'lucide-react';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import {
@@ -42,6 +45,7 @@ import {
   type MaterialHistoryPayload,
   getMaterialHistoryData,
   getAllGroupedBatches,
+  updateRawMaterialLotNote,
 } from './actions';
 import { buildMaterialHistoryMovements } from '@/lib/material-history-utils';
 import { isInventoryManagedBatch } from '@/lib/batch-mutation-guards';
@@ -98,6 +102,14 @@ export default function BatchManagementClientPage({ initialGroupedBatches }: Bat
   const [isHistoryLoading, setIsHistoryLoading] = useState(false);
   const [showCancelledHistory, setShowCancelledHistory] = useState(false);
   const [withdrawalToDelete, setWithdrawalToDelete] = useState<string | null>(null);
+  const [lotNoteModal, setLotNoteModal] = useState<{
+    materialId: string;
+    materialCode: string;
+    lotto: string;
+    currentNote: string;
+  } | null>(null);
+  const [lotNoteDraft, setLotNoteDraft] = useState('');
+  const [isSavingLotNote, setIsSavingLotNote] = useState(false);
 
   const { toast } = useToast();
 
@@ -215,6 +227,15 @@ export default function BatchManagementClientPage({ initialGroupedBatches }: Bat
     return () => clearTimeout(delayDebounceFn);
   }, [searchTerm, selectedTypeFilter, codeFromUrl]);
 
+  const lotsWithNotesCount = useMemo(
+    () =>
+      groupedBatches.reduce(
+        (acc, g) => acc + g.lots.filter((l) => Boolean(String(l.lotNote ?? '').trim())).length,
+        0
+      ),
+    [groupedBatches]
+  );
+
   const filteredGroupedBatches = useMemo(() => {
     return groupedBatches
       .map(group => ({
@@ -223,6 +244,54 @@ export default function BatchManagementClientPage({ initialGroupedBatches }: Bat
       }))
       .filter(group => (lotStatusFilter === 'ALL' ? true : group.lots.length > 0));
   }, [groupedBatches, lotStatusFilter]);
+
+  const openLotNoteModal = (materialId: string, materialCode: string, lotto: string, currentNote?: string) => {
+    const clean = String(currentNote ?? '').trim();
+    setLotNoteModal({ materialId, materialCode, lotto, currentNote: clean });
+    setLotNoteDraft(clean);
+  };
+
+  const handleSaveLotNote = async (overrideNote?: string) => {
+    if (!lotNoteModal) return;
+    const textToSave = overrideNote !== undefined ? overrideNote : lotNoteDraft;
+    setIsSavingLotNote(true);
+    try {
+      const res = await updateRawMaterialLotNote({
+        materialId: lotNoteModal.materialId,
+        lotto: lotNoteModal.lotto,
+        note: textToSave,
+      });
+      toast({
+        title: res.success ? 'Successo' : 'Errore',
+        description: res.message,
+        variant: res.success ? 'default' : 'destructive',
+      });
+      if (res.success) {
+        const targetMatId = lotNoteModal.materialId;
+        const targetLotNorm = lotNoteModal.lotto.trim().toUpperCase();
+        setGroupedBatches((prev) =>
+          prev.map((g) => {
+            if (g.materialId !== targetMatId) return g;
+            return {
+              ...g,
+              lots: g.lots.map((l) => {
+                if (l.lotto.trim().toUpperCase() !== targetLotNorm) return l;
+                if (res.savedNote) {
+                  return { ...l, lotNote: res.savedNote };
+                }
+                const next = { ...l };
+                delete next.lotNote;
+                return next;
+              }),
+            };
+          })
+        );
+        setLotNoteModal(null);
+      }
+    } finally {
+      setIsSavingLotNote(false);
+    }
+  };
 
   const handleDeleteBatch = async () => {
     if (!batchToDelete) return;
@@ -286,13 +355,23 @@ export default function BatchManagementClientPage({ initialGroupedBatches }: Bat
                   { id: 'ACTIVE', label: 'Attivi' },
                   { id: 'EXHAUSTED', label: 'Esauriti' },
                   { id: 'ANOMALOUS', label: 'Anomali' },
+                  {
+                    id: 'WITH_NOTES',
+                    label: lotsWithNotesCount > 0 ? `Con Note (${lotsWithNotesCount})` : 'Con Note',
+                  },
                 ] as const).map((opt) => (
                   <Button
                     key={opt.id}
                     type="button"
                     size="sm"
                     variant={lotStatusFilter === opt.id ? 'default' : 'ghost'}
-                    className="h-7 px-2.5 text-xs"
+                    className={cn(
+                      "h-7 px-2.5 text-xs",
+                      opt.id === 'WITH_NOTES' &&
+                        lotsWithNotesCount > 0 &&
+                        lotStatusFilter !== 'WITH_NOTES' &&
+                        "text-orange-700 dark:text-orange-300 hover:bg-orange-500/15"
+                    )}
                     onClick={() => setLotStatusFilter(opt.id)}
                   >
                     {opt.label}
@@ -372,39 +451,70 @@ export default function BatchManagementClientPage({ initialGroupedBatches }: Bat
                         </div>
                       ) : group.lots.map((lotInfo) => {
                         const isLotHighlighted = shouldHighlightLotMatch(group.materialCode, lotInfo.lotto, searchTerm);
+                        const hasLotNote = Boolean(String(lotInfo.lotNote ?? '').trim());
                         return (
                         <Collapsible
                           key={lotInfo.lotto}
                           className={cn(
                             "border rounded-md bg-card shadow-sm transition-colors",
-                            isLotHighlighted && "border-amber-500/80 bg-amber-500/10 ring-1 ring-amber-500/40 dark:border-amber-400/70 dark:bg-amber-500/15"
+                            hasLotNote && !isLotHighlighted && "border-orange-400/75 bg-orange-500/[0.06] ring-1 ring-orange-400/40 dark:border-orange-400/70 dark:bg-orange-500/10",
+                            isLotHighlighted && !hasLotNote && "border-amber-500/80 bg-amber-500/10 ring-1 ring-amber-500/40 dark:border-amber-400/70 dark:bg-amber-500/15",
+                            isLotHighlighted && hasLotNote && "border-orange-400/85 bg-orange-500/[0.08] ring-2 ring-amber-500/50 dark:border-orange-400/80 dark:bg-orange-500/15"
                           )}
                         >
-                            <CollapsibleTrigger className="p-3 flex justify-between items-center w-full group hover:bg-accent/50">
-                              <div className="flex items-center gap-4">
-                                <ChevronRight className="h-4 w-4 transition-transform duration-200 group-data-[state=open]:rotate-90" />
-                                <div className="text-left">
-                                  <div className="flex items-center gap-2">
-                                    <p className="font-semibold font-mono">{lotInfo.lotto}</p>
-                                    {isLotHighlighted && (
-                                      <Badge variant="outline" className="text-[10px] h-4 px-1.5 border-amber-500/60 bg-amber-500/15 text-amber-800 dark:text-amber-300">
-                                        Lotto cercato
-                                      </Badge>
-                                    )}
+                            <div className="flex items-center justify-between gap-2 pr-2">
+                              <CollapsibleTrigger className="p-3 flex justify-between items-center flex-1 min-w-0 group hover:bg-accent/50 rounded-l-md">
+                                <div className="flex items-center gap-4 min-w-0">
+                                  <ChevronRight className="h-4 w-4 shrink-0 transition-transform duration-200 group-data-[state=open]:rotate-90" />
+                                  <div className="text-left min-w-0">
+                                    <div className="flex items-center gap-2 flex-wrap">
+                                      <p className="font-semibold font-mono">{lotInfo.lotto}</p>
+                                      {isLotHighlighted && (
+                                        <Badge variant="outline" className="text-[10px] h-4 px-1.5 border-amber-500/60 bg-amber-500/15 text-amber-800 dark:text-amber-300">
+                                          Lotto cercato
+                                        </Badge>
+                                      )}
+                                      {hasLotNote && (
+                                        <Badge
+                                          variant="outline"
+                                          title={lotInfo.lotNote}
+                                          className="text-[10px] h-5 px-2 gap-1 max-w-[240px] border-orange-400/80 bg-orange-500/15 text-orange-800 dark:text-orange-200 font-medium"
+                                        >
+                                          <StickyNote className="h-3 w-3 shrink-0" />
+                                          <span className="truncate">{lotInfo.lotNote}</span>
+                                        </Badge>
+                                      )}
+                                    </div>
+                                    <p className="text-xs text-muted-foreground">
+                                      Primo carico: {(() => {
+                                        const d = parseRobustDate(lotInfo.firstLoadDate);
+                                        return d ? format(d, 'dd/MM/yyyy') : 'N/D';
+                                      })()}
+                                    </p>
                                   </div>
-                                  <p className="text-xs text-muted-foreground">
-                                    Primo carico: {(() => {
-                                      const d = parseRobustDate(lotInfo.firstLoadDate);
-                                      return d ? format(d, 'dd/MM/yyyy') : 'N/D';
-                                    })()}
-                                  </p>
                                 </div>
-                              </div>
-                              <div className="text-right">
-                                <p className={cn("font-bold", lotInfo.available < 0 && "text-destructive")}>{formatDisplayStock(lotInfo.available, group.unitOfMeasure)} {group.unitOfMeasure.toUpperCase()}</p>
-                                <p className="text-xs text-muted-foreground">Carico: {formatDisplayStock(lotInfo.totalLoaded, group.unitOfMeasure)} | Scarico: {formatDisplayStock(lotInfo.totalWithdrawn, group.unitOfMeasure)}</p>
-                              </div>
-                            </CollapsibleTrigger>
+                                <div className="text-right shrink-0 ml-3">
+                                  <p className={cn("font-bold", lotInfo.available < 0 && "text-destructive")}>{formatDisplayStock(lotInfo.available, group.unitOfMeasure)} {group.unitOfMeasure.toUpperCase()}</p>
+                                  <p className="text-xs text-muted-foreground">Carico: {formatDisplayStock(lotInfo.totalLoaded, group.unitOfMeasure)} | Scarico: {formatDisplayStock(lotInfo.totalWithdrawn, group.unitOfMeasure)}</p>
+                                </div>
+                              </CollapsibleTrigger>
+                              <Button
+                                type="button"
+                                variant={hasLotNote ? "outline" : "ghost"}
+                                size="icon"
+                                title={hasLotNote ? `Visualizza / modifica nota: ${lotInfo.lotNote}` : "Aggiungi nota segnalazione"}
+                                aria-label={hasLotNote ? `Modifica nota lotto ${lotInfo.lotto}` : `Aggiungi nota lotto ${lotInfo.lotto}`}
+                                className={cn(
+                                  "h-8 w-8 shrink-0",
+                                  hasLotNote
+                                    ? "border-orange-400/80 bg-orange-500/15 text-orange-700 hover:bg-orange-500/25 dark:text-orange-200"
+                                    : "text-muted-foreground/60 hover:text-orange-600 hover:bg-orange-500/10"
+                                )}
+                                onClick={() => openLotNoteModal(group.materialId, group.materialCode, lotInfo.lotto, lotInfo.lotNote)}
+                              >
+                                <StickyNote className="h-4 w-4" />
+                              </Button>
+                            </div>
                             <CollapsibleContent>
                               <div className="border-t p-2">
                                 <div className="flex justify-end p-2">
@@ -531,6 +641,82 @@ export default function BatchManagementClientPage({ initialGroupedBatches }: Bat
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+
+      <Dialog
+        open={Boolean(lotNoteModal)}
+        onOpenChange={(open) => {
+          if (!open && !isSavingLotNote) setLotNoteModal(null);
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <StickyNote className="h-5 w-5 text-orange-500" />
+              Nota Segnalazione Lotto
+            </DialogTitle>
+            <DialogDescription>
+              {lotNoteModal && (
+                <>
+                  <span className="font-mono font-bold text-foreground">{lotNoteModal.materialCode}</span>
+                  {' · '}Lotto{' '}
+                  <span className="font-mono font-bold text-foreground">{lotNoteModal.lotto}</span>
+                </>
+              )}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-2 py-2">
+            <div className="flex items-center justify-between">
+              <Label htmlFor="batch-lot-note-textarea">Testo nota</Label>
+              <span className="text-[11px] text-muted-foreground font-mono">
+                {lotNoteDraft.length}/500
+              </span>
+            </div>
+            <Textarea
+              id="batch-lot-note-textarea"
+              rows={4}
+              maxLength={500}
+              value={lotNoteDraft}
+              onChange={(e) => setLotNoteDraft(e.target.value)}
+              placeholder="Es. attenzione spezzoni irregolari, spezzoni generici..."
+            />
+          </div>
+          <DialogFooter className="flex items-center justify-between sm:justify-between gap-2">
+            {lotNoteModal?.currentNote ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="text-destructive border-destructive/40 hover:bg-destructive/10"
+                disabled={isSavingLotNote}
+                onClick={() => void handleSaveLotNote('')}
+              >
+                <Trash2 className="mr-1.5 h-3.5 w-3.5" />
+                Elimina Nota
+              </Button>
+            ) : (
+              <span />
+            )}
+            <div className="flex items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setLotNoteModal(null)}
+                disabled={isSavingLotNote}
+              >
+                Annulla
+              </Button>
+              <Button
+                type="button"
+                disabled={isSavingLotNote}
+                onClick={() => void handleSaveLotNote()}
+              >
+                {isSavingLotNote && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+                Salva Nota
+              </Button>
+            </div>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <Dialog open={isHistoryDialogOpen} onOpenChange={setIsHistoryDialogOpen}>
         <DialogContent className="sm:max-w-4xl">

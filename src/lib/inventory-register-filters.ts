@@ -11,15 +11,16 @@ export interface NormalizedMaterialTypeBadge {
   badgeClass: string;
 }
 
-export type Tab1QuickFilter = 'all' | 'scanned' | 'unscanned' | 'negative';
+export type Tab1QuickFilter = 'all' | 'scanned' | 'unscanned' | 'negative' | 'with_notes';
 export type Tab2QuickFilter =
   | 'all'
   | 'shortage'
   | 'surplus'
   | 'aligned'
   | 'new_lots'
-  | 'duplicates';
-export type Tab3QuickFilter = 'all' | 'positive' | 'negative';
+  | 'duplicates'
+  | 'with_notes';
+export type Tab3QuickFilter = 'all' | 'positive' | 'negative' | 'with_notes';
 
 const EPS = 0.0001;
 
@@ -219,6 +220,7 @@ export interface Tab1FilterableLot {
   lotto?: string | null;
   theoreticalUnits: number;
   scanStatus: string;
+  lotNote?: string | null;
 }
 
 export function filterTab1ActiveLots<T extends Tab1FilterableLot>(
@@ -257,6 +259,8 @@ export function filterTab1ActiveLots<T extends Tab1FilterableLot>(
       }
     } else if (quickFilter === 'negative') {
       if (Number(item.theoreticalUnits || 0) >= -EPS) return false;
+    } else if (quickFilter === 'with_notes') {
+      if (!String(item.lotNote ?? '').trim()) return false;
     }
 
     return matchesInventorySearch(
@@ -279,6 +283,7 @@ export interface Tab2FilterableRecord {
   status: string;
   liveTheoreticalUnits: number;
   liveDeltaUnits: number | null;
+  operatorNote?: string | null;
 }
 
 export function filterTab2Records<T extends Tab2FilterableRecord>(
@@ -345,6 +350,8 @@ export function filterTab2Records<T extends Tab2FilterableRecord>(
       if ((dupCounts.get(pairKey) ?? 0) <= 1) {
         return false;
       }
+    } else if (quickFilter === 'with_notes') {
+      if (!String(rec.operatorNote ?? '').trim()) return false;
     }
 
     return matchesInventorySearch(
@@ -366,6 +373,7 @@ export interface Tab3FilterableLot {
   lotto?: string | null;
   theoreticalUnits: number;
   lotTemporalStatus?: string;
+  lotNote?: string | null;
 }
 
 export function filterTab3UnscannedLots<T extends Tab3FilterableLot>(
@@ -412,6 +420,8 @@ export function filterTab3UnscannedLots<T extends Tab3FilterableLot>(
       if (Number(item.theoreticalUnits || 0) <= EPS) return false;
     } else if (quickFilter === 'negative') {
       if (Number(item.theoreticalUnits || 0) >= -EPS) return false;
+    } else if (quickFilter === 'with_notes') {
+      if (!String(item.lotNote ?? '').trim()) return false;
     }
 
     return matchesInventorySearch(

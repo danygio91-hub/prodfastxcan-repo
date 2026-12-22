@@ -14,6 +14,7 @@ import {
 } from './stock-logic';
 import type { GlobalSettings } from './settings-types';
 import { parseRobustDate } from './utils';
+import { getLotNoteFromMap } from './lot-notes-utils';
 
 export const VIRTUAL_SESSION_2025_ID = 'VIRTUAL_2025';
 export const VIRTUAL_SESSION_FREE_2026_ID = 'VIRTUAL_FREE_2026';
@@ -163,6 +164,7 @@ export interface AggregatedMaterialLot {
   ddt?: string;
   isExhausted: boolean;
   batchCount: number;
+  lotNote?: string;
 }
 
 /**
@@ -216,6 +218,7 @@ export function getAggregatedLotsForMaterial(
     const existing = map.get(normLotto);
     if (!existing) {
       const initialLatestDate = dateInfo.isoDate || batch.date || new Date(0).toISOString();
+      const lotNote = getLotNoteFromMap(hydrated.lotNotes, displayLotto);
       map.set(normLotto, {
         materialId: hydrated.id || '',
         materialCode: hydrated.code || '',
@@ -238,6 +241,7 @@ export function getAggregatedLotsForMaterial(
         ddt: !dateInfo.isAdjustment && batch.ddt ? String(batch.ddt) : undefined,
         isExhausted: currentUnits <= 0.001,
         batchCount: 1,
+        ...(lotNote ? { lotNote } : {}),
       });
       packagingSourceByNormLot.set(normLotto, {
         isActive: isBatchActive,

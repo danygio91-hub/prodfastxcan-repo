@@ -19,6 +19,7 @@ import {
 } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { Textarea } from '@/components/ui/textarea';
 import {
   Form,
   FormControl,
@@ -68,6 +69,7 @@ import {
   XCircle,
   RefreshCw,
   Lock,
+  StickyNote,
 } from 'lucide-react';
 import { cn, formatDisplayStock } from '@/lib/utils';
 import { Alert, AlertTitle, AlertDescription } from '@/components/ui/alert';
@@ -100,6 +102,7 @@ const inventoryFormSchema = z.object({
   operatorId: z.string(),
   operatorName: z.string(),
   inputUnit: z.enum(['n', 'mt', 'kg']),
+  operatorNote: z.string().max(500, 'Massimo 500 caratteri.').optional(),
 });
 type InventoryFormValues = z.infer<typeof inventoryFormSchema>;
 
@@ -323,6 +326,7 @@ export default function InventoryPage() {
           operatorName: operator.nome,
           inputUnit: defaultUnit,
           inputQuantity: undefined,
+          operatorNote: '',
         });
       }
       setStep('form');
@@ -1152,6 +1156,38 @@ export default function InventoryPage() {
                               </AlertDescription>
                             </Alert>
                           )}
+
+                        {/* Campo opzionale Note segnalazione operatore (FASE 153) */}
+                        <FormField
+                          control={form.control}
+                          name="operatorNote"
+                          render={({ field }) => (
+                            <FormItem>
+                              <div className="flex items-center justify-between gap-2">
+                                <FormLabel className="flex items-center text-xs font-semibold text-muted-foreground">
+                                  <StickyNote className="mr-1.5 h-3.5 w-3.5 text-orange-500" />
+                                  Note segnalazione (opzionale)
+                                </FormLabel>
+                                {field.value && field.value.length > 0 && (
+                                  <span className="text-[11px] text-muted-foreground font-mono">
+                                    {field.value.length}/500
+                                  </span>
+                                )}
+                              </div>
+                              <FormControl>
+                                <Textarea
+                                  rows={2}
+                                  maxLength={500}
+                                  placeholder="Es. attenzione spezzoni irregolari, spezzoni generici..."
+                                  className="min-h-[58px] resize-none text-sm"
+                                  {...field}
+                                  value={field.value ?? ''}
+                                />
+                              </FormControl>
+                              <FormMessage />
+                            </FormItem>
+                          )}
+                        />
 
                         {/* Riepilogo Calcolo Live: CountedUnits, NetWeight, e Delta rispetto a SSoT */}
                         <div className="p-4 rounded-xl border bg-muted/40 grid grid-cols-1 sm:grid-cols-3 gap-4">
