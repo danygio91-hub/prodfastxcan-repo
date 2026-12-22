@@ -29,6 +29,12 @@ import {
 } from '@/lib/article-import-utils';
 import { ensureAdmin } from '@/lib/server-auth';
 import { invalidateOdlArticleMemoCache } from '@/app/admin/programmazione/actions';
+import {
+    aggregateKitPositionsToBom,
+    normalizeKitComponentCode,
+    sanitizeKitPositionsForFirestore,
+    type KitRawMaterialMeta,
+} from '@/lib/kit-article-utils';
 import type { ArticleMasterData } from '@/lib/quick-article-cache';
 export type { ArticleMasterData };
 
@@ -75,6 +81,25 @@ const bomItemSchema = z.object({
     note: z.string().optional(),
 });
 
+const kitPositionSchema = z.object({
+    id: z.string().optional(),
+    positionCode: z.string().min(1, "Posizione obbligatoria."),
+    figureRef: z.string().optional(),
+    component: z.string().min(1, "Componente obbligatorio."),
+    unit: z.enum(['n', 'mt', 'kg']).optional().default('mt'),
+    quantityPerKit: z.coerce.number().positive("Quantità per KIT deve essere positiva."),
+    lunghezzaTaglioMm: optionalCutLengthMmSchema,
+    drillingSame: z.boolean().optional(),
+    drillingSx: z.string().optional(),
+    drillingDx: z.string().optional(),
+    markingSame: z.boolean().optional(),
+    markingSx: z.string().optional(),
+    markingDx: z.string().optional(),
+    note: z.string().optional(),
+    scrapPercentage: optionalScrapPercentageSchema,
+    drawingUrl: z.string().optional(),
+});
+
 const articleSchema = z.object({
     id: z.string().optional(),
     code: z.string().min(3, "Il codice articolo è obbligatorio."),
@@ -82,6 +107,8 @@ const articleSchema = z.object({
     defaultDepartmentCode: z.string().nullable().optional(),
     department: z.string().nullable().optional(),
     billOfMaterials: z.array(bomItemSchema).optional().default([]),
+    isKit: z.boolean().optional(),
+    kitPositions: z.array(kitPositionSchema).optional(),
     workCycleId: z.string().optional(),
     secondaryWorkCycleId: z.string().optional(),
     expectedMinutesDefault: z.coerce.number().optional(),
@@ -132,6 +159,15 @@ export async function saveArticle(data: any): Promise<{ success: boolean; messag
                 .filter((item: any) => item.component && item.component.trim() !== '')
                 .map((item: any) => ({ ...item, component: item.component.toUpperCase().trim() }));
         }
+        if (data.kitPositions && Array.isArray(data.kitPositions)) {
+            data.kitPositions = data.kitPositions
+                .filter((pos: any) => pos.component && String(pos.component).trim() !== '')
+                .map((pos: any, idx: number) => ({
+                    ...pos,
+                    positionCode: String(pos.positionCode ?? '').trim() || String(idx + 1),
+                    component: String(pos.component).toUpperCase().trim(),
+                }));
+        }
 
         const validatedFields = articleSchema.safeParse(data);
         if (!validatedFields.success) {
@@ -141,14 +177,24 @@ export async function saveArticle(data: any): Promise<{ success: boolean; messag
 
         const {
             code, defaultDepartmentId, defaultDepartmentCode, department,
-            billOfMaterials, workCycleId, secondaryWorkCycleId,
+            billOfMaterials, isKit, kitPositions, workCycleId, secondaryWorkCycleId,
             expectedMinutesDefault, expectedMinutesSecondary,
             technicalNotes, technicalDrawingUrl,
             packagingType, packingInstructions, unitWeightKg, packagingTareWeightKg
         } = validatedFields.data;
 
+        const isKitArticle = isKit === true;
+        if (isKitArticle && (!kitPositions || kitPositions.length === 0)) {
+            return {
+                success: false,
+                message: 'Un Articolo KIT deve contenere almeno una posizione valida.',
+            };
+        }
+
         // Check if components exist in rawMaterials and resolve their canonical unitOfMeasure
-        const uniqueCodes = [...new Set(billOfMaterials.map(i => i.component).filter(Boolean))];
+        const uniqueCodes = isKitArticle
+            ? [...new Set((kitPositions || []).map(p => normalizeKitComponentCode(p.component)).filter(Boolean))]
+            : [...new Set(billOfMaterials.map(i => i.component).filter(Boolean))];
         const materialCodes = new Set<string>();
         const materialByCodeMap = new Map<string, RawMaterial>();
 
@@ -165,9 +211,9 @@ export async function saveArticle(data: any): Promise<{ success: boolean; messag
             });
         }
 
-        const invalid = billOfMaterials.filter(item => item.component && !materialCodes.has(item.component.toUpperCase()));
-        if (invalid.length > 0) {
-            return { success: false, message: `Componenti non trovati in anagrafica: ${invalid.map(i => i.component).join(', ')}` };
+        const invalidCodes = uniqueCodes.filter(c => c && !materialCodes.has(c.toUpperCase()));
+        if (invalidCodes.length > 0) {
+            return { success: false, message: `Componenti non trovati in anagrafica: ${invalidCodes.join(', ')}` };
         }
 
         const canonicalCode = code.toUpperCase().trim();
@@ -196,46 +242,98 @@ export async function saveArticle(data: any): Promise<{ success: boolean; messag
 
         const globalSettings = await getGlobalSettings();
 
-        // FASE 147: Guardrail lato server su L. Taglio (mm) obbligatoria per kg/mt (es. BOB)
-        for (const item of billOfMaterials) {
-            const compUpper = item.component.toUpperCase().trim();
-            const mat = materialByCodeMap.get(compUpper);
-            const typeConfig = findMaterialTypeConfig(mat?.type, globalSettings);
-            const resolvedUnit = (mat?.unitOfMeasure as 'n' | 'mt' | 'kg') || item.unit;
-            const requiresCut = doesMaterialRequireCutLength(mat, typeConfig, resolvedUnit);
-            const cutVal = typeof item.lunghezzaTaglioMm === 'number' ? item.lunghezzaTaglioMm : 0;
+        let normalizedBillOfMaterials: any[] = [];
+        let normalizedKitPositions: ReturnType<typeof sanitizeKitPositionsForFirestore> | undefined = undefined;
 
-            if (requiresCut && (!Number.isFinite(cutVal) || cutVal <= 0)) {
-                return {
-                    success: false,
-                    message: `Componente ${compUpper}: L. Taglio (mm) obbligatoria per calcolare i kg.`,
-                };
+        if (isKitArticle) {
+            const kitMetaMap = new Map<string, KitRawMaterialMeta>();
+            for (const pos of kitPositions || []) {
+                const compUpper = normalizeKitComponentCode(pos.component);
+                const mat = materialByCodeMap.get(compUpper);
+                const typeConfig = findMaterialTypeConfig(mat?.type, globalSettings);
+                const resolvedUnit = (mat?.unitOfMeasure as 'n' | 'mt' | 'kg') || pos.unit || 'mt';
+                const requiresCut = doesMaterialRequireCutLength(mat, typeConfig, resolvedUnit);
+                kitMetaMap.set(compUpper, {
+                    unitOfMeasure: resolvedUnit,
+                    requiresCutLength: requiresCut,
+                });
+                const cutVal = typeof pos.lunghezzaTaglioMm === 'number' ? pos.lunghezzaTaglioMm : 0;
+                if (requiresCut && (!Number.isFinite(cutVal) || cutVal <= 0)) {
+                    return {
+                        success: false,
+                        message: `Posizione ${pos.positionCode} (${compUpper}): L. Taglio (mm) obbligatoria per calcolare i kg.`,
+                    };
+                }
             }
-        }
 
-        const normalizedBillOfMaterials = billOfMaterials.map((item) => {
-            const compUpper = item.component.toUpperCase().trim();
-            const mat = materialByCodeMap.get(compUpper);
-            const typeConfig = findMaterialTypeConfig(mat?.type, globalSettings);
-            const resolvedUnit = (mat?.unitOfMeasure as 'n' | 'mt' | 'kg') || item.unit;
-            const requiresCut = doesMaterialRequireCutLength(mat, typeConfig, resolvedUnit);
-            const validCut =
-                requiresCut && typeof item.lunghezzaTaglioMm === 'number' && item.lunghezzaTaglioMm > 0
-                    ? item.lunghezzaTaglioMm
-                    : null;
-            const rawScrap = Number(item.scrapPercentage);
-            const validScrap =
-                typeConfig?.enableScrap === true && Number.isFinite(rawScrap) && rawScrap > 0
-                    ? rawScrap
-                    : null;
-            return {
+            normalizedKitPositions = sanitizeKitPositionsForFirestore(
+                (kitPositions || []).map((pos) => {
+                    const compUpper = normalizeKitComponentCode(pos.component);
+                    const mat = materialByCodeMap.get(compUpper);
+                    const typeConfig = findMaterialTypeConfig(mat?.type, globalSettings);
+                    const rawScrap = Number(pos.scrapPercentage);
+                    return {
+                        ...pos,
+                        lunghezzaTaglioMm: pos.lunghezzaTaglioMm ?? undefined,
+                        scrapPercentage:
+                            typeConfig?.enableScrap === true && Number.isFinite(rawScrap) && rawScrap > 0
+                                ? rawScrap
+                                : null,
+                    };
+                }),
+                (comp, fallback) => (materialByCodeMap.get(comp)?.unitOfMeasure as 'n' | 'mt' | 'kg') || fallback
+            );
+
+            // SSoT lato server: ricalcola sempre billOfMaterials aggregata dalle posizioni KIT
+            const aggregatedBom = aggregateKitPositionsToBom(normalizedKitPositions, kitMetaMap);
+            normalizedBillOfMaterials = aggregatedBom.map((item) => ({
                 ...item,
-                component: compUpper,
-                unit: resolvedUnit,
-                lunghezzaTaglioMm: validCut,
-                scrapPercentage: validScrap,
-            };
-        });
+                lunghezzaTaglioMm: item.lunghezzaTaglioMm ?? null,
+                scrapPercentage: item.scrapPercentage ?? null,
+                note: item.note ?? '',
+            }));
+        } else {
+            // FASE 147: Guardrail lato server su L. Taglio (mm) obbligatoria per kg/mt (es. BOB)
+            for (const item of billOfMaterials) {
+                const compUpper = item.component.toUpperCase().trim();
+                const mat = materialByCodeMap.get(compUpper);
+                const typeConfig = findMaterialTypeConfig(mat?.type, globalSettings);
+                const resolvedUnit = (mat?.unitOfMeasure as 'n' | 'mt' | 'kg') || item.unit;
+                const requiresCut = doesMaterialRequireCutLength(mat, typeConfig, resolvedUnit);
+                const cutVal = typeof item.lunghezzaTaglioMm === 'number' ? item.lunghezzaTaglioMm : 0;
+
+                if (requiresCut && (!Number.isFinite(cutVal) || cutVal <= 0)) {
+                    return {
+                        success: false,
+                        message: `Componente ${compUpper}: L. Taglio (mm) obbligatoria per calcolare i kg.`,
+                    };
+                }
+            }
+
+            normalizedBillOfMaterials = billOfMaterials.map((item) => {
+                const compUpper = item.component.toUpperCase().trim();
+                const mat = materialByCodeMap.get(compUpper);
+                const typeConfig = findMaterialTypeConfig(mat?.type, globalSettings);
+                const resolvedUnit = (mat?.unitOfMeasure as 'n' | 'mt' | 'kg') || item.unit;
+                const requiresCut = doesMaterialRequireCutLength(mat, typeConfig, resolvedUnit);
+                const validCut =
+                    requiresCut && typeof item.lunghezzaTaglioMm === 'number' && item.lunghezzaTaglioMm > 0
+                        ? item.lunghezzaTaglioMm
+                        : null;
+                const rawScrap = Number(item.scrapPercentage);
+                const validScrap =
+                    typeConfig?.enableScrap === true && Number.isFinite(rawScrap) && rawScrap > 0
+                        ? rawScrap
+                        : null;
+                return {
+                    ...item,
+                    component: compUpper,
+                    unit: resolvedUnit,
+                    lunghezzaTaglioMm: validCut,
+                    scrapPercentage: validScrap,
+                };
+            });
+        }
 
         // Build articleData carefully to avoid undefined values
         const articleData: any = {
@@ -245,6 +343,14 @@ export async function saveArticle(data: any): Promise<{ success: boolean; messag
             technicalNotes: technicalNotes ?? '',
             technicalDrawingUrl: technicalDrawingUrl ?? '',
         };
+
+        if (isKitArticle && normalizedKitPositions) {
+            articleData.isKit = true;
+            articleData.kitPositions = normalizedKitPositions;
+        } else if (isKit === false) {
+            articleData.isKit = false;
+            articleData.kitPositions = [];
+        }
 
         if (
             defaultDepartmentId !== undefined ||
@@ -358,6 +464,11 @@ export async function saveArticle(data: any): Promise<{ success: boolean; messag
 
                         const updatePayload: Record<string, any> = {
                             billOfMaterials: syncedBOM,
+                            ...(isKitArticle && normalizedKitPositions
+                                ? { isKit: true, kitPositions: normalizedKitPositions }
+                                : isKit === false
+                                    ? { isKit: false, kitPositions: [] }
+                                    : {}),
                             updatedAt: admin.firestore.FieldValue.serverTimestamp(),
                         };
 

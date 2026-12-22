@@ -15,9 +15,12 @@ export interface OdlDomNodeLike {
   dataset?: Record<string, string | undefined>;
 }
 
+export type OdlPageOrientation = 'landscape' | 'portrait';
+
 export interface PrintOdlIframeOptions {
   documentTitle: string;
   imageTimeoutMs?: number;
+  orientation?: OdlPageOrientation;
 }
 
 export interface GenerateOptimizedOdlPdfOptions {
@@ -25,6 +28,7 @@ export interface GenerateOptimizedOdlPdfOptions {
   scale?: number;
   jpegQuality?: number;
   onProgress?: (current: number, total: number) => void;
+  orientation?: OdlPageOrientation;
 }
 
 const INVALID_ODL_TOKENS = new Set(['', 'N/D', 'N/A', 'MANUALE', '---', 'NULL', 'UNDEFINED']);
@@ -79,19 +83,25 @@ export function buildBulkOdlDocumentTitle(count: number, now: Date = new Date())
 
 /**
  * CSS dedicato all'iframe vettoriale nativo (Opzione 2A):
- * A4 orizzontale senza margini extra, colori di stampa esatti e zero pagine bianche finali.
+ * A4 orizzontale (default) o verticale (`portrait` per KIT BF) senza margini extra,
+ * colori di stampa esatti e zero pagine bianche finali.
  */
-export function buildOdlIframePrintCss(): string {
+export function buildOdlIframePrintCss(orientation: OdlPageOrientation = 'landscape'): string {
+  const isPortrait = orientation === 'portrait';
+  const pageSize = isPortrait ? 'A4 portrait' : 'A4 landscape';
+  const pageWidthMm = isPortrait ? '210mm' : '297mm';
+  const pageHeightMm = isPortrait ? '296.5mm' : '209.5mm';
+
   return [
     '@page {',
-    '  size: A4 landscape;',
+    `  size: ${pageSize};`,
     '  margin: 0;',
     '}',
     'html, body {',
     '  margin: 0 !important;',
     '  padding: 0 !important;',
     '  background: #ffffff !important;',
-    '  width: 297mm;',
+    `  width: ${pageWidthMm};`,
     '}',
     '* {',
     '  -webkit-print-color-adjust: exact !important;',
@@ -100,14 +110,14 @@ export function buildOdlIframePrintCss(): string {
     '  box-sizing: border-box;',
     '}',
     '#odl-print-root {',
-    '  width: 297mm;',
+    `  width: ${pageWidthMm};`,
     '  margin: 0;',
     '  padding: 0;',
     '}',
     '.odl-page {',
-    '  width: 297mm !important;',
-    '  height: 209.5mm !important;',
-    '  max-height: 209.5mm !important;',
+    `  width: ${pageWidthMm} !important;`,
+    `  height: ${pageHeightMm} !important;`,
+    `  max-height: ${pageHeightMm} !important;`,
     '  break-after: page;',
     '  page-break-after: always;',
     '  break-inside: avoid;',
@@ -368,7 +378,7 @@ export async function printOdlContainerViaIframe(
   // Inietta per ultimo il foglio di stile @page e .odl-page dedicato
   const printStyleEl = iframeDoc.createElement('style');
   printStyleEl.id = 'odl-iframe-print-css';
-  printStyleEl.textContent = buildOdlIframePrintCss();
+  printStyleEl.textContent = buildOdlIframePrintCss(options.orientation ?? 'landscape');
   iframeDoc.head.appendChild(printStyleEl);
 
   const printRoot = iframeDoc.getElementById('odl-print-root');
@@ -556,8 +566,13 @@ export async function generateOptimizedOdlPdf(
 
   await precacheOdlImagesInContainer(container);
 
+  const orientation: OdlPageOrientation = options.orientation ?? 'landscape';
+  const isPortrait = orientation === 'portrait';
+  const pdfWidthMm = isPortrait ? 210 : 297;
+  const pdfHeightMm = isPortrait ? 297 : 210;
+
   const pdf = new jsPDF({
-    orientation: 'landscape',
+    orientation,
     unit: 'mm',
     format: 'a4',
     compress: true,
@@ -590,7 +605,7 @@ export async function generateOptimizedOdlPdf(
     if (idx > 0) {
       pdf.addPage();
     }
-    pdf.addImage(imgData, 'JPEG', 0, 0, 297, 210, undefined, 'FAST');
+    pdf.addImage(imgData, 'JPEG', 0, 0, pdfWidthMm, pdfHeightMm, undefined, 'FAST');
   }
 
   const rawName = (options.fileName || 'ODL_Documento').trim();

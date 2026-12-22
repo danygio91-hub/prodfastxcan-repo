@@ -158,7 +158,9 @@ import {
   toggleSelectedJobId,
 } from '@/lib/odl-bulk-print-utils';
 import ODLPrintTemplate from '@/components/odl/ODLPrintTemplate';
+import KitOdlPrintTemplate, { type KitOdlGroupMode } from '@/components/odl/KitOdlPrintTemplate';
 import ODLPreviewModal, { type OdlPreviewPayload } from '@/components/admin/ODLPreviewModal';
+import { resolveJobKitInfo } from '@/lib/kit-article-utils';
 import { LocalDrawingToolbarIndicator } from '@/components/admin/LocalDrawingFolderCard';
 import { resolveLocalDrawingsBatch } from '@/lib/local-drawing-store';
 import { ODLConfig, DEFAULT_ODL_CONFIG } from '@/lib/odl-config';
@@ -6136,13 +6138,19 @@ export default function ProgrammazioneClientPage({
           ? buildSingleOdlDocumentTitle(getJobCleanOdl(effectiveSelectedJobs[0]), effectiveSelectedJobs[0].ordinePF)
           : buildBulkOdlDocumentTitle(effectiveSelectedJobs.length, printTimestamp);
 
+      const allKitInBulk =
+        preparedJobsBatch.length > 0 &&
+        preparedJobsBatch.every((item) => resolveJobKitInfo(item.enrichedJob, item.article).isKit);
+      const bulkOrientation = allKitInBulk ? 'portrait' : 'landscape';
+
       if (mode === 'print') {
-        await printOdlContainerViaIframe(container, { documentTitle });
+        await printOdlContainerViaIframe(container, { documentTitle, orientation: bulkOrientation });
       } else {
         await generateOptimizedOdlPdf(container, {
           fileName: `${documentTitle}.pdf`,
           scale: 1.5,
           jpegQuality: 0.85,
+          orientation: bulkOrientation,
           onProgress: (current, total) => setPdfProgress({ current, total }),
         });
       }
@@ -6822,7 +6830,9 @@ export default function ProgrammazioneClientPage({
   // =========================================================================
   // STAMPA ODL SINGOLA (FASE 107-BIS: Stampa Vettoriale 2A + Scarica PDF Livello 1)
   // =========================================================================
-  const executeSingleOdl = useCallback(async (job: JobOrder, mode: 'print' | 'pdf') => {
+  const [activeKitPrintGroupMode, setActiveKitPrintGroupMode] = useState<KitOdlGroupMode>('byComponent');
+
+  const executeSingleOdl = useCallback(async (job: JobOrder, mode: 'print' | 'pdf', kitGroupModeOverride?: KitOdlGroupMode) => {
     // FASE 16: Guardrail Data Consegna Obbligatoria
     if (!job.dataConsegnaFinale || !job.dataConsegnaFinale.trim()) {
       toast({
@@ -6905,6 +6915,9 @@ export default function ProgrammazioneClientPage({
         numeroODLInterno: currentOdl,
       };
 
+      const isKitJob = resolveJobKitInfo(finalEnrichedJob, article).isKit;
+      setActiveKitPrintGroupMode(kitGroupModeOverride ?? 'byComponent');
+
       setPdfData([
         {
           job: finalEnrichedJob,
@@ -6923,13 +6936,15 @@ export default function ProgrammazioneClientPage({
       }
 
       const documentTitle = buildSingleOdlDocumentTitle(currentOdl, job.ordinePF);
+      const singleOrientation = isKitJob ? 'portrait' : 'landscape';
       if (mode === 'print') {
-        await printOdlContainerViaIframe(container, { documentTitle });
+        await printOdlContainerViaIframe(container, { documentTitle, orientation: singleOrientation });
       } else {
         await generateOptimizedOdlPdf(container, {
           fileName: `${documentTitle}.pdf`,
           scale: 1.5,
           jpegQuality: 0.85,
+          orientation: singleOrientation,
           onProgress: (current, total) => setPdfProgress({ current, total }),
         });
       }
@@ -7038,13 +7053,13 @@ export default function ProgrammazioneClientPage({
     setQuickDetailNav((prev) => closeSubModalAndRestoreQuickDetail(prev));
   }, []);
 
-  const handleConfirmPrintFromPreview = useCallback((originalJob: JobOrder) => {
+  const handleConfirmPrintFromPreview = useCallback((originalJob: JobOrder, kitGroupMode?: KitOdlGroupMode) => {
     setOdlPreviewData(null);
     setQuickDetailNav((prev) => closeSubModalAndRestoreQuickDetail(prev));
     setTimeout(() => {
-      void handleTogglePrintODL(originalJob);
+      void executeSingleOdl(originalJob, 'print', kitGroupMode);
     }, 0);
-  }, [handleTogglePrintODL]);
+  }, [executeSingleOdl]);
 
   // Settimane per il dropdown rapido (Standard ISO 8601 - Generate dinamicamente da tutte le commesse)
   const weekOptions = useMemo(() => {
@@ -9347,32 +9362,66 @@ export default function ProgrammazioneClientPage({
         />
 
         {/* =========================================================================
-            4. TEMPLATE PDF NASCOSTO PER STAMPA ODL (FASE 9, 96 & 107-QUINQUIES: nodo sempre montato)
+            4. TEMPLATE PDF NASCOSTO PER STAMPA ODL (FASE 9, 96, 107-QUINQUIES & 154 KIT A4 Verticale)
         ========================================================================== */}
         <div
           id="odl-pdf-pages"
           aria-hidden="true"
-          style={{ position: 'fixed', top: '200%', left: 0, zIndex: -1, width: '297mm', pointerEvents: 'none' }}
+          style={{
+            position: 'fixed',
+            top: '200%',
+            left: 0,
+            zIndex: -1,
+            width:
+              pdfData &&
+              pdfData.length > 0 &&
+              pdfData.every((item) => resolveJobKitInfo(item.job, item.article).isKit)
+                ? '210mm'
+                : '297mm',
+            pointerEvents: 'none',
+          }}
         >
-          {pdfData && pdfData.length > 0 && pdfData.map((item, idx) => (
-            <ODLPrintTemplate
-              key={item.job.id || idx}
-              job={item.job}
-              article={item.article}
-              materials={item.materials}
-              printDate={item.printDate}
-              config={odlConfig}
-              qrRule={qrRule}
-              globalSettings={globalSettingsRef.current || globalSettings}
-              departments={departments}
-              phaseTemplates={phaseTemplates}
-              workCycles={workCycles}
-              contoLavoroMap={item.contoLavoroMap}
-              materialsByCode={item.materialsByCode}
-              articlesByCode={item.articlesByCode}
-              omitRootId={true}
-            />
-          ))}
+          {pdfData && pdfData.length > 0 && pdfData.map((item, idx) => {
+            const isKitItem = resolveJobKitInfo(item.job, item.article).isKit;
+            if (isKitItem) {
+              return (
+                <KitOdlPrintTemplate
+                  key={item.job.id || idx}
+                  job={item.job}
+                  article={item.article}
+                  materials={item.materials}
+                  printDate={item.printDate}
+                  config={odlConfig}
+                  qrRule={qrRule}
+                  globalSettings={globalSettingsRef.current || globalSettings}
+                  departments={departments}
+                  materialsByCode={item.materialsByCode}
+                  articlesByCode={item.articlesByCode}
+                  groupMode={activeKitPrintGroupMode}
+                  omitRootId={true}
+                />
+              );
+            }
+            return (
+              <ODLPrintTemplate
+                key={item.job.id || idx}
+                job={item.job}
+                article={item.article}
+                materials={item.materials}
+                printDate={item.printDate}
+                config={odlConfig}
+                qrRule={qrRule}
+                globalSettings={globalSettingsRef.current || globalSettings}
+                departments={departments}
+                phaseTemplates={phaseTemplates}
+                workCycles={workCycles}
+                contoLavoroMap={item.contoLavoroMap}
+                materialsByCode={item.materialsByCode}
+                articlesByCode={item.articlesByCode}
+                omitRootId={true}
+              />
+            );
+          })}
         </div>
 
         {/* =========================================================================

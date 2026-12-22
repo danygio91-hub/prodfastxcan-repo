@@ -362,6 +362,15 @@ export function QuickArticleEditDrawer({
                       Rep: {getArticleDefaultDepartment(currentArticle, effectiveDepartments)}
                     </Badge>
                   )}
+                  {currentArticle?.isKit && (
+                    <Badge
+                      variant="outline"
+                      className="border-indigo-500/50 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 text-xs px-2 py-0.5"
+                      title="Articolo configurato come KIT multi-posizione"
+                    >
+                      KIT ({currentArticle.kitPositions?.length || 0} pos.) — modifica in Anagrafica Articoli
+                    </Badge>
+                  )}
                 </SheetTitle>
                 <SheetDescription className="text-xs text-muted-foreground mt-1">
                   {isCreateModePending

@@ -1406,12 +1406,16 @@ export async function saveQuickJobOrder(data: {
             fallback: 'CP',
         });
         let expectedMinutesDefault = 0;
+        let kitSnapshot: { isKit?: boolean; kitPositions?: Article['kitPositions'] } = {};
 
         const artSnap = await adminDb.collection("articles").doc(articleCode.toUpperCase().trim()).get();
         if (artSnap.exists) {
             const artData = artSnap.data() as Article;
             workCycleId = artData.workCycleId || '';
             expectedMinutesDefault = artData.expectedMinutesDefault || 0;
+            if (artData.isKit && Array.isArray(artData.kitPositions) && artData.kitPositions.length > 0) {
+                kitSnapshot = { isKit: true, kitPositions: artData.kitPositions };
+            }
 
             // Eredita BOM (Distinta Base), Reparti e GlobalSettings in parallelo
             const compCodes = (artData.billOfMaterials || []).map(item => item.component.toUpperCase().trim());
@@ -1511,6 +1515,7 @@ export async function saveQuickJobOrder(data: {
             updatedAt: now.toISOString(),
             isPrinted: false,
             odlPrinted: false,
+            ...(kitSnapshot.isKit ? { isKit: true, kitPositions: kitSnapshot.kitPositions } : {}),
         };
 
         await docRef.set(newJob);
@@ -1776,6 +1781,9 @@ export async function saveManualMultiJobOrders(items: {
                 updatedAt: now.toISOString(),
                 isPrinted: false,
                 odlPrinted: false,
+                ...(artData.isKit && Array.isArray(artData.kitPositions) && artData.kitPositions.length > 0
+                    ? { isKit: true, kitPositions: artData.kitPositions }
+                    : {}),
             } as JobOrder);
         }
 
@@ -3709,6 +3717,8 @@ const ODL_JOB_SELECT_FIELDS: string[] = [
     'technicalDrawingUrl',
     'isPrinted',
     'odlPrinted',
+    'isKit',
+    'kitPositions',
 ];
 
 const ODL_ARTICLE_SELECT_FIELDS: string[] = [
@@ -3723,6 +3733,8 @@ const ODL_ARTICLE_SELECT_FIELDS: string[] = [
     'expectedMinutesDefault',
     'technicalNotes',
     'technicalDrawingUrl',
+    'isKit',
+    'kitPositions',
 ];
 
 export async function getOdlPrintData(

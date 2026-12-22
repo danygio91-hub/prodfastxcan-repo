@@ -22,14 +22,25 @@ import { Form, FormControl, FormField, FormItem, FormLabel, FormMessage } from "
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { Switch } from '@/components/ui/switch';
+import { Label } from '@/components/ui/label';
+import { Badge } from '@/components/ui/badge';
 import { ScrollArea } from '@/components/ui/scroll-area';
-import { PlusCircle, Trash2, Save, Loader2, Check, FileText, Upload, Image as ImageIcon, Ship, ExternalLink } from 'lucide-react';
+import { PlusCircle, Trash2, Save, Loader2, Check, FileText, Upload, Image as ImageIcon, Ship, ExternalLink, Layers } from 'lucide-react';
 import { Separator } from '@/components/ui/separator';
 import { ref, uploadBytes, getDownloadURL, deleteObject } from 'firebase/storage';
 import { storage } from '@/lib/firebase';
 
-import type { Article, Department, RawMaterial, WorkCycle } from '@/types';
+import type { Article, Department, KitPosition, RawMaterial, UnitOfMeasure, WorkCycle } from '@/types';
 import { saveArticle, getWorkCycles } from './actions';
+import { KitPositionsEditor } from './KitPositionsEditor';
+import {
+  aggregateKitPositionsToBom,
+  createEmptyKitPosition,
+  normalizeKitComponentCode,
+  sanitizeKitPositionsForFirestore,
+  type KitRawMaterialMeta,
+} from '@/lib/kit-article-utils';
 import { getDepartments } from '../department-management/actions';
 import { getRawMaterials, getMaterialsByCodes } from '../raw-material-management/actions';
 import { getGlobalSettings } from '@/lib/settings-actions';
@@ -177,12 +188,13 @@ export default function ArticleFormDialog({
       });
     }
 
-    if (article?.billOfMaterials) {
+    if (article?.billOfMaterials || article?.kitPositions) {
       const missingCodes = Array.from(
         new Set(
-          article.billOfMaterials
-            .map((i) => (i.component || '').trim().toUpperCase())
-            .filter((code) => code && !preloadedSet.has(code))
+          [
+            ...(article.billOfMaterials || []).map((i) => (i.component || '').trim().toUpperCase()),
+            ...(article.kitPositions || []).map((p) => (p.component || '').trim().toUpperCase()),
+          ].filter((code) => code && !preloadedSet.has(code))
         )
       );
       if (missingCodes.length > 0) {
@@ -252,6 +264,9 @@ export default function ArticleFormDialog({
   const [isDragOver, setIsDragOver] = useState(false);
   const [uploadedFileName, setUploadedFileName] = useState<string>('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [isKit, setIsKit] = useState<boolean>(false);
+  const [kitPositions, setKitPositions] = useState<KitPosition[]>([]);
+  const [missingCutPositionIds, setMissingCutPositionIds] = useState<Set<string>>(new Set());
 
   const articleIdentity = article?.id || article?.code || '';
   const expectedFingerprint = React.useMemo(() => {
@@ -272,6 +287,8 @@ export default function ArticleFormDialog({
       String(article.unitWeightKg ?? 0),
       String(article.packagingTareWeightKg ?? 0),
       JSON.stringify(article.billOfMaterials || []),
+      String(Boolean(article.isKit)),
+      JSON.stringify(article.kitPositions || []),
       String(availableWorkCycles.length),
       String(availableDepartments.length),
     ].join('|');
@@ -297,6 +314,9 @@ export default function ArticleFormDialog({
     setUploadedFileName('');
     if (article) {
       const mapped = mapArticleToQuickEditForm(article, availableWorkCycles, availableDepartments);
+      setIsKit(mapped.isKit);
+      setKitPositions(mapped.kitPositions);
+      setMissingCutPositionIds(new Set());
       form.reset({
         id: mapped.id,
         code: mapped.code,
@@ -312,6 +332,9 @@ export default function ArticleFormDialog({
         packagingTareWeightKg: mapped.packagingTareWeightKg,
       });
     } else {
+      setIsKit(false);
+      setKitPositions([]);
+      setMissingCutPositionIds(new Set());
       const defaultBOM = Array.from({ length: 5 }, () => ({
         component: '',
         unit: 'n' as const,
@@ -478,6 +501,126 @@ export default function ArticleFormDialog({
           secondaryWorkCycleId: Boolean(form.formState.dirtyFields.secondaryWorkCycleId),
         },
       });
+
+      if (isKit) {
+        const nonEmptyKitPositions = kitPositions.filter(
+          (p) => normalizeKitComponentCode(p.component).length > 0
+        );
+        if (nonEmptyKitPositions.length === 0) {
+          toast({
+            title: "Posizioni KIT mancanti",
+            description: "Inserisci almeno una posizione con codice materia prima per salvare un Articolo KIT.",
+            variant: "destructive",
+          });
+          setIsPending(false);
+          return;
+        }
+
+        const effectiveMaterialCache: Record<string, RawMaterial> = { ...materialCache };
+        const missingCodes = Array.from(
+          new Set(
+            nonEmptyKitPositions
+              .map((p) => normalizeKitComponentCode(p.component))
+              .filter((code) => code && !effectiveMaterialCache[code])
+          )
+        );
+        if (missingCodes.length > 0) {
+          try {
+            const fetchedMats = await getMaterialsByCodes(missingCodes);
+            fetchedMats.forEach((m) => {
+              if (m.code) effectiveMaterialCache[m.code.toUpperCase()] = m;
+            });
+            setMaterialCache((prev) => ({ ...prev, ...effectiveMaterialCache }));
+          } catch (fetchErr) {
+            console.warn('Avviso caricamento materiali mancanti pre-submit KIT:', fetchErr);
+          }
+        }
+
+        const missingCutIds = new Set<string>();
+        const metaMap = new Map<string, KitRawMaterialMeta>();
+        for (const pos of nonEmptyKitPositions) {
+          const compCode = normalizeKitComponentCode(pos.component);
+          const material = effectiveMaterialCache[compCode];
+          const typeConfig =
+            material && globalSettings
+              ? findMaterialTypeConfig(material.type, globalSettings)
+              : null;
+          const resolvedUnit = (material?.unitOfMeasure as UnitOfMeasure) || pos.unit || 'mt';
+          const requiresMandatoryCut = doesMaterialRequireCutLength(material, typeConfig, resolvedUnit);
+          metaMap.set(compCode, {
+            unitOfMeasure: resolvedUnit,
+            requiresCutLength: requiresMandatoryCut,
+          });
+          const cutVal = typeof pos.lunghezzaTaglioMm === 'number' ? pos.lunghezzaTaglioMm : 0;
+          if (requiresMandatoryCut && (!Number.isFinite(cutVal) || cutVal <= 0)) {
+            missingCutIds.add(pos.id);
+          }
+        }
+
+        setMissingCutPositionIds(missingCutIds);
+        if (missingCutIds.size > 0) {
+          toast({
+            title: "Verifica Posizioni KIT",
+            description: "Compila la L. Taglio (mm) obbligatoria per tutte le posizioni con materiale a lunghezza.",
+            variant: "destructive",
+          });
+          setIsPending(false);
+          return;
+        }
+
+        const sanitizedPositions = sanitizeKitPositionsForFirestore(
+          nonEmptyKitPositions,
+          (comp, fallback) =>
+            (effectiveMaterialCache[comp]?.unitOfMeasure as UnitOfMeasure) || fallback
+        );
+        const aggregatedBom = aggregateKitPositionsToBom(sanitizedPositions, metaMap);
+
+        const kitSavePayload = {
+          ...data,
+          id: article?.id || data.id,
+          defaultDepartmentId: routingFields.defaultDepartmentId,
+          defaultDepartmentCode: routingFields.defaultDepartmentCode,
+          department: routingFields.department,
+          workCycleId: routingFields.workCycleId,
+          secondaryWorkCycleId: routingFields.secondaryWorkCycleId,
+          isKit: true,
+          kitPositions: sanitizedPositions,
+          billOfMaterials: aggregatedBom,
+        };
+
+        const result = await saveArticle(kitSavePayload);
+        toast({
+          title: result.success ? "Successo" : "Errore",
+          description: result.message,
+          variant: result.success ? "default" : "destructive",
+        });
+        if (result.success) {
+          const canonicalCode = (data.code || '').toUpperCase().trim();
+          const updatedArticle: Article = {
+            ...(article || ({} as Article)),
+            ...(result.article || {}),
+            id: result.article?.id || article?.id || canonicalCode,
+            code: result.article?.code || canonicalCode,
+            defaultDepartmentId: routingFields.defaultDepartmentId,
+            defaultDepartmentCode: routingFields.defaultDepartmentCode,
+            department: routingFields.department,
+            billOfMaterials: (result.article?.billOfMaterials || aggregatedBom) as Article['billOfMaterials'],
+            isKit: true,
+            kitPositions: result.article?.kitPositions || sanitizedPositions,
+            workCycleId: routingFields.workCycleId,
+            secondaryWorkCycleId: routingFields.secondaryWorkCycleId,
+            technicalNotes: kitSavePayload.technicalNotes || '',
+            technicalDrawingUrl: kitSavePayload.technicalDrawingUrl || '',
+            packagingType: data.packagingType,
+            packingInstructions: data.packingInstructions,
+            unitWeightKg: data.unitWeightKg,
+            packagingTareWeightKg: data.packagingTareWeightKg,
+          };
+          onClose(true, updatedArticle, Object.values(effectiveMaterialCache));
+        }
+        return;
+      }
+
       const indexedNonEmptyRows = (data.billOfMaterials || [])
         .map((item, origIdx) => ({ item, origIdx }))
         .filter(({ item }) => item.component && item.component.trim() !== '');
@@ -545,6 +688,8 @@ export default function ArticleFormDialog({
         department: routingFields.department,
         workCycleId: routingFields.workCycleId,
         secondaryWorkCycleId: routingFields.secondaryWorkCycleId,
+        isKit: false,
+        kitPositions: [],
         billOfMaterials: nonEmptyRows.map((item) => {
           const compCode = (item.component || '').trim().toUpperCase();
           const material = effectiveMaterialCache[compCode];
@@ -589,6 +734,8 @@ export default function ArticleFormDialog({
           defaultDepartmentCode: routingFields.defaultDepartmentCode,
           department: routingFields.department,
           billOfMaterials: (filteredData.billOfMaterials || []) as Article['billOfMaterials'],
+          isKit: false,
+          kitPositions: [],
           workCycleId: routingFields.workCycleId,
           secondaryWorkCycleId: routingFields.secondaryWorkCycleId,
           technicalNotes: filteredData.technicalNotes || '',
@@ -747,240 +894,301 @@ export default function ArticleFormDialog({
                 )}
               />
             </div>
+            {/* Switch opzionale Articolo KIT BF (FASE 154) */}
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/20 px-3 py-2">
+              <div className="flex items-center gap-2.5">
+                <Switch
+                  id="article-is-kit-switch"
+                  checked={isKit}
+                  disabled={embedded && Boolean(article?.isKit)}
+                  onCheckedChange={(checked) => {
+                    setIsKit(checked);
+                    if (checked && kitPositions.length === 0) {
+                      setKitPositions([createEmptyKitPosition('1')]);
+                    }
+                  }}
+                />
+                <Label
+                  htmlFor="article-is-kit-switch"
+                  className="text-xs font-semibold cursor-pointer flex items-center gap-1.5"
+                >
+                  <Layers className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                  Articolo KIT (Multi-posizione)
+                </Label>
+                {isKit && (
+                  <Badge
+                    variant="outline"
+                    className="border-indigo-500/50 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 text-[10px]"
+                  >
+                    BOM MRP auto-aggregata · Stampa A4 Verticale
+                  </Badge>
+                )}
+              </div>
+              {embedded && article?.isKit && (
+                <span className="text-[11px] text-muted-foreground">
+                  KIT ({kitPositions.length} pos.) — modifica completa in Anagrafica Articoli
+                </span>
+              )}
+            </div>
           </div>
 
           <ScrollArea className="flex-1">
             <div className="p-4 space-y-4">
-              <h4 className="font-semibold text-sm uppercase tracking-wider text-muted-foreground">Componenti Distinta Base</h4>
-              {fields.map((field, index) => {
-                const currentValue = form.watch(`billOfMaterials.${index}.component`) || '';
-                const rowQty = Number(form.watch(`billOfMaterials.${index}.quantity`)) || 0;
-                const rowCut = Number(form.watch(`billOfMaterials.${index}.lunghezzaTaglioMm`)) || 0;
-                const rowScrap = Number(form.watch(`billOfMaterials.${index}.scrapPercentage`)) || 0;
-                const rowUnit = form.watch(`billOfMaterials.${index}.unit`) || 'n';
-                const componentMaterial = materialCache[currentValue.toUpperCase()];
-                const typeConfig = componentMaterial && globalSettings
-                  ? findMaterialTypeConfig(componentMaterial.type, globalSettings)
-                  : null;
-                const requiresCut = typeConfig ? typeConfig.requiresCutLength !== false : true;
-                const requiresMandatoryCut =
-                  Boolean(componentMaterial) &&
-                  doesMaterialRequireCutLength(componentMaterial, typeConfig, rowUnit);
-                const cutGuardrail = getCutLengthGuardrailStatus(rowCut);
-                const isMissingRequiredCut = requiresMandatoryCut && (!rowCut || rowCut <= 0);
-                const enableScrap = typeConfig?.enableScrap === true;
+              {isKit ? (
+                <KitPositionsEditor
+                  articleCode={form.watch('code') || article?.code || 'KIT'}
+                  positions={kitPositions}
+                  onChange={(next) => {
+                    setKitPositions(next);
+                    if (missingCutPositionIds.size > 0) setMissingCutPositionIds(new Set());
+                  }}
+                  materialCache={materialCache}
+                  onMaterialsResolved={(mats) => {
+                    setMaterialCache((prev) => {
+                      const next = { ...prev };
+                      mats.forEach((m) => {
+                        if (m.code) next[m.code.toUpperCase()] = m;
+                      });
+                      return next;
+                    });
+                  }}
+                  globalSettings={globalSettings}
+                  missingCutPositionIds={missingCutPositionIds}
+                />
+              ) : (
+                <>
+                  <h4 className="font-semibold text-sm uppercase tracking-wider text-muted-foreground">Componenti Distinta Base</h4>
+                  {fields.map((field, index) => {
+                    const currentValue = form.watch(`billOfMaterials.${index}.component`) || '';
+                    const rowQty = Number(form.watch(`billOfMaterials.${index}.quantity`)) || 0;
+                    const rowCut = Number(form.watch(`billOfMaterials.${index}.lunghezzaTaglioMm`)) || 0;
+                    const rowScrap = Number(form.watch(`billOfMaterials.${index}.scrapPercentage`)) || 0;
+                    const rowUnit = form.watch(`billOfMaterials.${index}.unit`) || 'n';
+                    const componentMaterial = materialCache[currentValue.toUpperCase()];
+                    const typeConfig = componentMaterial && globalSettings
+                      ? findMaterialTypeConfig(componentMaterial.type, globalSettings)
+                      : null;
+                    const requiresCut = typeConfig ? typeConfig.requiresCutLength !== false : true;
+                    const requiresMandatoryCut =
+                      Boolean(componentMaterial) &&
+                      doesMaterialRequireCutLength(componentMaterial, typeConfig, rowUnit);
+                    const cutGuardrail = getCutLengthGuardrailStatus(rowCut);
+                    const isMissingRequiredCut = requiresMandatoryCut && (!rowCut || rowCut <= 0);
+                    const enableScrap = typeConfig?.enableScrap === true;
 
-                return (
-                  <div key={field.id} className="grid grid-cols-12 gap-3 p-4 border rounded-lg relative bg-muted/10">
-                    <div className={cn("col-span-12", enableScrap && requiresCut ? "sm:col-span-3" : "sm:col-span-4")}>
-                      <FormField
-                        control={form.control}
-                        name={`billOfMaterials.${index}.component`}
-                        render={({ field }) => (
-                          <FormItem className="relative">
-                            <FormLabel className="flex items-center justify-between">
-                              <span>Componente</span>
-                              {componentMaterial && (
-                                <span className="text-[10px] text-green-600 dark:text-green-400 flex items-center font-normal truncate max-w-[150px]" title={componentMaterial.description}>
-                                  <Check className="h-3 w-3 mr-1 flex-shrink-0" />
-                                  <span className="truncate">{componentMaterial.description}</span>
+                    return (
+                      <div key={field.id} className="grid grid-cols-12 gap-3 p-4 border rounded-lg relative bg-muted/10">
+                        <div className={cn("col-span-12", enableScrap && requiresCut ? "sm:col-span-3" : "sm:col-span-4")}>
+                          <FormField
+                            control={form.control}
+                            name={`billOfMaterials.${index}.component`}
+                            render={({ field }) => (
+                              <FormItem className="relative">
+                                <FormLabel className="flex items-center justify-between">
+                                  <span>Componente</span>
+                                  {componentMaterial && (
+                                    <span className="text-[10px] text-green-600 dark:text-green-400 flex items-center font-normal truncate max-w-[150px]" title={componentMaterial.description}>
+                                      <Check className="h-3 w-3 mr-1 flex-shrink-0" />
+                                      <span className="truncate">{componentMaterial.description}</span>
+                                    </span>
+                                  )}
+                                </FormLabel>
+                                <FormControl>
+                                  <Input
+                                    {...(() => { const { ref: fieldRef, ...rest } = field; return rest; })()}
+                                    ref={(el) => {
+                                      field.ref(el);
+                                      if (el) bomRefs.current[`${index}-component`] = el;
+                                    }}
+                                    placeholder="Digita o incolla..."
+                                    className="font-mono uppercase"
+                                    autoComplete="off"
+                                    onFocus={() => { setFocusedIndex(index); handleSearch(currentValue); }}
+                                    onChange={(e) => {
+                                      const val = e.target.value.toUpperCase();
+                                      field.onChange(val);
+                                      handleSearch(val);
+                                    }}
+                                    onKeyDown={(e) => handleKeyDown(e, index, 'component')}
+                                  />
+                                </FormControl>
+                                <FormMessage />
+                              </FormItem>
+                            )}
+                          />
+                        </div>
+                        <div className="col-span-6 sm:col-span-2">
+                          <FormField
+                            control={form.control}
+                            name={`billOfMaterials.${index}.quantity`}
+                            render={({ field }) => (
+                              <FormItem>
+                                <FormLabel>Q.tà per Pz</FormLabel>
+                                <FormControl>
+                                  <Input
+                                    {...(() => { const { ref: fieldRef, ...rest } = field; return rest; })()}
+                                    ref={(el) => { field.ref(el); if (el) bomRefs.current[`${index}-quantity`] = el; }}
+                                    type="number"
+                                    step="any"
+                                    onWheel={(e) => e.currentTarget.blur()}
+                                    onKeyDown={(e) => handleKeyDown(e, index, 'quantity')}
+                                  />
+                                </FormControl>
+                                <FormMessage />
+                              </FormItem>
+                            )}
+                          />
+                        </div>
+
+                        {requiresCut && (
+                          <div className="col-span-6 sm:col-span-2 animate-in fade-in zoom-in duration-300">
+                            <FormField
+                              control={form.control}
+                              name={`billOfMaterials.${index}.lunghezzaTaglioMm`}
+                              render={({ field, fieldState }) => (
+                                <FormItem>
+                                  <FormLabel className={cn(isMissingRequiredCut && "text-destructive font-semibold")}>
+                                    L. Taglio (mm){requiresMandatoryCut ? ' *' : ''}
+                                  </FormLabel>
+                                  <FormControl>
+                                    <Input
+                                      {...(() => { const { ref: fieldRef, ...rest } = field; return rest; })()}
+                                      ref={(el) => { field.ref(el); if (el) bomRefs.current[`${index}-lunghezzaTaglioMm`] = el; }}
+                                      type="number"
+                                      step="any"
+                                      placeholder="-"
+                                      value={field.value ?? ''}
+                                      disabled={componentMaterial?.unitOfMeasure === 'n'}
+                                      onWheel={(e) => e.currentTarget.blur()}
+                                      onKeyDown={(e) => handleKeyDown(e, index, 'lunghezzaTaglioMm')}
+                                      className={cn(
+                                        (isMissingRequiredCut || fieldState.error) &&
+                                        "border-destructive focus-visible:ring-destructive",
+                                        !isMissingRequiredCut &&
+                                        !fieldState.error &&
+                                        cutGuardrail.level === 'warning' &&
+                                        "border-amber-500 focus-visible:ring-amber-500"
+                                      )}
+                                    />
+                                  </FormControl>
+                                  <FormMessage />
+                                  {!fieldState.error && isMissingRequiredCut && (
+                                    <p className="text-[11px] font-medium text-destructive">
+                                      Obbligatorio per calcolare i kg
+                                    </p>
+                                  )}
+                                  {!fieldState.error && cutGuardrail.level === 'warning' && (
+                                    <p className="text-[11px] font-medium text-amber-600 dark:text-amber-400">
+                                      {cutGuardrail.message}
+                                    </p>
+                                  )}
+                                </FormItem>
+                              )}
+                            />
+                          </div>
+                        )}
+
+                        {enableScrap && (
+                          <div className="col-span-6 sm:col-span-2 animate-in fade-in zoom-in duration-300">
+                            <FormField
+                              control={form.control}
+                              name={`billOfMaterials.${index}.scrapPercentage`}
+                              render={({ field }) => (
+                                <FormItem>
+                                  <FormLabel>Scarto (%)</FormLabel>
+                                  <FormControl>
+                                    <Input
+                                      {...(() => { const { ref: fieldRef, ...rest } = field; return rest; })()}
+                                      ref={(el) => { field.ref(el); if (el) bomRefs.current[`${index}-scrapPercentage`] = el; }}
+                                      type="number"
+                                      step="any"
+                                      min={0}
+                                      placeholder="0"
+                                      value={field.value ?? ''}
+                                      onWheel={(e) => e.currentTarget.blur()}
+                                      onKeyDown={(e) => handleKeyDown(e, index, 'scrapPercentage')}
+                                    />
+                                  </FormControl>
+                                  <FormMessage />
+                                </FormItem>
+                              )}
+                            />
+                          </div>
+                        )}
+
+                        <div className={cn("col-span-10", enableScrap && requiresCut ? "sm:col-span-2" : "sm:col-span-3")}>
+                          <FormField
+                            control={form.control}
+                            name={`billOfMaterials.${index}.note`}
+                            render={({ field }) => (
+                              <FormItem>
+                                <FormLabel>Note</FormLabel>
+                                <FormControl>
+                                  <Input
+                                    {...(() => { const { ref: fieldRef, ...rest } = field; return rest; })()}
+                                    ref={(el) => { field.ref(el); if (el) bomRefs.current[`${index}-note`] = el; }}
+                                    placeholder="..."
+                                    value={field.value ?? ''}
+                                    onKeyDown={(e) => handleKeyDown(e, index, 'note')}
+                                  />
+                                </FormControl>
+                                <FormMessage />
+                              </FormItem>
+                            )}
+                          />
+                        </div>
+
+                        <div className="col-span-2 sm:col-span-1 flex items-end pb-2">
+                          <Button type="button" variant="ghost" size="icon" onClick={() => remove(index)} className="text-destructive">
+                            <Trash2 className="h-4 w-4" />
+                          </Button>
+                        </div>
+
+                        {componentMaterial && (() => {
+                          const previewReq = calculateBOMRequirement(
+                            1,
+                            {
+                              quantity: rowQty,
+                              lunghezzaTaglioMm: requiresCut && rowCut > 0 ? rowCut : undefined,
+                              unit: (componentMaterial.unitOfMeasure as any) || rowUnit,
+                              scrapPercentage: enableScrap ? rowScrap : 0,
+                            },
+                            componentMaterial,
+                            (typeConfig || { defaultUnit: componentMaterial.unitOfMeasure || rowUnit }) as any
+                          );
+                          return (
+                            <div className="col-span-12 pt-2 border-t border-border/40 text-xs text-muted-foreground flex flex-wrap items-center gap-x-2 gap-y-1">
+                              <span className="font-mono font-semibold text-foreground/80">
+                                1 pz → Netto {previewReq.netInBaseUnits.toFixed(3)} {previewReq.baseUnit}
+                              </span>
+                              {previewReq.netWeightKg > 0 && previewReq.baseUnit !== 'kg' && (
+                                <span className="font-mono text-[11px]">({previewReq.netWeightKg.toFixed(3)} kg)</span>
+                              )}
+                              {previewReq.appliedScrapPercent > 0 && (
+                                <span className="font-mono font-semibold text-amber-600 dark:text-amber-400">
+                                  · +{previewReq.appliedScrapPercent}% → Approvv. {previewReq.totalInBaseUnits.toFixed(3)} {previewReq.baseUnit}
                                 </span>
                               )}
-                            </FormLabel>
-                            <FormControl>
-                              <Input
-                                {...(() => { const { ref: fieldRef, ...rest } = field; return rest; })()}
-                                ref={(el) => {
-                                  field.ref(el);
-                                  if (el) bomRefs.current[`${index}-component`] = el;
-                                }}
-                                placeholder="Digita o incolla..."
-                                className="font-mono uppercase"
-                                autoComplete="off"
-                                onFocus={() => { setFocusedIndex(index); handleSearch(currentValue); }}
-                                onChange={(e) => {
-                                  const val = e.target.value.toUpperCase();
-                                  field.onChange(val);
-                                  handleSearch(val);
-                                }}
-                                onKeyDown={(e) => handleKeyDown(e, index, 'component')}
-                              />
-                            </FormControl>
-                            <FormMessage />
-                          </FormItem>
-                        )}
-                      />
-                    </div>
-                    <div className="col-span-6 sm:col-span-2">
-                      <FormField
-                        control={form.control}
-                        name={`billOfMaterials.${index}.quantity`}
-                        render={({ field }) => (
-                          <FormItem>
-                            <FormLabel>Q.tà per Pz</FormLabel>
-                            <FormControl>
-                              <Input
-                                {...(() => { const { ref: fieldRef, ...rest } = field; return rest; })()}
-                                ref={(el) => { field.ref(el); if (el) bomRefs.current[`${index}-quantity`] = el; }}
-                                type="number"
-                                step="any"
-                                onWheel={(e) => e.currentTarget.blur()}
-                                onKeyDown={(e) => handleKeyDown(e, index, 'quantity')}
-                              />
-                            </FormControl>
-                            <FormMessage />
-                          </FormItem>
-                        )}
-                      />
-                    </div>
-
-                    {requiresCut && (
-                      <div className="col-span-6 sm:col-span-2 animate-in fade-in zoom-in duration-300">
-                        <FormField
-                          control={form.control}
-                          name={`billOfMaterials.${index}.lunghezzaTaglioMm`}
-                          render={({ field, fieldState }) => (
-                            <FormItem>
-                              <FormLabel className={cn(isMissingRequiredCut && "text-destructive font-semibold")}>
-                                L. Taglio (mm){requiresMandatoryCut ? ' *' : ''}
-                              </FormLabel>
-                              <FormControl>
-                                <Input
-                                  {...(() => { const { ref: fieldRef, ...rest } = field; return rest; })()}
-                                  ref={(el) => { field.ref(el); if (el) bomRefs.current[`${index}-lunghezzaTaglioMm`] = el; }}
-                                  type="number"
-                                  step="any"
-                                  placeholder="-"
-                                  value={field.value ?? ''}
-                                  disabled={componentMaterial?.unitOfMeasure === 'n'}
-                                  onWheel={(e) => e.currentTarget.blur()}
-                                  onKeyDown={(e) => handleKeyDown(e, index, 'lunghezzaTaglioMm')}
-                                  className={cn(
-                                    (isMissingRequiredCut || fieldState.error) &&
-                                    "border-destructive focus-visible:ring-destructive",
-                                    !isMissingRequiredCut &&
-                                    !fieldState.error &&
-                                    cutGuardrail.level === 'warning' &&
-                                    "border-amber-500 focus-visible:ring-amber-500"
-                                  )}
-                                />
-                              </FormControl>
-                              <FormMessage />
-                              {!fieldState.error && isMissingRequiredCut && (
-                                <p className="text-[11px] font-medium text-destructive">
-                                  Obbligatorio per calcolare i kg
-                                </p>
-                              )}
-                              {!fieldState.error && cutGuardrail.level === 'warning' && (
-                                <p className="text-[11px] font-medium text-amber-600 dark:text-amber-400">
-                                  {cutGuardrail.message}
-                                </p>
-                              )}
-                            </FormItem>
-                          )}
-                        />
+                            </div>
+                          );
+                        })()}
                       </div>
-                    )}
-
-                    {enableScrap && (
-                      <div className="col-span-6 sm:col-span-2 animate-in fade-in zoom-in duration-300">
-                        <FormField
-                          control={form.control}
-                          name={`billOfMaterials.${index}.scrapPercentage`}
-                          render={({ field }) => (
-                            <FormItem>
-                              <FormLabel>Scarto (%)</FormLabel>
-                              <FormControl>
-                                <Input
-                                  {...(() => { const { ref: fieldRef, ...rest } = field; return rest; })()}
-                                  ref={(el) => { field.ref(el); if (el) bomRefs.current[`${index}-scrapPercentage`] = el; }}
-                                  type="number"
-                                  step="any"
-                                  min={0}
-                                  placeholder="0"
-                                  value={field.value ?? ''}
-                                  onWheel={(e) => e.currentTarget.blur()}
-                                  onKeyDown={(e) => handleKeyDown(e, index, 'scrapPercentage')}
-                                />
-                              </FormControl>
-                              <FormMessage />
-                            </FormItem>
-                          )}
-                        />
-                      </div>
-                    )}
-
-                    <div className={cn("col-span-10", enableScrap && requiresCut ? "sm:col-span-2" : "sm:col-span-3")}>
-                      <FormField
-                        control={form.control}
-                        name={`billOfMaterials.${index}.note`}
-                        render={({ field }) => (
-                          <FormItem>
-                            <FormLabel>Note</FormLabel>
-                            <FormControl>
-                              <Input
-                                {...(() => { const { ref: fieldRef, ...rest } = field; return rest; })()}
-                                ref={(el) => { field.ref(el); if (el) bomRefs.current[`${index}-note`] = el; }}
-                                placeholder="..."
-                                value={field.value ?? ''}
-                                onKeyDown={(e) => handleKeyDown(e, index, 'note')}
-                              />
-                            </FormControl>
-                            <FormMessage />
-                          </FormItem>
-                        )}
-                      />
-                    </div>
-
-                    <div className="col-span-2 sm:col-span-1 flex items-end pb-2">
-                      <Button type="button" variant="ghost" size="icon" onClick={() => remove(index)} className="text-destructive">
-                        <Trash2 className="h-4 w-4" />
-                      </Button>
-                    </div>
-
-                    {componentMaterial && (() => {
-                      const previewReq = calculateBOMRequirement(
-                        1,
-                        {
-                          quantity: rowQty,
-                          lunghezzaTaglioMm: requiresCut && rowCut > 0 ? rowCut : undefined,
-                          unit: (componentMaterial.unitOfMeasure as any) || rowUnit,
-                          scrapPercentage: enableScrap ? rowScrap : 0,
-                        },
-                        componentMaterial,
-                        (typeConfig || { defaultUnit: componentMaterial.unitOfMeasure || rowUnit }) as any
-                      );
-                      return (
-                        <div className="col-span-12 pt-2 border-t border-border/40 text-xs text-muted-foreground flex flex-wrap items-center gap-x-2 gap-y-1">
-                          <span className="font-mono font-semibold text-foreground/80">
-                            1 pz → Netto {previewReq.netInBaseUnits.toFixed(3)} {previewReq.baseUnit}
-                          </span>
-                          {previewReq.netWeightKg > 0 && previewReq.baseUnit !== 'kg' && (
-                            <span className="font-mono text-[11px]">({previewReq.netWeightKg.toFixed(3)} kg)</span>
-                          )}
-                          {previewReq.appliedScrapPercent > 0 && (
-                            <span className="font-mono font-semibold text-amber-600 dark:text-amber-400">
-                              · +{previewReq.appliedScrapPercent}% → Approvv. {previewReq.totalInBaseUnits.toFixed(3)} {previewReq.baseUnit}
-                            </span>
-                          )}
-                        </div>
-                      );
-                    })()}
-                  </div>
-                )
-              })}
-              <Button
-                type="button"
-                variant="outline"
-                className="w-full mt-4 border-dashed"
-                onClick={() => {
-                  setLastRowAdded(fields.length);
-                  append({ component: '', unit: 'n', quantity: 1, lunghezzaTaglioMm: undefined, note: '' });
-                }}
-              >
-                <PlusCircle className="mr-2 h-4 w-4" />
-                Aggiungi Riga Componente
-              </Button>
+                    )
+                  })}
+                  <Button
+                    type="button"
+                    variant="outline"
+                    className="w-full mt-4 border-dashed"
+                    onClick={() => {
+                      setLastRowAdded(fields.length);
+                      append({ component: '', unit: 'n', quantity: 1, lunghezzaTaglioMm: undefined, note: '' });
+                    }}
+                  >
+                    <PlusCircle className="mr-2 h-4 w-4" />
+                    Aggiungi Riga Componente
+                  </Button>
+                </>
+              )}
 
               <Separator className="my-8" />
 

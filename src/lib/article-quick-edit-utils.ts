@@ -1,4 +1,4 @@
-import type { Article, ArticlePhaseTime, BillOfMaterialsItem, Department, WorkCycle } from '@/types';
+import type { Article, ArticlePhaseTime, BillOfMaterialsItem, Department, KitPosition, WorkCycle } from '@/types';
 import {
   NO_DEPARTMENT_VALUE,
   getArticleDefaultDepartment,
@@ -42,6 +42,8 @@ export interface QuickEditArticleFormState {
   expectedMinutesSecondary: number | '';
   phaseTimes: Record<string, ArticlePhaseTime>;
   phaseTimesSecondary: Record<string, ArticlePhaseTime>;
+  isKit: boolean;
+  kitPositions: KitPosition[];
 }
 
 /**
@@ -140,6 +142,8 @@ export function mapArticleToQuickEditForm(
       expectedMinutesSecondary: '',
       phaseTimes: {},
       phaseTimesSecondary: {},
+      isKit: false,
+      kitPositions: [],
     };
   }
 
@@ -173,6 +177,10 @@ export function mapArticleToQuickEditForm(
         : '',
     phaseTimes: article.phaseTimes ? { ...article.phaseTimes } : {},
     phaseTimesSecondary: article.phaseTimesSecondary ? { ...article.phaseTimesSecondary } : {},
+    isKit: Boolean(article.isKit),
+    kitPositions: Array.isArray(article.kitPositions)
+      ? article.kitPositions.map((p) => ({ ...p }))
+      : [],
   };
 }
 

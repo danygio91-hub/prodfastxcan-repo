@@ -1796,7 +1796,10 @@ export async function saveSmartJobOrder(data: {
             weekYear,
             targetWeek,
             createdAt: admin.firestore.Timestamp.now(),
-            updatedAt: admin.firestore.Timestamp.now()
+            updatedAt: admin.firestore.Timestamp.now(),
+            ...(article?.isKit && Array.isArray(article.kitPositions) && article.kitPositions.length > 0
+                ? { isKit: true, kitPositions: article.kitPositions }
+                : {}),
         };
 
         const finalJobData = sanitizeForFirestorePreservingTimestamps({

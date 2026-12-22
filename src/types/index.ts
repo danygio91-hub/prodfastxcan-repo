@@ -181,6 +181,9 @@ export interface JobOrder {
   mutedMaterials?: string[]; // FASE 44: Array di codici articolo silenziati per la singola commessa
   externalizedMaterials?: string[]; // FASE 45: Array di codici articolo inviati a terzisti (C.to Lavoro) per la singola commessa
   note?: string; // FASE 93: Nota rapida associata alla commessa (attese materiale, solleciti, alert)
+  // FASE 154: Snapshot opzionale Articolo KIT BF (multi-posizione)
+  isKit?: boolean;
+  kitPositions?: KitPosition[];
 }
 
 export type StatoOperatore = 'attivo' | 'inattivo' | 'in pausa';
@@ -288,6 +291,25 @@ export interface BillOfMaterialsItem {
   scrapPercentage?: number | null;
 }
 
+export interface KitPosition {
+  id: string;
+  positionCode: string; // es. "1", "2", "01", "A1" — riferimento sequenziale del PDF cliente
+  figureRef?: string; // es. "Fig. 1", "Tav. 2"
+  component: string; // codice materia prima da rawMaterials
+  unit: UnitOfMeasure; // 'n' | 'mt' | 'kg'
+  quantityPerKit: number; // pezzi/unità per 1 singolo KIT
+  lunghezzaTaglioMm?: number; // obbligatorio se la materia prima richiede taglio
+  drillingSame?: boolean; // default true: SX = DX
+  drillingSx?: string; // usato come valore unico quando drillingSame !== false
+  drillingDx?: string; // usato solo quando drillingSame === false
+  markingSame?: boolean; // default true: SX = DX
+  markingSx?: string; // usato come valore unico quando markingSame !== false
+  markingDx?: string; // usato solo quando markingSame === false
+  note?: string; // note / lavorazioni personalizzate di posizione
+  scrapPercentage?: number | null;
+  drawingUrl?: string; // opzionale: link PDF/immagine specifica di quella figura/posizione
+}
+
 export interface ArticlePhaseTime {
   expectedMinutesPerPiece: number;
   detectedMinutesPerPiece: number;
@@ -322,6 +344,9 @@ export interface Article {
     lastUpdate: any;
   };
   timesStatus?: 'GREEN' | 'AMBER' | 'RED';
+  // FASE 154: Articolo KIT BF (multi-posizione)
+  isKit?: boolean;
+  kitPositions?: KitPosition[];
 }
 
 export interface WorkGroup {
