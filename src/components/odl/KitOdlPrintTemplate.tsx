@@ -14,6 +14,7 @@ import { calculateBOMRequirement } from '@/lib/inventory-utils';
 import { isUnifiedOdlNumber } from '@/lib/odl-unification-utils';
 import {
   formatKitDualInstruction,
+  getVisibleKitPrintColumns,
   groupKitPositionsByComponent,
   normalizeKitComponentCode,
   resolveJobKitInfo,
@@ -375,6 +376,58 @@ function KitOdlPrintTemplate({
 
   const cellBorder = '1px solid #111111';
   const showComponentCol = groupMode === 'byPosition';
+  const visibleCols = useMemo(
+    () => getVisibleKitPrintColumns(kitInfo.kitPositions),
+    [kitInfo.kitPositions]
+  );
+
+  // Calcolo percentuali larghezza colonne pulite e bilanciate in base alle sole colonne valorizzate
+  const columnWidths = useMemo(() => {
+    const { showDrilling, showMarking, showNote } = visibleCols;
+    const extrasCount = (showDrilling ? 1 : 0) + (showMarking ? 1 : 0) + (showNote ? 1 : 0);
+
+    if (extrasCount === 0) {
+      // Kit compatto "solo materie prime + Q.tà + L. Taglio"
+      return showComponentCol
+        ? { pos: '14%', comp: '30%', qty: '20%', cut: '26%', drill: '0%', mark: '0%', note: '0%', check: '10%' }
+        : { pos: '22%', comp: '0%', qty: '28%', cut: '38%', drill: '0%', mark: '0%', note: '0%', check: '12%' };
+    }
+
+    const posW = showComponentCol ? 10 : 11;
+    const compW = showComponentCol ? 15 : 0;
+    const qtyW = showComponentCol ? 11 : 12;
+    const cutW = 12;
+    const checkW = 6;
+    const remaining = 100 - (posW + compW + qtyW + cutW + checkW);
+    const perExtra = Math.floor(remaining / extrasCount);
+    const remainder = remaining - perExtra * extrasCount;
+
+    let rem = remainder;
+    const alloc = (active: boolean) => {
+      if (!active) return '0%';
+      const w = perExtra + (rem > 0 ? 1 : 0);
+      if (rem > 0) rem--;
+      return `${w}%`;
+    };
+
+    return {
+      pos: `${posW}%`,
+      comp: `${compW}%`,
+      qty: `${qtyW}%`,
+      cut: `${cutW}%`,
+      drill: alloc(showDrilling),
+      mark: alloc(showMarking),
+      note: alloc(showNote),
+      check: `${checkW}%`,
+    };
+  }, [visibleCols, showComponentCol]);
+
+  const totalTableCols =
+    4 +
+    (showComponentCol ? 1 : 0) +
+    (visibleCols.showDrilling ? 1 : 0) +
+    (visibleCols.showMarking ? 1 : 0) +
+    (visibleCols.showNote ? 1 : 0);
 
   const renderDualCell = (same?: boolean, sx?: string, dx?: string) => {
     const info = formatKitDualInstruction(same, sx, dx);
@@ -858,14 +911,14 @@ function KitOdlPrintTemplate({
                 }}
               >
                 <colgroup>
-                  <col width={showComponentCol ? '9%' : '10%'} />
-                  {showComponentCol && <col width="14%" />}
-                  <col width={showComponentCol ? '10%' : '11%'} />
-                  <col width="11%" />
-                  <col width={showComponentCol ? '18%' : '22%'} />
-                  <col width={showComponentCol ? '17%' : '21%'} />
-                  <col width={showComponentCol ? '16%' : '20%'} />
-                  <col width="5%" />
+                  <col width={columnWidths.pos} />
+                  {showComponentCol && <col width={columnWidths.comp} />}
+                  <col width={columnWidths.qty} />
+                  <col width={columnWidths.cut} />
+                  {visibleCols.showDrilling && <col width={columnWidths.drill} />}
+                  {visibleCols.showMarking && <col width={columnWidths.mark} />}
+                  {visibleCols.showNote && <col width={columnWidths.note} />}
+                  <col width={columnWidths.check} />
                 </colgroup>
                 <thead>
                   <tr style={{ backgroundColor: '#111111', color: '#ffffff', fontSize: '7.4pt' }}>
@@ -875,9 +928,15 @@ function KitOdlPrintTemplate({
                     )}
                     <th style={{ border: cellBorder, padding: '1mm', textAlign: 'center' }}>Q.tà Tot.</th>
                     <th style={{ border: cellBorder, padding: '1mm', textAlign: 'right' }}>L. Taglio</th>
-                    <th style={{ border: cellBorder, padding: '1mm', textAlign: 'left' }}>Foratura</th>
-                    <th style={{ border: cellBorder, padding: '1mm', textAlign: 'left' }}>Marcatura</th>
-                    <th style={{ border: cellBorder, padding: '1mm', textAlign: 'left' }}>Note</th>
+                    {visibleCols.showDrilling && (
+                      <th style={{ border: cellBorder, padding: '1mm', textAlign: 'left' }}>Foratura</th>
+                    )}
+                    {visibleCols.showMarking && (
+                      <th style={{ border: cellBorder, padding: '1mm', textAlign: 'left' }}>Marcatura</th>
+                    )}
+                    {visibleCols.showNote && (
+                      <th style={{ border: cellBorder, padding: '1mm', textAlign: 'left' }}>Note</th>
+                    )}
                     <th style={{ border: cellBorder, padding: '1mm', textAlign: 'center' }}>☐</th>
                   </tr>
                 </thead>
@@ -896,7 +955,7 @@ function KitOdlPrintTemplate({
                           }}
                         >
                           <td
-                            colSpan={showComponentCol ? 8 : 7}
+                            colSpan={totalTableCols}
                             style={{
                               padding: '1.1mm 2mm',
                               fontWeight: 'bold',
@@ -994,15 +1053,21 @@ function KitOdlPrintTemplate({
                         >
                           {r.lunghezzaTaglioMm ? `${r.lunghezzaTaglioMm} mm` : '—'}
                         </td>
-                        <td style={{ border: cellBorder, padding: '1mm', verticalAlign: 'middle', wordBreak: 'break-word' }}>
-                          {renderDualCell(r.drillingSame, r.drillingSx, r.drillingDx)}
-                        </td>
-                        <td style={{ border: cellBorder, padding: '1mm', verticalAlign: 'middle', wordBreak: 'break-word' }}>
-                          {renderDualCell(r.markingSame, r.markingSx, r.markingDx)}
-                        </td>
-                        <td style={{ border: cellBorder, padding: '1mm', verticalAlign: 'middle', fontSize: '7.2pt', wordBreak: 'break-word' }}>
-                          {r.note || ''}
-                        </td>
+                        {visibleCols.showDrilling && (
+                          <td style={{ border: cellBorder, padding: '1mm', verticalAlign: 'middle', wordBreak: 'break-word' }}>
+                            {renderDualCell(r.drillingSame, r.drillingSx, r.drillingDx)}
+                          </td>
+                        )}
+                        {visibleCols.showMarking && (
+                          <td style={{ border: cellBorder, padding: '1mm', verticalAlign: 'middle', wordBreak: 'break-word' }}>
+                            {renderDualCell(r.markingSame, r.markingSx, r.markingDx)}
+                          </td>
+                        )}
+                        {visibleCols.showNote && (
+                          <td style={{ border: cellBorder, padding: '1mm', verticalAlign: 'middle', fontSize: '7.2pt', wordBreak: 'break-word' }}>
+                            {r.note || ''}
+                          </td>
+                        )}
                         <td
                           style={{
                             border: cellBorder,

@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 import { storage } from '@/lib/firebase';
 import { Button } from '@/components/ui/button';
@@ -11,6 +11,8 @@ import { Badge } from '@/components/ui/badge';
 import { Switch } from '@/components/ui/switch';
 import {
   Check,
+  ChevronDown,
+  ChevronUp,
   ClipboardPaste,
   Copy,
   ExternalLink,
@@ -19,6 +21,7 @@ import {
   Loader2,
   Plus,
   PlusCircle,
+  SlidersHorizontal,
   Trash2,
   Upload,
 } from 'lucide-react';
@@ -33,8 +36,8 @@ import {
 import {
   aggregateKitPositionsToBom,
   createEmptyKitPosition,
+  getKitPositionExtrasSummary,
   getNextKitPositionCode,
-  groupKitPositionsByComponent,
   normalizeKitComponentCode,
   parseKitPositionsFromPaste,
   sortKitPositions,
@@ -53,6 +56,14 @@ export interface KitPositionsEditorProps {
   missingCutPositionIds?: Set<string>;
 }
 
+interface ParentComponentBlock {
+  blockKey: string;
+  component: string;
+  rows: KitPosition[];
+  totalPiecesPerKit: number;
+  totalMmPerKit: number;
+}
+
 export function KitPositionsEditor({
   articleCode,
   positions,
@@ -64,15 +75,24 @@ export function KitPositionsEditor({
 }: KitPositionsEditorProps) {
   const { toast } = useToast();
 
-  const [viewMode, setViewMode] = useState<'byPosition' | 'byComponent'>('byPosition');
-  const [focusedRowId, setFocusedRowId] = useState<string | null>(null);
+  // Vista predefinita: Per Componente Padre (switchabile a Lista 1→N)
+  const [viewMode, setViewMode] = useState<'byComponent' | 'byPosition'>('byComponent');
+  // Switch globale Dettagli lavorazione: OFF di default (puramente visivo, non cancella mai dati)
+  const [showAllDetails, setShowAllDetails] = useState(false);
+  const [expandedRowIds, setExpandedRowIds] = useState<Set<string>>(new Set());
+
+  // Autocomplete materia prima (condiviso tra intestazioni blocco e righe in vista Lista 1→N)
+  const [focusedAutocompleteKey, setFocusedAutocompleteKey] = useState<string | null>(null);
   const [suggestions, setSuggestions] = useState<RawMaterial[]>([]);
   const [isSearching, setIsSearching] = useState(false);
   const searchTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Azione rapida "+ N righe stesso componente"
-  const [bulkCompCode, setBulkCompCode] = useState('');
-  const [bulkRowCount, setBulkRowCount] = useState('3');
+  // Per tracciare blocchi "nuovo componente" ancora senza codice (evita collisioni tra più blocchi vuoti)
+  const [draftGroupByRowId, setDraftGroupByRowId] = useState<Record<string, string>>({});
+
+  // Mini-popover "+ N righe" per blocco
+  const [bulkAddBlockKey, setBulkAddBlockKey] = useState<string | null>(null);
+  const [bulkAddCount, setBulkAddCount] = useState('3');
 
   // Box "Incolla da Excel"
   const [isPasteOpen, setIsPasteOpen] = useState(false);
@@ -81,6 +101,32 @@ export function KitPositionsEditor({
 
   // Upload disegno opzionale per singola posizione
   const [uploadingRowId, setUploadingRowId] = useState<string | null>(null);
+
+  // Ref focus rapido: Enter su L. Taglio -> focus su L. Taglio della nuova riga; + Componente -> focus input componente
+  const cutInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
+  const blockCompInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
+  const pendingFocusCutRowIdRef = useRef<string | null>(null);
+  const pendingFocusBlockKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (pendingFocusCutRowIdRef.current) {
+      const targetId = pendingFocusCutRowIdRef.current;
+      const el = cutInputRefs.current[targetId];
+      if (el) {
+        el.focus();
+        el.select();
+        pendingFocusCutRowIdRef.current = null;
+      }
+    }
+    if (pendingFocusBlockKeyRef.current) {
+      const targetBlock = pendingFocusBlockKeyRef.current;
+      const el = blockCompInputRefs.current[targetBlock];
+      if (el) {
+        el.focus();
+        pendingFocusBlockKeyRef.current = null;
+      }
+    }
+  }, [positions]);
 
   const rawMaterialMetaMap = useMemo(() => {
     const map = new Map<string, KitRawMaterialMeta>();
@@ -97,25 +143,42 @@ export function KitPositionsEditor({
     return map;
   }, [materialCache, globalSettings]);
 
-  const usedComponentPills = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const p of positions) {
-      const code = normalizeKitComponentCode(p.component);
-      if (!code) continue;
-      counts.set(code, (counts.get(code) || 0) + 1);
-    }
-    return Array.from(counts.entries()).map(([code, count]) => ({ code, count }));
-  }, [positions]);
-
   const aggregatedBomPreview = useMemo(
     () => aggregateKitPositionsToBom(positions, rawMaterialMetaMap),
     [positions, rawMaterialMetaMap]
   );
 
-  const groupedView = useMemo(
-    () => groupKitPositionsByComponent(positions, 1),
-    [positions]
-  );
+  // Costruzione blocchi Per Componente Padre preservando l'ordine naturale delle posizioni
+  const componentBlocks = useMemo<ParentComponentBlock[]>(() => {
+    const map = new Map<string, ParentComponentBlock>();
+    for (const pos of positions) {
+      const compUpper = normalizeKitComponentCode(pos.component);
+      const blockKey = compUpper || draftGroupByRowId[pos.id] || '__EMPTY__';
+      let block = map.get(blockKey);
+      if (!block) {
+        block = {
+          blockKey,
+          component: compUpper,
+          rows: [],
+          totalPiecesPerKit: 0,
+          totalMmPerKit: 0,
+        };
+        map.set(blockKey, block);
+      }
+      block.rows.push(pos);
+      const qty = Number(pos.quantityPerKit) || 0;
+      const cut = Number(pos.lunghezzaTaglioMm) || 0;
+      block.totalPiecesPerKit = Number((block.totalPiecesPerKit + qty).toFixed(4));
+      block.totalMmPerKit = Number((block.totalMmPerKit + qty * cut).toFixed(3));
+    }
+
+    return Array.from(map.values()).map((b) => ({
+      ...b,
+      rows: sortKitPositions(b.rows),
+    }));
+  }, [positions, draftGroupByRowId]);
+
+  const orderedRows = useMemo(() => sortKitPositions(positions), [positions]);
 
   const triggerMaterialSearch = (term: string) => {
     const clean = term.trim();
@@ -134,7 +197,7 @@ export function KitPositionsEditor({
       } finally {
         setIsSearching(false);
       }
-    }, 280);
+    }, 250);
   };
 
   const resolveUnitForCode = (code: string): UnitOfMeasure => {
@@ -148,46 +211,102 @@ export function KitPositionsEditor({
     onChange(positions.map((p) => (p.id === rowId ? { ...p, ...patch } : p)));
   };
 
-  const handleAddSingleRow = (prefillComponent: string = '') => {
+  const toggleRowExpanded = (rowId: string) => {
+    setExpandedRowIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(rowId)) next.delete(rowId);
+      else next.add(rowId);
+      return next;
+    });
+  };
+
+  const handleRenameBlockComponent = (block: ParentComponentBlock, nextCodeRaw: string, explicitUnit?: UnitOfMeasure) => {
+    const upper = nextCodeRaw.toUpperCase();
+    const knownMat = materialCache[upper.trim()];
+    const resolvedUnit = explicitUnit || (knownMat?.unitOfMeasure as UnitOfMeasure | undefined);
+    const rowIdSet = new Set(block.rows.map((r) => r.id));
+
+    onChange(
+      positions.map((p) => {
+        if (!rowIdSet.has(p.id)) return p;
+        return {
+          ...p,
+          component: upper,
+          ...(resolvedUnit ? { unit: resolvedUnit } : {}),
+        };
+      })
+    );
+  };
+
+  const handleAddPositionToBlock = (block: ParentComponentBlock, focusCutAfter = true) => {
     const nextCode = getNextKitPositionCode(positions);
-    const cleanComp = normalizeKitComponentCode(prefillComponent);
+    const cleanComp = normalizeKitComponentCode(block.component);
     const newRow = createEmptyKitPosition(
       nextCode,
       cleanComp,
       cleanComp ? resolveUnitForCode(cleanComp) : 'mt'
     );
+    if (!cleanComp && block.blockKey.startsWith('draft-')) {
+      setDraftGroupByRowId((prev) => ({ ...prev, [newRow.id]: block.blockKey }));
+    }
+    if (focusCutAfter) {
+      pendingFocusCutRowIdRef.current = newRow.id;
+    }
     onChange([...positions, newRow]);
   };
 
-  const handleAddBulkRows = async () => {
-    const cleanComp = normalizeKitComponentCode(bulkCompCode);
-    const count = Math.min(30, Math.max(1, Math.floor(Number(bulkRowCount) || 1)));
-
-    if (cleanComp && !materialCache[cleanComp]) {
-      try {
-        const fetched = await getMaterialsByCodes([cleanComp]);
-        if (fetched.length > 0) onMaterialsResolved(fetched);
-      } catch {
-        // non bloccante
-      }
-    }
-
-    const baseList = [...positions];
+  const handleAddMultipleToBlock = (block: ParentComponentBlock, countRaw: number) => {
+    const count = Math.min(30, Math.max(1, Math.floor(countRaw || 1)));
+    const cleanComp = normalizeKitComponentCode(block.component);
     const unit = cleanComp ? resolveUnitForCode(cleanComp) : 'mt';
+    const nextList = [...positions];
+    const draftAdditions: Record<string, string> = {};
+    let firstNewId: string | null = null;
+
     for (let i = 0; i < count; i++) {
-      const nextCode = getNextKitPositionCode(baseList);
-      baseList.push(createEmptyKitPosition(nextCode, cleanComp, unit));
+      const nextCode = getNextKitPositionCode(nextList);
+      const row = createEmptyKitPosition(nextCode, cleanComp, unit);
+      if (i === 0) firstNewId = row.id;
+      if (!cleanComp && block.blockKey.startsWith('draft-')) {
+        draftAdditions[row.id] = block.blockKey;
+      }
+      nextList.push(row);
     }
-    onChange(baseList);
+
+    if (Object.keys(draftAdditions).length > 0) {
+      setDraftGroupByRowId((prev) => ({ ...prev, ...draftAdditions }));
+    }
+    if (firstNewId) {
+      pendingFocusCutRowIdRef.current = firstNewId;
+    }
+    onChange(nextList);
+    setBulkAddBlockKey(null);
   };
 
-  const handleDuplicateRow = (source: KitPosition) => {
+  const handleAddNewComponentBlock = () => {
+    const draftKey = `draft-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+    const nextCode = getNextKitPositionCode(positions);
+    const newRow = createEmptyKitPosition(nextCode, '', 'mt');
+    setDraftGroupByRowId((prev) => ({ ...prev, [newRow.id]: draftKey }));
+    pendingFocusBlockKeyRef.current = draftKey;
+    onChange([...positions, newRow]);
+  };
+
+  const handleDeleteBlock = (block: ParentComponentBlock) => {
+    const rowIdSet = new Set(block.rows.map((r) => r.id));
+    onChange(positions.filter((p) => !rowIdSet.has(p.id)));
+  };
+
+  const handleDuplicateRow = (source: KitPosition, draftKey?: string) => {
     const nextCode = getNextKitPositionCode(positions);
     const clone: KitPosition = {
       ...source,
       id: `kitpos-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       positionCode: nextCode,
     };
+    if (!normalizeKitComponentCode(source.component) && draftKey?.startsWith('draft-')) {
+      setDraftGroupByRowId((prev) => ({ ...prev, [clone.id]: draftKey }));
+    }
     onChange([...positions, clone]);
   };
 
@@ -268,234 +387,29 @@ export function KitPositionsEditor({
     }
   };
 
-  const renderPositionCard = (row: KitPosition) => {
-    const compUpper = normalizeKitComponentCode(row.component);
-    const mat = materialCache[compUpper];
-    const typeCfg = mat && globalSettings ? findMaterialTypeConfig(mat.type, globalSettings) : null;
-    const resolvedUnit = (mat?.unitOfMeasure as UnitOfMeasure) || row.unit || 'mt';
-    const requiresCut = typeCfg ? typeCfg.requiresCutLength !== false : resolvedUnit !== 'n';
-    const requiresMandatoryCut =
-      Boolean(mat) && doesMaterialRequireCutLength(mat, typeCfg, resolvedUnit);
-    const cutVal = Number(row.lunghezzaTaglioMm) || 0;
-    const isMissingCut =
-      (requiresMandatoryCut && cutVal <= 0) || Boolean(missingCutPositionIds?.has(row.id));
-    const cutGuardrail = getCutLengthGuardrailStatus(cutVal);
-    const enableScrap = typeCfg?.enableScrap === true;
-
+  const renderDetailsPanel = (row: KitPosition) => {
     const drillingSame = row.drillingSame !== false;
     const markingSame = row.markingSame !== false;
 
     return (
-      <div
-        key={row.id}
-        className={cn(
-          'p-3 rounded-lg border bg-card/80 space-y-2.5 transition-colors',
-          isMissingCut && 'border-destructive/70 bg-destructive/[0.03]'
-        )}
-      >
-        {/* Riga 1: Pos, Fig, Componente, Q.tà, L. Taglio, Scarto, Azioni */}
-        <div className="grid grid-cols-12 gap-2 items-start">
-          <div className="col-span-3 sm:col-span-1">
-            <Label className="text-[11px] text-muted-foreground">Pos.</Label>
-            <Input
-              value={row.positionCode}
-              onChange={(e) => updateRow(row.id, { positionCode: e.target.value })}
-              placeholder="1"
-              className="h-8 text-xs font-mono font-bold px-2"
-            />
-          </div>
-
-          <div className="col-span-4 sm:col-span-1">
+      <div className="px-3 py-2.5 bg-muted/25 border-t border-border/50 space-y-2">
+        <div className="grid grid-cols-1 md:grid-cols-12 gap-2 items-start">
+          {/* Rif. Figura */}
+          <div className="md:col-span-2">
             <Label className="text-[11px] text-muted-foreground">Rif. Fig.</Label>
             <Input
               value={row.figureRef || ''}
               onChange={(e) => updateRow(row.id, { figureRef: e.target.value })}
-              placeholder="Fig. 1"
-              className="h-8 text-xs px-2"
+              placeholder="Es. Fig. 1"
+              className="h-7 text-xs px-2 mt-0.5"
             />
           </div>
 
-          <div className={cn('col-span-12 relative', enableScrap ? 'sm:col-span-3' : 'sm:col-span-4')}>
-            <Label className="text-[11px] text-muted-foreground flex items-center justify-between gap-1">
-              <span>Materia Prima</span>
-              {mat && (
-                <span
-                  className="text-[10px] text-emerald-600 dark:text-emerald-400 flex items-center truncate max-w-[140px]"
-                  title={mat.description}
-                >
-                  <Check className="h-3 w-3 mr-0.5 shrink-0" />
-                  <span className="truncate">{mat.description}</span>
-                </span>
-              )}
-            </Label>
-            <Input
-              value={row.component}
-              onFocus={() => {
-                setFocusedRowId(row.id);
-                triggerMaterialSearch(row.component);
-              }}
-              onBlur={() => {
-                setTimeout(() => {
-                  setFocusedRowId((prev) => (prev === row.id ? null : prev));
-                }, 180);
-              }}
-              onChange={(e) => {
-                const upper = e.target.value.toUpperCase();
-                const known = materialCache[upper.trim()];
-                updateRow(row.id, {
-                  component: upper,
-                  ...(known?.unitOfMeasure ? { unit: known.unitOfMeasure as UnitOfMeasure } : {}),
-                });
-                triggerMaterialSearch(upper);
-              }}
-              placeholder="Es. 32X1X2R..."
-              autoComplete="off"
-              className="h-8 text-xs font-mono uppercase"
-            />
-            {focusedRowId === row.id && (suggestions.length > 0 || isSearching) && (
-              <div className="absolute left-0 right-0 top-[54px] z-50 max-h-48 overflow-y-auto rounded-md border bg-popover shadow-lg text-xs">
-                {isSearching ? (
-                  <div className="p-2 text-muted-foreground flex items-center gap-1.5">
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" /> Ricerca...
-                  </div>
-                ) : (
-                  suggestions.map((m) => (
-                    <button
-                      key={m.id}
-                      type="button"
-                      className="w-full text-left px-2.5 py-1.5 hover:bg-accent flex items-center justify-between gap-2"
-                      onMouseDown={(e) => {
-                        e.preventDefault();
-                        updateRow(row.id, {
-                          component: m.code.toUpperCase(),
-                          unit: (m.unitOfMeasure as UnitOfMeasure) || 'mt',
-                        });
-                        setFocusedRowId(null);
-                      }}
-                    >
-                      <span className="font-mono font-semibold">{m.code}</span>
-                      <span className="text-[11px] text-muted-foreground truncate">
-                        {m.description} ({m.unitOfMeasure})
-                      </span>
-                    </button>
-                  ))
-                )}
-              </div>
-            )}
-          </div>
-
-          <div className="col-span-5 sm:col-span-2">
-            <Label className="text-[11px] text-muted-foreground">Q.tà / KIT</Label>
-            <Input
-              type="number"
-              step="any"
-              min={0}
-              value={row.quantityPerKit ?? ''}
-              onWheel={(e) => e.currentTarget.blur()}
-              onChange={(e) =>
-                updateRow(row.id, {
-                  quantityPerKit: e.target.value === '' ? 0 : Number(e.target.value),
-                })
-              }
-              className="h-8 text-xs font-mono"
-            />
-          </div>
-
-          <div className="col-span-7 sm:col-span-2">
-            <Label
-              className={cn(
-                'text-[11px]',
-                isMissingCut ? 'text-destructive font-semibold' : 'text-muted-foreground'
-              )}
-            >
-              L. Taglio (mm){requiresMandatoryCut ? ' *' : ''}
-            </Label>
-            <Input
-              type="number"
-              step="any"
-              min={0}
-              disabled={!requiresCut && mat?.unitOfMeasure === 'n'}
-              placeholder={requiresCut ? 'Es. 850' : 'N/A'}
-              value={row.lunghezzaTaglioMm ?? ''}
-              onWheel={(e) => e.currentTarget.blur()}
-              onChange={(e) =>
-                updateRow(row.id, {
-                  lunghezzaTaglioMm:
-                    e.target.value === '' ? undefined : Number(e.target.value),
-                })
-              }
-              className={cn(
-                'h-8 text-xs font-mono',
-                isMissingCut && 'border-destructive focus-visible:ring-destructive',
-                !isMissingCut &&
-                  cutGuardrail.level === 'warning' &&
-                  'border-amber-500 focus-visible:ring-amber-500'
-              )}
-            />
-            {isMissingCut && (
-              <p className="text-[10px] font-medium text-destructive mt-0.5">
-                Obbligatorio per calcolare i kg
-              </p>
-            )}
-            {!isMissingCut && cutGuardrail.level === 'warning' && (
-              <p className="text-[10px] font-medium text-amber-600 dark:text-amber-400 mt-0.5">
-                {cutGuardrail.message}
-              </p>
-            )}
-          </div>
-
-          {enableScrap && (
-            <div className="col-span-4 sm:col-span-1">
-              <Label className="text-[11px] text-muted-foreground">Scarto %</Label>
-              <Input
-                type="number"
-                step="any"
-                min={0}
-                placeholder="0"
-                value={row.scrapPercentage ?? ''}
-                onWheel={(e) => e.currentTarget.blur()}
-                onChange={(e) =>
-                  updateRow(row.id, {
-                    scrapPercentage:
-                      e.target.value === '' ? null : Number(e.target.value),
-                  })
-                }
-                className="h-8 text-xs font-mono px-2"
-              />
-            </div>
-          )}
-
-          <div className="col-span-12 sm:col-span-2 flex items-end justify-end gap-1 pt-4">
-            <Button
-              type="button"
-              variant="outline"
-              size="icon"
-              className="h-8 w-8"
-              title="Duplica riga"
-              onClick={() => handleDuplicateRow(row)}
-            >
-              <Copy className="h-3.5 w-3.5" />
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              className="h-8 w-8 text-destructive hover:text-destructive"
-              title="Elimina posizione"
-              onClick={() => handleDeleteRow(row.id)}
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-            </Button>
-          </div>
-        </div>
-
-        {/* Riga 2: Foratura SX/DX e Marcatura SX/DX */}
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-1 border-t border-border/40">
-          {/* Foratura */}
-          <div className="space-y-1">
+          {/* Foratura SX/DX */}
+          <div className="md:col-span-5 space-y-1">
             <div className="flex items-center justify-between gap-2">
-              <Label className="text-[11px] font-medium text-muted-foreground">Foratura</Label>
-              <label className="flex items-center gap-1.5 text-[11px] cursor-pointer select-none">
+              <Label className="text-[11px] text-muted-foreground">Foratura</Label>
+              <label className="flex items-center gap-1 text-[10px] cursor-pointer select-none">
                 <Switch
                   checked={drillingSame}
                   onCheckedChange={(checked) =>
@@ -514,7 +428,7 @@ export function KitPositionsEditor({
                 value={row.drillingSx || ''}
                 onChange={(e) => updateRow(row.id, { drillingSx: e.target.value })}
                 placeholder="Es. 2x Ø10,5 (uguale SX e DX)"
-                className="h-8 text-xs"
+                className="h-7 text-xs"
               />
             ) : (
               <div className="grid grid-cols-2 gap-1.5">
@@ -522,23 +436,23 @@ export function KitPositionsEditor({
                   value={row.drillingSx || ''}
                   onChange={(e) => updateRow(row.id, { drillingSx: e.target.value })}
                   placeholder="Foratura SX..."
-                  className="h-8 text-xs"
+                  className="h-7 text-xs"
                 />
                 <Input
                   value={row.drillingDx || ''}
                   onChange={(e) => updateRow(row.id, { drillingDx: e.target.value })}
                   placeholder="Foratura DX..."
-                  className="h-8 text-xs"
+                  className="h-7 text-xs"
                 />
               </div>
             )}
           </div>
 
-          {/* Marcatura */}
-          <div className="space-y-1">
+          {/* Marcatura SX/DX */}
+          <div className="md:col-span-5 space-y-1">
             <div className="flex items-center justify-between gap-2">
-              <Label className="text-[11px] font-medium text-muted-foreground">Marcatura</Label>
-              <label className="flex items-center gap-1.5 text-[11px] cursor-pointer select-none">
+              <Label className="text-[11px] text-muted-foreground">Marcatura</Label>
+              <label className="flex items-center gap-1 text-[10px] cursor-pointer select-none">
                 <Switch
                   checked={markingSame}
                   onCheckedChange={(checked) =>
@@ -557,7 +471,7 @@ export function KitPositionsEditor({
                 value={row.markingSx || ''}
                 onChange={(e) => updateRow(row.id, { markingSx: e.target.value })}
                 placeholder="Es. L1 / PE (uguale SX e DX)"
-                className="h-8 text-xs"
+                className="h-7 text-xs"
               />
             ) : (
               <div className="grid grid-cols-2 gap-1.5">
@@ -565,20 +479,20 @@ export function KitPositionsEditor({
                   value={row.markingSx || ''}
                   onChange={(e) => updateRow(row.id, { markingSx: e.target.value })}
                   placeholder="Marcatura SX..."
-                  className="h-8 text-xs"
+                  className="h-7 text-xs"
                 />
                 <Input
                   value={row.markingDx || ''}
                   onChange={(e) => updateRow(row.id, { markingDx: e.target.value })}
                   placeholder="Marcatura DX..."
-                  className="h-8 text-xs"
+                  className="h-7 text-xs"
                 />
               </div>
             )}
           </div>
         </div>
 
-        {/* Riga 3: Note posizione + Disegno posizione opzionale */}
+        {/* Note + Disegno opzionale */}
         <div className="grid grid-cols-1 md:grid-cols-12 gap-2 items-center">
           <div className="md:col-span-7">
             <Input
@@ -641,28 +555,279 @@ export function KitPositionsEditor({
     );
   };
 
-  const orderedRows = useMemo(() => sortKitPositions(positions), [positions]);
+  const renderCompactRow = (params: {
+    row: KitPosition;
+    showComponentField: boolean;
+    onEnterOnLastCut?: () => void;
+    draftKey?: string;
+    enableScrapOverride?: boolean;
+  }) => {
+    const { row, showComponentField, onEnterOnLastCut, draftKey, enableScrapOverride } = params;
+    const compUpper = normalizeKitComponentCode(row.component);
+    const mat = materialCache[compUpper];
+    const typeCfg = mat && globalSettings ? findMaterialTypeConfig(mat.type, globalSettings) : null;
+    const resolvedUnit = (mat?.unitOfMeasure as UnitOfMeasure) || row.unit || 'mt';
+    const requiresCut = typeCfg ? typeCfg.requiresCutLength !== false : resolvedUnit !== 'n';
+    const requiresMandatoryCut =
+      Boolean(mat) && doesMaterialRequireCutLength(mat, typeCfg, resolvedUnit);
+    const cutVal = Number(row.lunghezzaTaglioMm) || 0;
+    const isMissingCut =
+      (requiresMandatoryCut && cutVal <= 0) || Boolean(missingCutPositionIds?.has(row.id));
+    const cutGuardrail = getCutLengthGuardrailStatus(cutVal);
+    const enableScrap = enableScrapOverride ?? (typeCfg?.enableScrap === true);
+
+    const extras = getKitPositionExtrasSummary(row);
+    const isRowExpanded = showAllDetails || expandedRowIds.has(row.id);
+    const autoKey = `row-${row.id}`;
+
+    return (
+      <div
+        key={row.id}
+        className={cn(
+          'border-b last:border-b-0 transition-colors',
+          isMissingCut && 'bg-destructive/[0.04]'
+        )}
+      >
+        <div className="px-2.5 py-1.5 flex flex-wrap sm:flex-nowrap items-center gap-2">
+          {/* Pos. (stretto) */}
+          <div className="w-16 shrink-0">
+            <Input
+              value={row.positionCode}
+              onChange={(e) => updateRow(row.id, { positionCode: e.target.value })}
+              placeholder="1"
+              aria-label="Posizione"
+              className="h-8 text-xs font-mono font-bold text-center px-1.5"
+            />
+          </div>
+
+          {/* Materia Prima (solo in vista Lista 1→N) */}
+          {showComponentField && (
+            <div className="w-40 sm:w-44 relative shrink-0">
+              <Input
+                value={row.component}
+                onFocus={() => {
+                  setFocusedAutocompleteKey(autoKey);
+                  triggerMaterialSearch(row.component);
+                }}
+                onBlur={() => {
+                  setTimeout(() => {
+                    setFocusedAutocompleteKey((prev) => (prev === autoKey ? null : prev));
+                  }, 180);
+                }}
+                onChange={(e) => {
+                  const upper = e.target.value.toUpperCase();
+                  const known = materialCache[upper.trim()];
+                  updateRow(row.id, {
+                    component: upper,
+                    ...(known?.unitOfMeasure ? { unit: known.unitOfMeasure as UnitOfMeasure } : {}),
+                  });
+                  triggerMaterialSearch(upper);
+                }}
+                placeholder="Materia prima..."
+                autoComplete="off"
+                className="h-8 text-xs font-mono uppercase"
+              />
+              {focusedAutocompleteKey === autoKey && (suggestions.length > 0 || isSearching) && (
+                <div className="absolute left-0 right-0 top-[34px] z-50 max-h-48 overflow-y-auto rounded-md border bg-popover shadow-lg text-xs">
+                  {isSearching ? (
+                    <div className="p-2 text-muted-foreground flex items-center gap-1.5">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" /> Ricerca...
+                    </div>
+                  ) : (
+                    suggestions.map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        className="w-full text-left px-2.5 py-1.5 hover:bg-accent flex items-center justify-between gap-2"
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          updateRow(row.id, {
+                            component: m.code.toUpperCase(),
+                            unit: (m.unitOfMeasure as UnitOfMeasure) || 'mt',
+                          });
+                          setFocusedAutocompleteKey(null);
+                        }}
+                      >
+                        <span className="font-mono font-semibold">{m.code}</span>
+                        <span className="text-[11px] text-muted-foreground truncate">
+                          {m.description}
+                        </span>
+                      </button>
+                    ))
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Q.tà / KIT (stretto) */}
+          <div className="w-20 shrink-0">
+            <Input
+              type="number"
+              step="any"
+              min={0}
+              value={row.quantityPerKit ?? ''}
+              aria-label="Quantità per KIT"
+              onWheel={(e) => e.currentTarget.blur()}
+              onChange={(e) =>
+                updateRow(row.id, {
+                  quantityPerKit: e.target.value === '' ? 0 : Number(e.target.value),
+                })
+              }
+              className="h-8 text-xs font-mono text-right px-2"
+            />
+          </div>
+
+          {/* L. Taglio (mm) */}
+          <div className="w-32 sm:w-36 shrink-0">
+            <Input
+              ref={(el) => {
+                cutInputRefs.current[row.id] = el;
+              }}
+              type="number"
+              step="any"
+              min={0}
+              disabled={!requiresCut && mat?.unitOfMeasure === 'n'}
+              placeholder={requiresCut ? 'mm (Enter = +1)' : 'N/A'}
+              aria-label="Lunghezza taglio in millimetri"
+              value={row.lunghezzaTaglioMm ?? ''}
+              onWheel={(e) => e.currentTarget.blur()}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && onEnterOnLastCut) {
+                  e.preventDefault();
+                  onEnterOnLastCut();
+                }
+              }}
+              onChange={(e) =>
+                updateRow(row.id, {
+                  lunghezzaTaglioMm:
+                    e.target.value === '' ? undefined : Number(e.target.value),
+                })
+              }
+              className={cn(
+                'h-8 text-xs font-mono text-right px-2',
+                isMissingCut && 'border-destructive focus-visible:ring-destructive',
+                !isMissingCut &&
+                  cutGuardrail.level === 'warning' &&
+                  'border-amber-500 focus-visible:ring-amber-500'
+              )}
+            />
+          </div>
+
+          {/* Scarto % (solo se abilitato per la tipologia) */}
+          {enableScrap && (
+            <div className="w-16 shrink-0">
+              <Input
+                type="number"
+                step="any"
+                min={0}
+                placeholder="0%"
+                aria-label="Scarto percentuale"
+                value={row.scrapPercentage ?? ''}
+                onWheel={(e) => e.currentTarget.blur()}
+                onChange={(e) =>
+                  updateRow(row.id, {
+                    scrapPercentage: e.target.value === '' ? null : Number(e.target.value),
+                  })
+                }
+                className="h-8 text-xs font-mono text-right px-1.5"
+              />
+            </div>
+          )}
+
+          {/* Indicatori inline (avvisi taglio + pillole dettagli quando compressi) */}
+          <div className="flex-1 min-w-[60px] flex items-center gap-1 flex-wrap">
+            {isMissingCut && (
+              <span className="text-[10px] font-medium text-destructive">
+                Taglio obbligatorio
+              </span>
+            )}
+            {!isMissingCut && cutGuardrail.level === 'warning' && (
+              <span className="text-[10px] font-medium text-amber-600 dark:text-amber-400">
+                {cutGuardrail.message}
+              </span>
+            )}
+            {!isRowExpanded && extras.hasAny && (
+              <div className="flex items-center gap-1 flex-wrap">
+                {extras.tags.map((tag) => (
+                  <Badge
+                    key={tag}
+                    variant="outline"
+                    className="h-5 px-1.5 text-[10px] border-amber-500/50 bg-amber-500/10 text-amber-800 dark:text-amber-300 font-normal"
+                  >
+                    {tag}
+                  </Badge>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Azioni compatte: Dettagli toggle + Duplica + Elimina */}
+          <div className="flex items-center gap-1 shrink-0 ml-auto">
+            <Button
+              type="button"
+              variant={isRowExpanded ? 'secondary' : 'ghost'}
+              size="icon"
+              className="h-7 w-7 relative"
+              title={
+                isRowExpanded
+                  ? 'Nascondi dettagli lavorazione'
+                  : extras.hasAny
+                    ? `Mostra/modifica dettagli (${extras.tags.join(', ')})`
+                    : 'Aggiungi dettagli lavorazione (Foratura, Marcatura, Note...)'
+              }
+              disabled={showAllDetails}
+              onClick={() => toggleRowExpanded(row.id)}
+            >
+              {isRowExpanded ? (
+                <ChevronUp className="h-3.5 w-3.5" />
+              ) : (
+                <SlidersHorizontal className="h-3.5 w-3.5" />
+              )}
+              {!isRowExpanded && extras.hasAny && (
+                <span className="absolute top-1 right-1 h-1.5 w-1.5 rounded-full bg-amber-500" />
+              )}
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="h-7 w-7"
+              title="Duplica riga"
+              onClick={() => handleDuplicateRow(row, draftKey)}
+            >
+              <Copy className="h-3.5 w-3.5" />
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="h-7 w-7 text-destructive hover:text-destructive"
+              title="Elimina posizione"
+              onClick={() => handleDeleteRow(row.id)}
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </Button>
+          </div>
+        </div>
+
+        {isRowExpanded && renderDetailsPanel(row)}
+      </div>
+    );
+  };
 
   return (
     <div className="space-y-4">
-      {/* Toolbar KIT: Vista + Incolla Excel + + N righe */}
-      <div className="rounded-lg border bg-muted/20 p-3 space-y-3">
+      {/* Toolbar superiore compatta */}
+      <div className="rounded-lg border bg-muted/20 p-3 space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <h4 className="font-semibold text-sm uppercase tracking-wider text-foreground">
               Posizioni KIT ({positions.length})
             </h4>
+
+            {/* Switch Vista: Per Componente (default) ↔ Lista 1→N */}
             <div className="inline-flex rounded-md border bg-background p-0.5">
-              <Button
-                type="button"
-                size="sm"
-                variant={viewMode === 'byPosition' ? 'default' : 'ghost'}
-                className="h-7 px-2 text-xs gap-1"
-                onClick={() => setViewMode('byPosition')}
-              >
-                <ListOrdered className="h-3.5 w-3.5" />
-                Ordine Posizioni (1→N)
-              </Button>
               <Button
                 type="button"
                 size="sm"
@@ -671,79 +836,54 @@ export function KitPositionsEditor({
                 onClick={() => setViewMode('byComponent')}
               >
                 <Layers className="h-3.5 w-3.5" />
-                Raggruppa per Materiale
+                Per Componente
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant={viewMode === 'byPosition' ? 'default' : 'ghost'}
+                className="h-7 px-2 text-xs gap-1"
+                onClick={() => setViewMode('byPosition')}
+              >
+                <ListOrdered className="h-3.5 w-3.5" />
+                Lista 1→N
               </Button>
             </div>
           </div>
 
-          <Button
-            type="button"
-            variant={isPasteOpen ? 'secondary' : 'outline'}
-            size="sm"
-            className="h-7 text-xs gap-1.5"
-            onClick={() => setIsPasteOpen((prev) => !prev)}
-          >
-            <ClipboardPaste className="h-3.5 w-3.5" />
-            Incolla da Excel
-          </Button>
-        </div>
+          <div className="flex flex-wrap items-center gap-3">
+            {/* Switch Globale Dettagli Lavorazione (OFF di default) */}
+            <label
+              htmlFor="kit-show-all-details-switch"
+              title="Rif. Fig., Foratura, Marcatura, Note, Disegno"
+              className="flex items-center gap-2 cursor-pointer select-none rounded-md border bg-background px-2.5 py-1"
+            >
+              <Switch
+                id="kit-show-all-details-switch"
+                checked={showAllDetails}
+                onCheckedChange={setShowAllDetails}
+                className="scale-90"
+              />
+              <div className="leading-tight">
+                <span className="text-xs font-medium block">Dettagli lavorazione</span>
+                <span className="text-[10px] text-muted-foreground hidden sm:block">
+                  Rif. Fig., Foratura, Marcatura, Note, Disegno
+                </span>
+              </div>
+            </label>
 
-        {/* Pillole "Componenti già usati nel KIT" */}
-        {usedComponentPills.length > 0 && (
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="text-[11px] font-medium text-muted-foreground mr-1">
-              Componenti già usati:
-            </span>
-            {usedComponentPills.map((pill) => (
-              <Button
-                key={pill.code}
-                type="button"
-                size="sm"
-                variant="outline"
-                className="h-6 px-2 text-[11px] font-mono bg-background hover:bg-primary/10 hover:border-primary/50"
-                onClick={() => handleAddSingleRow(pill.code)}
-              >
-                <Plus className="h-3 w-3 mr-1" />
-                Pos. su {pill.code} ({pill.count})
-              </Button>
-            ))}
+            {/* Discreto pulsante Incolla da Excel */}
+            <Button
+              type="button"
+              variant={isPasteOpen ? 'secondary' : 'outline'}
+              size="sm"
+              className="h-8 text-xs gap-1.5"
+              onClick={() => setIsPasteOpen((prev) => !prev)}
+            >
+              <ClipboardPaste className="h-3.5 w-3.5" />
+              Incolla da Excel
+            </Button>
           </div>
-        )}
-
-        {/* Azione rapida "+ N righe stesso componente" */}
-        <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-border/50">
-          <span className="text-[11px] font-medium text-muted-foreground">
-            Inserimento rapido multi-riga:
-          </span>
-          <Input
-            value={bulkCompCode}
-            onChange={(e) => setBulkCompCode(e.target.value.toUpperCase())}
-            placeholder="Codice componente (es. 32X1X2R)"
-            className="h-7 w-44 text-xs font-mono uppercase"
-          />
-          <div className="flex items-center gap-1">
-            <span className="text-[11px] text-muted-foreground">×</span>
-            <Input
-              type="number"
-              min={1}
-              max={30}
-              value={bulkRowCount}
-              onWheel={(e) => e.currentTarget.blur()}
-              onChange={(e) => setBulkRowCount(e.target.value)}
-              className="h-7 w-14 text-xs font-mono text-center"
-            />
-            <span className="text-[11px] text-muted-foreground">righe</span>
-          </div>
-          <Button
-            type="button"
-            variant="secondary"
-            size="sm"
-            className="h-7 text-xs gap-1"
-            onClick={() => void handleAddBulkRows()}
-          >
-            <PlusCircle className="h-3.5 w-3.5" />
-            + {Math.min(30, Math.max(1, Math.floor(Number(bulkRowCount) || 1)))} righe stesso componente
-          </Button>
         </div>
 
         {/* Mini-box Incolla da Excel */}
@@ -780,70 +920,243 @@ export function KitPositionsEditor({
         )}
       </div>
 
-      {/* Griglia Posizioni */}
+      {/* CONTENUTO PRINCIPALE: Vista Per Componente Padre (default) vs Lista 1→N */}
       {positions.length === 0 ? (
         <div className="rounded-lg border border-dashed p-6 text-center text-xs text-muted-foreground space-y-2">
-          <p>Nessuna posizione configurata nel KIT.</p>
-          <p>Usa i pulsanti qui sotto o &quot;Incolla da Excel&quot; per aggiungere le posizioni.</p>
+          <p>Nessun componente configurato nel KIT.</p>
+          <p>Clicca &quot;+ Aggiungi Componente (Materia Prima)&quot; oppure usa &quot;Incolla da Excel&quot;.</p>
         </div>
-      ) : viewMode === 'byPosition' ? (
-        <div className="space-y-2.5">{orderedRows.map((row) => renderPositionCard(row))}</div>
-      ) : (
+      ) : viewMode === 'byComponent' ? (
         <div className="space-y-3">
-          {groupedView.map((grp) => (
-            <div key={grp.component} className="rounded-lg border bg-muted/15 p-2.5 space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2 px-1">
-                <div className="flex items-center gap-2">
-                  <Badge variant="secondary" className="font-mono font-bold text-xs">
-                    {grp.component}
-                  </Badge>
-                  <span className="text-xs text-muted-foreground">
-                    Pos. {grp.positionCodes.join(', ')} · {grp.totalPiecesPerKit} pz/KIT
-                    {grp.totalMmPerKit > 0
-                      ? ` · ${grp.totalMmPerKit.toLocaleString('it-IT')} mm (${(grp.totalMmPerKit / 1000).toFixed(3)} mt)`
-                      : ''}
-                  </span>
+          {componentBlocks.map((block, blockIdx) => {
+            const mat = materialCache[block.component];
+            const typeCfg =
+              mat && globalSettings ? findMaterialTypeConfig(mat.type, globalSettings) : null;
+            const enableScrap = typeCfg?.enableScrap === true;
+            const autoKey = `block-${blockIdx}`;
+            const isBulkOpen = bulkAddBlockKey === block.blockKey;
+
+            return (
+              <div
+                key={`comp-block-${blockIdx}`}
+                className="rounded-lg border bg-card shadow-xs overflow-visible"
+              >
+                {/* Intestazione Blocco Componente Padre */}
+                <div className="px-3 py-2 bg-muted/35 border-b flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[220px]">
+                    <div className="relative w-48 sm:w-56">
+                      <Input
+                        ref={(el) => {
+                          blockCompInputRefs.current[block.blockKey] = el;
+                        }}
+                        value={block.component}
+                        onFocus={() => {
+                          setFocusedAutocompleteKey(autoKey);
+                          triggerMaterialSearch(block.component);
+                        }}
+                        onBlur={() => {
+                          setTimeout(() => {
+                            setFocusedAutocompleteKey((prev) => (prev === autoKey ? null : prev));
+                          }, 180);
+                        }}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          handleRenameBlockComponent(block, val);
+                          triggerMaterialSearch(val);
+                        }}
+                        placeholder="Seleziona materia prima..."
+                        autoComplete="off"
+                        className="h-8 text-xs font-mono font-bold uppercase bg-background"
+                      />
+                      {focusedAutocompleteKey === autoKey && (suggestions.length > 0 || isSearching) && (
+                        <div className="absolute left-0 right-0 top-[34px] z-50 max-h-52 overflow-y-auto rounded-md border bg-popover shadow-lg text-xs">
+                          {isSearching ? (
+                            <div className="p-2 text-muted-foreground flex items-center gap-1.5">
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" /> Ricerca...
+                            </div>
+                          ) : (
+                            suggestions.map((m) => (
+                              <button
+                                key={m.id}
+                                type="button"
+                                className="w-full text-left px-2.5 py-1.5 hover:bg-accent flex items-center justify-between gap-2"
+                                onMouseDown={(e) => {
+                                  e.preventDefault();
+                                  handleRenameBlockComponent(
+                                    block,
+                                    m.code,
+                                    (m.unitOfMeasure as UnitOfMeasure) || 'mt'
+                                  );
+                                  setFocusedAutocompleteKey(null);
+                                }}
+                              >
+                                <span className="font-mono font-semibold">{m.code}</span>
+                                <span className="text-[11px] text-muted-foreground truncate">
+                                  {m.description} ({m.unitOfMeasure})
+                                </span>
+                              </button>
+                            ))
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {mat && (
+                      <span
+                        className="text-[11px] text-emerald-700 dark:text-emerald-400 flex items-center gap-1 truncate max-w-[180px]"
+                        title={mat.description}
+                      >
+                        <Check className="h-3.5 w-3.5 shrink-0" />
+                        <span className="truncate">{mat.description}</span>
+                      </span>
+                    )}
+
+                    {/* Badge compatto subtotale live componente */}
+                    <Badge variant="secondary" className="font-mono text-[11px] px-2 py-0.5 font-normal">
+                      {block.rows.length} pos. · {block.totalPiecesPerKit} pz
+                      {block.totalMmPerKit > 0
+                        ? ` · ${block.totalMmPerKit.toLocaleString('it-IT')} mm / ${(block.totalMmPerKit / 1000).toFixed(2).replace('.', ',')} mt`
+                        : ''}
+                    </Badge>
+                  </div>
+
+                  {/* Azioni blocco: + Posizione, + N righe, Elimina blocco */}
+                  <div className="flex items-center gap-1 shrink-0">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-7 px-2 text-xs gap-1 bg-background"
+                      onClick={() => handleAddPositionToBlock(block, true)}
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      Posizione
+                    </Button>
+
+                    {isBulkOpen ? (
+                      <div className="flex items-center gap-1 bg-background border rounded-md px-1.5 py-0.5">
+                        <Input
+                          type="number"
+                          min={1}
+                          max={30}
+                          value={bulkAddCount}
+                          onWheel={(e) => e.currentTarget.blur()}
+                          onChange={(e) => setBulkAddCount(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              handleAddMultipleToBlock(block, Number(bulkAddCount));
+                            }
+                          }}
+                          className="h-6 w-11 text-xs font-mono text-center px-1"
+                        />
+                        <Button
+                          type="button"
+                          size="sm"
+                          className="h-6 px-2 text-[11px]"
+                          onClick={() => handleAddMultipleToBlock(block, Number(bulkAddCount))}
+                        >
+                          OK
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          className="h-6 px-1 text-[11px]"
+                          onClick={() => setBulkAddBlockKey(null)}
+                        >
+                          ✕
+                        </Button>
+                      </div>
+                    ) : (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        className="h-7 px-2 text-xs text-muted-foreground"
+                        title="Aggiungi più righe in blocco"
+                        onClick={() => {
+                          setBulkAddBlockKey(block.blockKey);
+                          setBulkAddCount('3');
+                        }}
+                      >
+                        + N righe
+                      </Button>
+                    )}
+
+                    <Button
+                      type="button"
+                      size="icon"
+                      variant="ghost"
+                      className="h-7 w-7 text-destructive hover:text-destructive"
+                      title="Elimina blocco componente e tutte le sue posizioni"
+                      onClick={() => handleDeleteBlock(block)}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </Button>
+                  </div>
                 </div>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="ghost"
-                  className="h-6 px-2 text-[11px]"
-                  onClick={() => handleAddSingleRow(grp.component)}
-                >
-                  <Plus className="h-3 w-3 mr-1" />
-                  Aggiungi pos.
-                </Button>
+
+                {/* Intestazione colonne compatte della tabella posizioni */}
+                <div className="px-2.5 py-1 bg-muted/15 border-b flex items-center gap-2 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+                  <div className="w-16 text-center">Pos.</div>
+                  <div className="w-20 text-right">Q.tà / KIT</div>
+                  <div className="w-32 sm:w-36 text-right">L. Taglio (mm)</div>
+                  {enableScrap && <div className="w-16 text-right">Scarto %</div>}
+                  <div className="flex-1">Dettagli / Stato</div>
+                  <div className="w-[92px] text-right">Azioni</div>
+                </div>
+
+                {/* Righe compatte del blocco */}
+                <div>
+                  {block.rows.map((row, rowIdx) => {
+                    const isLastInBlock = rowIdx === block.rows.length - 1;
+                    return renderCompactRow({
+                      row,
+                      showComponentField: false,
+                      draftKey: block.blockKey,
+                      enableScrapOverride: enableScrap,
+                      onEnterOnLastCut: isLastInBlock
+                        ? () => handleAddPositionToBlock(block, true)
+                        : undefined,
+                    });
+                  })}
+                </div>
               </div>
-              <div className="space-y-2">
-                {grp.rows.map((r) => {
-                  const live = positions.find((p) => p.id === r.id) || r;
-                  return renderPositionCard(live);
-                })}
-              </div>
-            </div>
-          ))}
-          {positions.some((p) => !normalizeKitComponentCode(p.component)) && (
-            <div className="rounded-lg border border-dashed p-2.5 space-y-2">
-              <p className="text-xs font-medium text-muted-foreground px-1">
-                Posizioni senza componente assegnato
-              </p>
-              {positions
-                .filter((p) => !normalizeKitComponentCode(p.component))
-                .map((row) => renderPositionCard(row))}
-            </div>
-          )}
+            );
+          })}
+        </div>
+      ) : (
+        /* Vista Lista 1→N (anch'essa compatta a 1 riga quando Dettagli = OFF) */
+        <div className="rounded-lg border bg-card shadow-xs overflow-visible">
+          <div className="px-2.5 py-1.5 bg-muted/30 border-b flex items-center gap-2 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+            <div className="w-16 text-center">Pos.</div>
+            <div className="w-40 sm:w-44">Materia Prima</div>
+            <div className="w-20 text-right">Q.tà / KIT</div>
+            <div className="w-32 sm:w-36 text-right">L. Taglio (mm)</div>
+            <div className="flex-1">Dettagli / Stato</div>
+            <div className="w-[92px] text-right">Azioni</div>
+          </div>
+          <div>
+            {orderedRows.map((row) =>
+              renderCompactRow({
+                row,
+                showComponentField: true,
+              })
+            )}
+          </div>
         </div>
       )}
 
+      {/* Pulsante principale in fondo ai blocchi */}
       <Button
         type="button"
         variant="outline"
         className="w-full border-dashed"
-        onClick={() => handleAddSingleRow('')}
+        onClick={handleAddNewComponentBlock}
       >
         <PlusCircle className="mr-2 h-4 w-4" />
-        Aggiungi Posizione KIT
+        Aggiungi Componente (Materia Prima)
       </Button>
 
       {/* Riepilogo Live Impegni Aggregati (BOM MRP) */}
@@ -867,7 +1180,7 @@ export function KitPositionsEditor({
               <thead>
                 <tr className="border-b text-muted-foreground text-left">
                   <th className="py-1 pr-2 font-semibold">Materia Prima</th>
-                  <th className="py-1 pr-2 font-semibold">Posizioni & Pezzi</th>
+                  <th className="py-1 pr-2 font-semibold">Posizioni &amp; Pezzi</th>
                   <th className="py-1 pr-2 font-semibold text-right">Totale / 1 KIT</th>
                   <th className="py-1 font-semibold text-right">Fabbisogno MRP (1 KIT)</th>
                 </tr>
@@ -923,4 +1236,3 @@ export function KitPositionsEditor({
     </div>
   );
 }
-

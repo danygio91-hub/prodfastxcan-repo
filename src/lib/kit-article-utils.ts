@@ -150,6 +150,99 @@ export function formatKitDualInstruction(
   };
 }
 
+export interface KitPositionExtrasSummary {
+  hasAny: boolean;
+  hasFigure: boolean;
+  hasDrilling: boolean;
+  hasMarking: boolean;
+  hasNote: boolean;
+  hasDrawing: boolean;
+  tags: string[];
+}
+
+/**
+ * Rileva se una posizione KIT contiene dettagli di lavorazione opzionali
+ * (Rif. Fig., Foratura, Marcatura, Note, Disegno posizione).
+ */
+export function getKitPositionExtrasSummary(
+  pos?: Partial<KitPosition> | null
+): KitPositionExtrasSummary {
+  if (!pos) {
+    return {
+      hasAny: false,
+      hasFigure: false,
+      hasDrilling: false,
+      hasMarking: false,
+      hasNote: false,
+      hasDrawing: false,
+      tags: [],
+    };
+  }
+
+  const hasFigure = Boolean(String(pos.figureRef ?? '').trim());
+  const hasDrilling =
+    formatKitDualInstruction(pos.drillingSame, pos.drillingSx, pos.drillingDx).mode !== 'none';
+  const hasMarking =
+    formatKitDualInstruction(pos.markingSame, pos.markingSx, pos.markingDx).mode !== 'none';
+  const hasNote = Boolean(String(pos.note ?? '').trim());
+  const hasDrawing = Boolean(String(pos.drawingUrl ?? '').trim());
+
+  const tags: string[] = [];
+  if (hasFigure) tags.push('Fig.');
+  if (hasDrilling) tags.push('For.');
+  if (hasMarking) tags.push('Marc.');
+  if (hasNote) tags.push('Nota');
+  if (hasDrawing) tags.push('PDF');
+
+  return {
+    hasAny: tags.length > 0,
+    hasFigure,
+    hasDrilling,
+    hasMarking,
+    hasNote,
+    hasDrawing,
+    tags,
+  };
+}
+
+export function hasKitPositionExtras(pos?: Partial<KitPosition> | null): boolean {
+  return getKitPositionExtrasSummary(pos).hasAny;
+}
+
+export interface VisibleKitPrintColumns {
+  showDrilling: boolean;
+  showMarking: boolean;
+  showNote: boolean;
+}
+
+/**
+ * Determina dinamicamente quali colonne opzionali stampare in KitOdlPrintTemplate:
+ * se nessuna posizione del KIT ha Foratura / Marcatura / Note valorizzati, la colonna viene omessa.
+ */
+export function getVisibleKitPrintColumns(
+  positions: readonly Partial<KitPosition>[] | null | undefined
+): VisibleKitPrintColumns {
+  const safe = Array.isArray(positions) ? positions : [];
+  let showDrilling = false;
+  let showMarking = false;
+  let showNote = false;
+
+  for (const pos of safe) {
+    if (!showDrilling && formatKitDualInstruction(pos?.drillingSame, pos?.drillingSx, pos?.drillingDx).mode !== 'none') {
+      showDrilling = true;
+    }
+    if (!showMarking && formatKitDualInstruction(pos?.markingSame, pos?.markingSx, pos?.markingDx).mode !== 'none') {
+      showMarking = true;
+    }
+    if (!showNote && Boolean(String(pos?.note ?? '').trim())) {
+      showNote = true;
+    }
+    if (showDrilling && showMarking && showNote) break;
+  }
+
+  return { showDrilling, showMarking, showNote };
+}
+
 /**
  * Aggrega le posizioni di un KIT BF in righe `BillOfMaterialsItem[]` 100% compatibili con
  * `calculateBOMRequirement` e il motore MRP esistente:

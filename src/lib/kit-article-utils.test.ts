@@ -4,7 +4,11 @@ import { calculateBOMRequirement } from './inventory-utils';
 import {
   aggregateKitPositionsToBom,
   formatKitDualInstruction,
+  getKitPositionExtrasSummary,
+  getNextKitPositionCode,
+  getVisibleKitPrintColumns,
   groupKitPositionsByComponent,
+  hasKitPositionExtras,
   parseKitPositionsFromPaste,
   resolveJobKitInfo,
   sortKitPositions,
@@ -284,6 +288,78 @@ describe('kit-article-utils (FASE 154)', () => {
     expect(fallback.kitPositions).toHaveLength(1);
 
     expect(resolveJobKitInfo({}, {}).isKit).toBe(false);
+  });
+
+  it('FASE 154-B: getNextKitPositionCode calcola max + 1 anche su blocchi incrociati (["1", "4", "2"] -> "5")', () => {
+    expect(
+      getNextKitPositionCode([
+        { positionCode: '1' },
+        { positionCode: '4' },
+        { positionCode: '2' },
+      ])
+    ).toBe('5');
+    expect(getNextKitPositionCode([])).toBe('1');
+    expect(getNextKitPositionCode([{ positionCode: 'A1' }, { positionCode: '10' }])).toBe('11');
+  });
+
+  it('FASE 154-B: hasKitPositionExtras e getKitPositionExtrasSummary rilevano dettagli opzionali', () => {
+    const barePos: KitPosition = {
+      id: 'bare',
+      positionCode: '1',
+      component: '32X1X2R',
+      unit: 'mt',
+      quantityPerKit: 2,
+      lunghezzaTaglioMm: 800,
+    };
+    expect(hasKitPositionExtras(barePos)).toBe(false);
+    expect(getKitPositionExtrasSummary(barePos).tags).toEqual([]);
+
+    const richPos: KitPosition = {
+      ...barePos,
+      figureRef: 'Fig. 1',
+      drillingSame: true,
+      drillingSx: '2x Ø8,5',
+      note: 'Piega 90°',
+    };
+    expect(hasKitPositionExtras(richPos)).toBe(true);
+    expect(getKitPositionExtrasSummary(richPos)).toMatchObject({
+      hasAny: true,
+      hasFigure: true,
+      hasDrilling: true,
+      hasMarking: false,
+      hasNote: true,
+      hasDrawing: false,
+      tags: ['Fig.', 'For.', 'Nota'],
+    });
+  });
+
+  it('FASE 154-B: getVisibleKitPrintColumns nasconde colonne vuote per kit solo materie prime e le mostra per kit completo', () => {
+    const bareKit: KitPosition[] = [
+      { id: '1', positionCode: '1', component: '32X1X2R', unit: 'mt', quantityPerKit: 2, lunghezzaTaglioMm: 800 },
+      { id: '2', positionCode: '2', component: '32X1X5R', unit: 'mt', quantityPerKit: 1, lunghezzaTaglioMm: 1200 },
+    ];
+    expect(getVisibleKitPrintColumns(bareKit)).toEqual({
+      showDrilling: false,
+      showMarking: false,
+      showNote: false,
+    });
+
+    expect(getVisibleKitPrintColumns(crossedKitPositions)).toEqual({
+      showDrilling: true,
+      showMarking: true,
+      showNote: false,
+    });
+
+    expect(
+      getVisibleKitPrintColumns([
+        ...crossedKitPositions,
+        { ...bareKit[0], id: 'n', note: 'Piega a 90°' },
+      ])
+    ).toEqual({
+      showDrilling: true,
+      showMarking: true,
+      showNote: true,
+    });
   });
 });
 
