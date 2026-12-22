@@ -50,6 +50,7 @@ import {
     validateDeleteWithdrawalGuard,
     validateRawMaterialDeletionReferences,
 } from '@/lib/batch-mutation-guards';
+import { computePurchaseOrderReversal } from '@/lib/batch-idempotency-utils';
 import {
     validateRawMaterialsImportData,
     type RawMaterialsValidationReport,
@@ -648,6 +649,7 @@ export async function deleteBatchFromRawMaterial(materialId: string, batchId: st
     await ensureAdmin();
     const materialRef = adminDb.collection("rawMaterials").doc(materialId);
     const globalSettings = await getGlobalSettings();
+    let poReversed = false;
     try {
         await adminDb.runTransaction(async (t) => {
             const [docSnap, withdrawalsSnap] = await Promise.all([
@@ -665,6 +667,28 @@ export async function deleteBatchFromRawMaterial(materialId: string, batchId: st
             });
             if (!guard.ok) throw new Error(guard.error);
 
+            // FASE 152: Storno atomico del PurchaseOrder collegato (lettura PRIMA delle scritture nella transazione)
+            const linkedPoId = String(guard.deletedBatch.purchaseOrderId || '').trim();
+            if (linkedPoId) {
+                const poRef = adminDb.collection("purchaseOrders").doc(linkedPoId);
+                const poSnap = await t.get(poRef);
+                if (poSnap.exists) {
+                    const poData = poSnap.data() as PurchaseOrder;
+                    const reversal = computePurchaseOrderReversal({
+                        orderedQuantity: Number(poData.quantity || 0),
+                        currentReceivedQuantity: Number(poData.receivedQuantity || 0),
+                        deletedBatchQuantity: Number(guard.deletedBatch.netQuantity || 0),
+                        currentStatus: poData.status,
+                    });
+                    t.update(poRef, {
+                        receivedQuantity: reversal.receivedQuantity,
+                        status: reversal.status,
+                        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                    });
+                    poReversed = true;
+                }
+            }
+
             // Singola scrittura atomica via recalculateMaterialStock (con globalSettings + updatedAt)
             await recalculateMaterialStock(materialId, t, {
                 material: { ...material, batches: guard.updatedBatches },
@@ -674,10 +698,18 @@ export async function deleteBatchFromRawMaterial(materialId: string, batchId: st
         });
 
         invalidateAllWarehouseMetricCaches();
-        await bumpMrpSyncVersion('stock', 'raw-material-management:deleteBatchFromRawMaterial');
+        await bumpMrpSyncVersion(poReversed ? ['stock', 'po'] : 'stock', 'raw-material-management:deleteBatchFromRawMaterial');
         revalidatePath('/admin/raw-material-management');
         revalidatePath('/admin/batch-management');
-        return { success: true, message: 'Carico eliminato dal lotto.' };
+        if (poReversed) {
+            revalidatePath('/admin/purchase-orders');
+        }
+        return {
+            success: true,
+            message: poReversed
+                ? 'Carico eliminato dal lotto e ordine fornitore stornato.'
+                : 'Carico eliminato dal lotto.',
+        };
     } catch (e: any) {
         return { success: false, message: e?.message || "Errore durante l'eliminazione del lotto." };
     }

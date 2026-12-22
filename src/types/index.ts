@@ -250,6 +250,8 @@ export interface RawMaterialBatch {
   isReturn?: boolean; // Flag per carichi di rientro (Conto Lavoro / Rettifica)
   type?: 'CARICO' | 'CARICO_RIENTRO' | 'RETTIFICA' | 'RETTIFICA_INVENTARIO' | string;
   notes?: string;
+  idempotencyKey?: string;
+  createdAt?: string;
 }
 
 export interface RawMaterial {

@@ -8,6 +8,7 @@ import * as z from 'zod';
 import { revalidatePath } from 'next/cache';
 import { recalculateMaterialStock } from '@/lib/stock-sync';
 import { bumpMrpSyncVersion } from '@/lib/mrp-sync';
+import { evaluateBatchLoadIdempotency } from '@/lib/batch-idempotency-utils';
 import { requireAuthenticatedOperator, requireMaterialLoadingOperator } from '@/lib/server-auth';
 
 const batchFormSchema = z.object({
@@ -22,6 +23,8 @@ const batchFormSchema = z.object({
     tareWeight: z.coerce.number().optional(),
     tareName: z.string().optional(),
     grossWeight: z.coerce.number().optional(),
+    idempotencyKey: z.string().optional(),
+    allowDuplicateOverride: z.preprocess((v) => v === true || v === 'true', z.boolean()).optional(),
 });
 
 function convertTimestampsToDates(obj: any): any {
@@ -55,7 +58,14 @@ export async function getOpenPurchaseOrdersForMaterial(materialCode: string): Pr
 
 
 
-export async function addBatchToRawMaterial(formData: FormData): Promise<{ success: boolean; message: string; updatedMaterial?: RawMaterial; errors?: any }> {
+export async function addBatchToRawMaterial(formData: FormData): Promise<{
+    success: boolean;
+    message: string;
+    alreadyProcessed?: boolean;
+    duplicateBlocked?: boolean;
+    updatedMaterial?: RawMaterial;
+    errors?: any;
+}> {
     try {
         await requireMaterialLoadingOperator();
     } catch (authErr: any) {
@@ -68,11 +78,31 @@ export async function addBatchToRawMaterial(formData: FormData): Promise<{ succe
         return { success: false, message: 'Dati del lotto non validi.', errors: validatedFields.error.flatten().fieldErrors };
     }
 
-    const { materialId, date, ddt, quantity, lotto, packagingId, unit, purchaseOrderId, tareWeight: formTare, tareName, grossWeight: formGross } = validatedFields.data;
+    const {
+        materialId,
+        date,
+        ddt,
+        quantity,
+        lotto,
+        packagingId,
+        unit,
+        purchaseOrderId,
+        tareWeight: formTare,
+        tareName,
+        grossWeight: formGross,
+        idempotencyKey,
+        allowDuplicateOverride,
+    } = validatedFields.data;
+    const cleanIdempotencyKey = String(idempotencyKey || '').trim() || undefined;
     const materialRef = adminDb.collection("rawMaterials").doc(materialId);
 
     try {
-        const finalMaterialState = await adminDb.runTransaction(async (transaction) => {
+        type TxOutcome =
+            | { status: 'already_processed'; material: RawMaterial }
+            | { status: 'recent_duplicate'; message: string }
+            | { status: 'created'; material: RawMaterial };
+
+        const txResult: TxOutcome = await adminDb.runTransaction(async (transaction) => {
             const [docSnap, withdrawalsSnap] = await Promise.all([
                 transaction.get(materialRef),
                 transaction.get(adminDb.collection("materialWithdrawals").where("materialId", "==", materialId))
@@ -82,18 +112,6 @@ export async function addBatchToRawMaterial(formData: FormData): Promise<{ succe
             const material = { ...(docSnap.data() as RawMaterial), id: docSnap.id };
             const withdrawals = withdrawalsSnap.docs.map(d => ({ ...(d.data() as any), id: d.id } as MaterialWithdrawal));
             const existingBatches = material.batches || [];
-
-            let tareWeight = 0;
-            let validPackagingId: string | undefined = undefined;
-
-            if (packagingId && packagingId !== 'none') {
-                const packagingRef = adminDb.collection('packaging').doc(packagingId);
-                const packagingSnap = await transaction.get(packagingRef);
-                if (packagingSnap.exists) {
-                    tareWeight = (packagingSnap.data() as any).weightKg || 0;
-                    validPackagingId = packagingId;
-                }
-            }
 
             const { getGlobalSettings } = await import('@/lib/settings-actions');
             const { calculateInventoryMovement } = await import('@/lib/inventory-utils');
@@ -114,12 +132,43 @@ export async function addBatchToRawMaterial(formData: FormData): Promise<{ succe
                 true // isAddition
             );
 
+            const nowMs = Date.now();
+            const idempotencyDecision = evaluateBatchLoadIdempotency({
+                batches: existingBatches,
+                idempotencyKey: cleanIdempotencyKey,
+                lotto,
+                netQuantity: Number(unitsToAdd.toFixed(3)),
+                purchaseOrderId,
+                ddt,
+                nowMs,
+                allowDuplicateOverride: Boolean(allowDuplicateOverride),
+            });
+
+            if (idempotencyDecision.status === 'already_processed') {
+                return { status: 'already_processed', material };
+            }
+            if (idempotencyDecision.status === 'recent_duplicate') {
+                return { status: 'recent_duplicate', message: idempotencyDecision.message };
+            }
+
+            let tareWeight = 0;
+            let validPackagingId: string | undefined = undefined;
+
+            if (packagingId && packagingId !== 'none') {
+                const packagingRef = adminDb.collection('packaging').doc(packagingId);
+                const packagingSnap = await transaction.get(packagingRef);
+                if (packagingSnap.exists) {
+                    tareWeight = (packagingSnap.data() as any).weightKg || 0;
+                    validPackagingId = packagingId;
+                }
+            }
+
             if (purchaseOrderId) {
                 const poRef = adminDb.collection("purchaseOrders").doc(purchaseOrderId);
                 const poSnap = await transaction.get(poRef);
                 if (poSnap.exists) {
                     const poData = poSnap.data() as PurchaseOrder;
-                    const newReceivedTotal = (poData.receivedQuantity || 0) + unitsToAdd;
+                    const newReceivedTotal = Number(((poData.receivedQuantity || 0) + unitsToAdd).toFixed(3));
                     const isFullyReceived = newReceivedTotal >= poData.quantity - 0.001;
                     transaction.update(poRef, {
                         receivedQuantity: newReceivedTotal,
@@ -137,8 +186,9 @@ export async function addBatchToRawMaterial(formData: FormData): Promise<{ succe
             // FASE 64: Ledger Transazionale (Append-only).
             // Anche se il lotto è già presente a magazzino, genera un nuovo evento di carico con il proprio DDT, data e tara.
             const newBatch: any = {
-                id: `batch-load-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+                id: `batch-load-${nowMs}-${Math.random().toString(36).substring(2, 7)}`,
                 date: new Date(date).toISOString(),
+                createdAt: new Date(nowMs).toISOString(),
                 ddt: ddt || (isExistingLot ? 'CARICO_RIENTRO' : 'CARICO_RAPIDO'),
                 netQuantity: Number(unitsToAdd.toFixed(3)),
                 tareWeight: Number((formTare ?? tareWeight).toFixed(3)),
@@ -152,6 +202,7 @@ export async function addBatchToRawMaterial(formData: FormData): Promise<{ succe
 
             if (purchaseOrderId) newBatch.purchaseOrderId = purchaseOrderId;
             if (validPackagingId) newBatch.packagingId = validPackagingId;
+            if (cleanIdempotencyKey) newBatch.idempotencyKey = cleanIdempotencyKey;
 
             updatedBatches.push(newBatch);
 
@@ -166,13 +217,33 @@ export async function addBatchToRawMaterial(formData: FormData): Promise<{ succe
             const finalWeightKg = syncUpdate?.currentWeightKg ?? newWeightKg;
 
             return {
-                ...material,
-                batches: finalBatches,
-                stock: finalStockUnits,
-                currentStockUnits: finalStockUnits,
-                currentWeightKg: finalWeightKg,
+                status: 'created',
+                material: {
+                    ...material,
+                    batches: finalBatches,
+                    stock: finalStockUnits,
+                    currentStockUnits: finalStockUnits,
+                    currentWeightKg: finalWeightKg,
+                },
             };
         });
+
+        if (txResult.status === 'already_processed') {
+            return {
+                success: true,
+                alreadyProcessed: true,
+                message: 'Carico già registrato — duplicato evitato.',
+                updatedMaterial: txResult.material,
+            };
+        }
+
+        if (txResult.status === 'recent_duplicate') {
+            return {
+                success: false,
+                duplicateBlocked: true,
+                message: txResult.message,
+            };
+        }
 
         await bumpMrpSyncVersion(purchaseOrderId ? ['stock', 'po'] : 'stock', 'material-loading:addBatchToRawMaterial');
         revalidatePath('/admin/raw-material-management');
@@ -180,7 +251,7 @@ export async function addBatchToRawMaterial(formData: FormData): Promise<{ succe
         revalidatePath('/admin/purchase-orders');
         revalidatePath('/scan-job');
         revalidatePath('/manual-withdrawal');
-        return { success: true, message: 'Lotto aggiunto con successo.', updatedMaterial: finalMaterialState as RawMaterial };
+        return { success: true, message: 'Lotto aggiunto con successo.', updatedMaterial: txResult.material };
     } catch (error) {
         return { success: false, message: error instanceof Error ? error.message : "Errore sconosciuto." };
     }

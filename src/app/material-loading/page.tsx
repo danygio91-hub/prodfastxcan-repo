@@ -31,6 +31,7 @@ import {
     type ProductionProblemType,
 } from '@/lib/settings-types';
 import { calculateInventoryMovement } from '@/lib/inventory-utils';
+import { generateClientRequestId } from '@/lib/batch-idempotency-utils';
 import { resolvePurchaseOrderYear } from '@/lib/purchase-order-utils';
 import type { RawMaterial, Packaging, PurchaseOrder } from '@/types';
 import { QrCode, AlertTriangle, Boxes, Send, Loader2, Package, Barcode, PlayCircle, Weight, Check, X, ArrowLeft, ThumbsDown, ThumbsUp, MessageSquare, Archive, TestTube, Truck, ClipboardList, Calendar } from 'lucide-react';
@@ -91,6 +92,9 @@ export default function MaterialLoadingPage() {
     const [incomingReasons, setIncomingReasons] = useState<ProductionProblemType[]>(DEFAULT_INCOMING_PROBLEM_TYPES);
     const [inputUnit, setInputUnit] = useState<'primary' | 'kg'>('primary');
     const [isLoadingOrders, setIsLoadingOrders] = useState(false);
+    const [isSubmitting, setIsSubmitting] = useState(false);
+    const isSubmittingRef = useRef(false);
+    const clientRequestIdRef = useRef<string | null>(null);
 
     useEffect(() => {
         let active = true;
@@ -170,6 +174,7 @@ export default function MaterialLoadingPage() {
             toast({ variant: 'destructive', title: result.title || "Errore", description: result.error });
         } else {
             setScannedMaterial(result);
+            clientRequestIdRef.current = null;
             form.setValue('materialId', result.id);
             form.setValue('unit', result.unitOfMeasure);
             setInputUnit('primary');
@@ -207,39 +212,73 @@ export default function MaterialLoadingPage() {
     const handleLottoScanned = (code: string) => {
         setScannedLotto(code.trim());
         form.setValue('lotto', code.trim());
+        clientRequestIdRef.current = generateClientRequestId();
         setStep('enter_quantity');
     };
 
     async function onFinalSubmit(values: BatchFormValues) {
+        if (isSubmittingRef.current) return;
+        isSubmittingRef.current = true;
+        setIsSubmitting(true);
         setStep('saving');
-        const formData = new FormData();
-        Object.entries(values).forEach(([key, value]) => {
-          if (value !== undefined) formData.append(key, String(value));
-        });
 
-        const finalUnit = inputUnit === 'primary' ? scannedMaterial?.unitOfMeasure : 'kg';
-        formData.set('unit', finalUnit || 'n');
-        
-        // Pass trace weights to action
-        const packaging = packagingItems.find(p => p.id === values.packagingId);
-        const tareWeight = packaging?.weightKg || 0;
-        formData.set('tareWeight', String(tareWeight));
-        formData.set('tareName', packaging?.name || 'Nessuna Tara');
-        formData.set('grossWeight', String(calculatedGrossWeight));
-        formData.set('netWeightKg', String(calculatedGrossWeight - tareWeight));
+        if (!clientRequestIdRef.current) {
+            clientRequestIdRef.current = generateClientRequestId();
+        }
+        const requestId = clientRequestIdRef.current;
 
+        let succeeded = false;
+        try {
+            const formData = new FormData();
+            Object.entries(values).forEach(([key, value]) => {
+              if (value !== undefined) formData.append(key, String(value));
+            });
 
-        const result = await addBatchToRawMaterial(formData);
-        toast({
-            title: result.success ? "Carico Registrato" : "Errore",
-            description: result.message,
-            variant: result.success ? "default" : "destructive",
-        });
+            const finalUnit = inputUnit === 'primary' ? scannedMaterial?.unitOfMeasure : 'kg';
+            formData.set('unit', finalUnit || 'n');
+            formData.set('idempotencyKey', requestId);
 
-        if (result.success) {
-            setStep('success');
-        } else {
-            setStep('enter_quantity'); 
+            // Pass trace weights to action
+            const packaging = packagingItems.find(p => p.id === values.packagingId);
+            const tareWeight = packaging?.weightKg || 0;
+            formData.set('tareWeight', String(tareWeight));
+            formData.set('tareName', packaging?.name || 'Nessuna Tara');
+            formData.set('grossWeight', String(calculatedGrossWeight));
+            formData.set('netWeightKg', String(calculatedGrossWeight - tareWeight));
+
+            const result = await addBatchToRawMaterial(formData);
+
+            if (result.success) {
+                succeeded = true;
+                toast({
+                    title: result.alreadyProcessed ? "Carico già registrato" : "Carico Registrato",
+                    description: result.alreadyProcessed
+                        ? "Carico già registrato — duplicato evitato."
+                        : result.message,
+                    variant: "default",
+                });
+                setStep('success');
+            } else {
+                toast({
+                    title: "Errore",
+                    description: result.message,
+                    variant: "destructive",
+                });
+                setStep('enter_quantity');
+            }
+        } catch (error) {
+            console.error("Errore di rete in onFinalSubmit:", error);
+            toast({
+                title: "Errore di Rete",
+                description: "Connessione instabile durante il salvataggio. Riprova: il sistema evita duplicati automaticamente.",
+                variant: "destructive",
+            });
+            setStep('enter_quantity');
+        } finally {
+            if (!succeeded) {
+                isSubmittingRef.current = false;
+                setIsSubmitting(false);
+            }
         }
     };
     
@@ -276,6 +315,9 @@ export default function MaterialLoadingPage() {
     };
 
     const resetFlow = () => {
+        isSubmittingRef.current = false;
+        setIsSubmitting(false);
+        clientRequestIdRef.current = null;
         setScannedMaterial(null);
         setScannedLotto(null);
         setSelectedOrder(null);
@@ -293,6 +335,7 @@ export default function MaterialLoadingPage() {
     const filteredPackagingItems = scannedMaterial
         ? packagingItems.filter(item => item.associatedTypes?.includes(scannedMaterial.type))
         : [];
+    const isSavingStep = step === 'saving';
     
     return (
         <AuthGuard>
@@ -529,7 +572,10 @@ export default function MaterialLoadingPage() {
                                                     <p className="text-2xl font-bold text-primary">{calculatedGrossWeight > 0 ? calculatedGrossWeight.toFixed(3) : '---'}</p>
                                                 </div>
                                                 
-                                                <Button type="submit" className="w-full h-12 text-lg">Registra Carico</Button>
+                                                <Button type="submit" disabled={isSubmitting || isSavingStep} className="w-full h-12 text-lg">
+                                                    {isSubmitting ? <Loader2 className="mr-2 h-5 w-5 animate-spin" /> : null}
+                                                    Registra Carico
+                                                </Button>
                                             </form>
                                         </Form>
                                     </div>
