@@ -55,7 +55,8 @@ import {
   ChevronDown,
   Users,
   FastForward,
-  BarChart3
+  BarChart3,
+  Settings2
 } from 'lucide-react';
 import { format, startOfISOWeek, endOfISOWeek, getISOWeek, getISOWeekYear, addWeeks, subWeeks } from 'date-fns';
 import { it } from 'date-fns/locale';
@@ -203,6 +204,11 @@ import {
   type ProductionHandoffBadge,
 } from '@/lib/mag-projection-utils';
 import { computeMagAreaHours } from '@/lib/mag-time-utils';
+import {
+  computeProductionPhaseBreakdown,
+  resolvePhaseTargetMinutesForJob,
+  summarizeDepartmentTimeQuality,
+} from '@/lib/programming-phase-breakdown';
 import {
   isFinishingPhase,
   isPreparationPhase,
@@ -999,16 +1005,7 @@ function calculatePhaseActualTime(phase: JobPhase): { seconds: number; isActive:
 }
 
 function calculatePhaseTargetMinutes(phase: JobPhase, jobQta?: number, article?: Article): number | null {
-  if (phase.expectedMinutesPerPiece && jobQta && jobQta > 0) {
-    return Math.round(phase.expectedMinutesPerPiece * jobQta);
-  }
-  if (article && (article as any).phaseTimes && typeof (article as any).phaseTimes === 'object') {
-    const rawVal = (article as any).phaseTimes[phase.name] ?? (article as any).phaseTimes[phase.id];
-    if (typeof rawVal === 'number' && jobQta && jobQta > 0) {
-      return Math.round(rawVal * jobQta);
-    }
-  }
-  return null;
+  return resolvePhaseTargetMinutesForJob(phase, jobQta, article);
 }
 
 function getPhaseStatusConfig(status?: JobPhase['status']) {
@@ -1527,6 +1524,10 @@ const JobTableRow = React.memo(function JobTableRow({
         : null,
     [isMagTab, job, article, magSubView, phaseTypes]
   );
+  const prodBreakdown = useMemo(
+    () => (!isMagTab ? computeProductionPhaseBreakdown(job, article, phaseTypes) : null),
+    [isMagTab, job, article, phaseTypes]
+  );
 
   return (
     <tr
@@ -1780,33 +1781,156 @@ const JobTableRow = React.memo(function JobTableRow({
               )}
             </TooltipContent>
           </Tooltip>
-        ) : timeReliability === 'MISSING' ? (
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <div
-                className={cn("inline-flex items-center justify-end gap-1 font-bold cursor-help", reliabilityMeta.colorClass)}
-                title={reliabilityMeta.title}
-              >
-                <AlertTriangle className="h-3 w-3 text-red-500 shrink-0 animate-pulse" />
-                <span>0.0 h</span>
-              </div>
-            </TooltipTrigger>
-            <TooltipContent side="top" className="text-xs">
-              {reliabilityMeta.tooltipText}
-            </TooltipContent>
-          </Tooltip>
         ) : (
           <Tooltip>
             <TooltipTrigger asChild>
-              <span
-                className={cn("font-semibold cursor-help transition-colors", reliabilityMeta.colorClass)}
-                title={reliabilityMeta.title}
-              >
-                {hours.toFixed(1)} h
-              </span>
+              {timeReliability === 'MISSING' && (!prodBreakdown || prodBreakdown.allMissing) ? (
+                <div
+                  className={cn("inline-flex items-center justify-end gap-1 font-bold cursor-help", reliabilityMeta.colorClass)}
+                >
+                  <AlertTriangle className="h-3 w-3 text-red-500 shrink-0 animate-pulse" />
+                  <span>0.0 h</span>
+                  {prodBreakdown && prodBreakdown.totalTrackableCount > 0 && (
+                    <span className="text-[9px] font-mono text-red-400/90">
+                      0/{prodBreakdown.totalTrackableCount}
+                    </span>
+                  )}
+                </div>
+              ) : (
+                <div
+                  className={cn(
+                    "inline-flex items-center justify-end gap-1 font-semibold cursor-help transition-colors",
+                    prodBreakdown && !prodBreakdown.hasPartialMissing && !prodBreakdown.allMissing && prodBreakdown.manualHours <= 0 && prodBreakdown.historicalHours > 0
+                      ? "text-emerald-400"
+                      : prodBreakdown && (prodBreakdown.hasPartialMissing || prodBreakdown.allMissing)
+                        ? "text-sky-400"
+                        : reliabilityMeta.colorClass
+                  )}
+                >
+                  {prodBreakdown && (prodBreakdown.hasPartialMissing || prodBreakdown.allMissing) && (
+                    <AlertTriangle
+                      className="h-3 w-3 text-amber-400 shrink-0"
+                      aria-label="Copertura fasi produttive parziale"
+                    />
+                  )}
+                  <span>{hours.toFixed(1)} h</span>
+                  {prodBreakdown && prodBreakdown.totalTrackableCount > 0 && (prodBreakdown.hasPartialMissing || prodBreakdown.allMissing) && (
+                    <span className="text-[9px] font-mono text-amber-500/90">
+                      {prodBreakdown.coveredCount}/{prodBreakdown.totalTrackableCount}
+                    </span>
+                  )}
+                </div>
+              )}
             </TooltipTrigger>
-            <TooltipContent side="top" className="text-xs">
-              {reliabilityMeta.tooltipText}
+            <TooltipContent side="top" className="min-w-[330px] max-w-[440px] w-auto text-xs p-2.5 space-y-1.5">
+              <div className="font-bold border-b pb-1 flex items-center justify-between gap-3 text-[11px]">
+                <span className="shrink-0">Fasi Produttive</span>
+                <span
+                  className={cn(
+                    "font-mono text-[10px] shrink-0 whitespace-nowrap",
+                    !prodBreakdown || prodBreakdown.allMissing
+                      ? "text-red-400"
+                      : prodBreakdown.hasPartialMissing
+                        ? "text-amber-400"
+                        : prodBreakdown.manualHours <= 0
+                          ? "text-emerald-400"
+                          : "text-sky-400"
+                  )}
+                >
+                  {prodBreakdown
+                    ? `${prodBreakdown.coveredCount}/${prodBreakdown.totalTrackableCount} coperte · ${prodBreakdown.knownHours.toFixed(1)}h note`
+                    : `${hours.toFixed(1)}h`}
+                </span>
+              </div>
+              {prodBreakdown && hours > 0 && Math.abs(hours - prodBreakdown.knownHours) >= 0.1 && (
+                <div className="text-[10px] text-amber-400/90 font-mono">
+                  Stima commessa totale: {hours.toFixed(1)}h (include default/stima articolo)
+                </div>
+              )}
+              {!prodBreakdown || prodBreakdown.phases.length === 0 ? (
+                <div className="text-[11px] text-muted-foreground">
+                  Nessuna fase produttiva tracciabile presente nel ciclo.
+                </div>
+              ) : (
+                <ul className="space-y-1.5 text-[11px]">
+                  {prodBreakdown.phases.map((item) => {
+                    const statusMark =
+                      item.status === 'completed'
+                        ? '✓'
+                        : item.status === 'in-progress' || item.status === 'paused'
+                          ? '●'
+                          : '○';
+                    const statusMarkClass =
+                      item.status === 'completed'
+                        ? 'text-emerald-400'
+                        : item.status === 'in-progress'
+                          ? 'text-blue-400'
+                          : item.status === 'paused'
+                            ? 'text-amber-400'
+                            : 'text-muted-foreground/70';
+
+                    return (
+                      <li key={item.id} className="space-y-0.5">
+                        <div className="flex items-center justify-between gap-3">
+                          <span className="inline-flex items-center gap-1.5 min-w-0 flex-1">
+                            <span className={cn("font-mono text-[10px] w-2.5 text-center shrink-0", statusMarkClass)}>
+                              {statusMark}
+                            </span>
+                            <span
+                              className={cn(
+                                "h-2 w-2 rounded-full shrink-0",
+                                item.source === 'HISTORICAL' && "bg-emerald-400",
+                                item.source === 'MANUAL' && "bg-sky-400",
+                                item.source === 'MISSING' && "bg-red-400"
+                              )}
+                            />
+                            <span className="truncate">{item.name}</span>
+                            {item.isIndependent && (
+                              <span className="text-[9px] px-1 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 shrink-0">
+                                Indip.
+                              </span>
+                            )}
+                          </span>
+                          <span className="font-mono text-[10px] shrink-0 whitespace-nowrap text-right">
+                            {item.source === 'MISSING' ? (
+                              <span className="text-red-400 font-semibold whitespace-nowrap">Mancante</span>
+                            ) : (
+                              <span className="whitespace-nowrap">
+                                {item.minutesPerPiece.toFixed(2)}m/pz → <strong>{item.targetHours.toFixed(2)}h</strong>{' '}
+                                <span
+                                  className={cn(
+                                    "whitespace-nowrap",
+                                    item.source === 'HISTORICAL' ? "text-emerald-400" : "text-sky-400"
+                                  )}
+                                >
+                                  ({item.source === 'HISTORICAL' ? 'Storico' : 'Manuale'})
+                                </span>
+                              </span>
+                            )}
+                          </span>
+                        </div>
+                        {item.actualMinutes > 0 && (
+                          <div className="pl-6 text-[10px] font-mono text-muted-foreground flex items-center justify-between">
+                            <span>
+                              Eff: <strong className="text-foreground">{item.actualHours.toFixed(2)}h</strong>
+                              {item.isActiveNow && <span className="text-blue-400 ml-1">● live</span>}
+                            </span>
+                            <span>
+                              vs Prev: {item.source === 'MISSING' ? 'N/D' : `${item.targetHours.toFixed(2)}h`}
+                            </span>
+                          </div>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+              {prodBreakdown && prodBreakdown.totalActualHours > 0 && (
+                <div className="border-t pt-1 flex items-center justify-between text-[10px] font-mono text-muted-foreground">
+                  <span>Consuntivo timbrature:</span>
+                  <strong className="text-foreground">{prodBreakdown.totalActualHours.toFixed(2)}h</strong>
+                </div>
+              )}
             </TooltipContent>
           </Tooltip>
         )}
@@ -4101,12 +4225,14 @@ export default function ProgrammazioneClientPage({
       return {
         showAllWeeks: true,
         availableHours: null,
+        fullWeekHours: null,
         prepHours: magWeeklyLoadBreakdown.allWeeksPrepHours,
         finishingHours: magWeeklyLoadBreakdown.allWeeksFinishingHours,
         totalLoadHours: magWeeklyLoadBreakdown.allWeeksTotalHours,
         saturationPct: null,
         balanceHours: null,
         isOverloaded: false,
+        isCapacityUnconfigured: false,
       };
     }
 
@@ -4120,11 +4246,15 @@ export default function ProgrammazioneClientPage({
       companyClosures
     );
     const availableHours = magAvail.remainingHours;
+    const isCapacityUnconfigured = magAvail.fullWeekHours <= 0;
     const totalLoadHours = magWeeklyLoadBreakdown.totalHours;
-    const balanceHours = Math.round((availableHours - totalLoadHours) * 10) / 10;
-    const isOverloaded = totalLoadHours > availableHours;
-    const saturationPct =
-      availableHours > 0
+    const balanceHours = isCapacityUnconfigured
+      ? null
+      : Math.round((availableHours - totalLoadHours) * 10) / 10;
+    const isOverloaded = !isCapacityUnconfigured && totalLoadHours > availableHours;
+    const saturationPct = isCapacityUnconfigured
+      ? null
+      : availableHours > 0
         ? Math.round((totalLoadHours / availableHours) * 100)
         : totalLoadHours > 0
           ? null
@@ -4133,14 +4263,24 @@ export default function ProgrammazioneClientPage({
     return {
       showAllWeeks: false,
       availableHours,
+      fullWeekHours: magAvail.fullWeekHours,
       prepHours: magWeeklyLoadBreakdown.prepHours,
       finishingHours: magWeeklyLoadBreakdown.finishingHours,
       totalLoadHours,
       saturationPct,
       balanceHours,
       isOverloaded,
+      isCapacityUnconfigured,
     };
-  }, [showAllWeeks, capacitiesByBucket, selectedYear, selectedWeekNumber, todayRefDate, magWeeklyLoadBreakdown]);
+  }, [
+    showAllWeeks,
+    capacitiesByBucket,
+    selectedYear,
+    selectedWeekNumber,
+    todayRefDate,
+    companyClosures,
+    magWeeklyLoadBreakdown,
+  ]);
 
   // FASE 122 & 126-TER: Carico aperto per reparto produttivo (CP, CG, BF) + MAG per WeeklyCapacityDrawer
   const drawerOpenLoadByDepartment = useMemo(() => {
@@ -4220,9 +4360,24 @@ export default function ProgrammazioneClientPage({
 
   const hasActiveUiFilter = searchQuery.trim() !== '' || statusFilter !== 'ALL' || onlyLive;
 
+  const handleResetUiFilters = useCallback(() => {
+    setStatusFilter('ALL');
+    setSearchQuery('');
+    setOnlyLive(false);
+  }, []);
+
+  // FASE 155-A: Indicatore affidabilità tempi produttivi (Storico vs Manuale vs Incompleti) sulla vista corrente
+  const deptTimeQuality = useMemo(() => {
+    if (selectedDept === 'MAG') return null;
+    const breakdowns = sortedAndFilteredJobs.map((job) =>
+      computeProductionPhaseBreakdown(job, getArticleForJob(job), globalSettings?.phaseTypes)
+    );
+    return summarizeDepartmentTimeQuality(breakdowns);
+  }, [selectedDept, sortedAndFilteredJobs, getArticleForJob, globalSettings?.phaseTypes]);
+
   const dynamicIncidence = useMemo(() => {
     const avail = primaryCapacity.availableHours;
-    if (primaryCapacity.showAllWeeks || avail === null) {
+    if (primaryCapacity.showAllWeeks || primaryCapacity.isCapacityUnconfigured || avail === null) {
       return {
         percent: null as number | null,
         mode: 'none' as 'selection' | 'filter' | 'none',
@@ -4834,7 +4989,7 @@ export default function ProgrammazioneClientPage({
       const isAllExternalized = externalizedItems.length > 0 && withdrawnItems.length === 0;
       return {
         state: 'GREEN',
-        label: isAllExternalized ? 'C.to Lavoro' : 'Pronto',
+        label: isAllExternalized ? 'C.to Lavoro' : 'Mat. Pronto',
         badgeClass: isAllExternalized
           ? 'bg-purple-500/15 text-purple-700 dark:text-purple-300 border-purple-500/30 font-semibold'
           : 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/20 font-semibold',
@@ -4902,7 +5057,7 @@ export default function ProgrammazioneClientPage({
 
       return {
         state: 'READY',
-        label: 'Pronto',
+        label: 'Mat. Pronto',
         badgeClass: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/20 font-semibold',
         dotClass: 'bg-emerald-500',
         details: [
@@ -5027,7 +5182,7 @@ export default function ProgrammazioneClientPage({
 
     return {
       state: 'GREEN',
-      label: 'Pronto',
+      label: 'Mat. Pronto',
       badgeClass: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/20 font-semibold',
       dotClass: 'bg-emerald-500',
       details,
@@ -7827,10 +7982,15 @@ export default function ProgrammazioneClientPage({
           {MACRO_DEPARTMENTS.map((dept) => {
             const isActive = selectedDept === dept.code;
             const count = deptCounts[dept.code];
+            const tabTooltip =
+              dept.code === 'MAG'
+                ? `MAG: ${count} commesse uniche con almeno un'attività aperta (Preparazione o Finitura) nel periodo — una commessa può comparire in entrambe le sotto-code`
+                : `${dept.label}: ${count} commesse uniche nel periodo`;
             return (
               <button
                 key={dept.code}
                 onClick={() => setSelectedDept(dept.code)}
+                title={tabTooltip}
                 className={`flex items-center gap-2 px-3 py-1 rounded-md text-xs font-semibold tracking-wider transition-all whitespace-nowrap ${isActive
                     ? 'bg-primary text-primary-foreground shadow-xs font-bold'
                     : 'bg-muted/40 text-muted-foreground hover:bg-muted hover:text-foreground'
@@ -7839,7 +7999,7 @@ export default function ProgrammazioneClientPage({
                 <span>{dept.label}</span>
                 <span className={`text-[10px] px-1.5 py-0 rounded-full font-mono font-bold ${isActive ? 'bg-primary-foreground/20 text-primary-foreground' : 'bg-muted-foreground/20 text-muted-foreground'
                   }`}>
-                  {count}
+                  {dept.code === 'MAG' ? `${count} comm.` : count}
                 </span>
               </button>
             );
@@ -8039,11 +8199,21 @@ export default function ProgrammazioneClientPage({
                 </Button>
 
                 <Select value={statusFilter} onValueChange={(val: StatusFilterOption) => setStatusFilter(val)}>
-                  <SelectTrigger className="h-7 text-xs w-[145px] shrink-0 bg-background" title="Filtra le commesse per stato">
-                    <SelectValue placeholder="Filtra per Stato" />
+                  <SelectTrigger
+                    className={cn(
+                      "h-7 text-xs w-[165px] shrink-0 bg-background",
+                      selectedDept === 'MAG' && statusFilter !== 'ALL' && "border-amber-500/60"
+                    )}
+                    title={
+                      selectedDept === 'MAG'
+                        ? "Stato Commessa (generale): filtra lo stato della commessa madre, non la sotto-coda interna MAG"
+                        : "Filtra le commesse per Stato Commessa"
+                    }
+                  >
+                    <SelectValue placeholder="Stato Commessa" />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="ALL" className="text-xs">Tutti gli stati</SelectItem>
+                    <SelectItem value="ALL" className="text-xs">Stato Comm.: Tutti</SelectItem>
                     <SelectItem value="Pianificata" className="text-xs text-blue-600 dark:text-blue-400 font-medium">Pianificata</SelectItem>
                     <SelectItem value="In Produzione" className="text-xs text-amber-600 dark:text-amber-400 font-medium">In Produzione</SelectItem>
                     <SelectItem value="Completato Prod." className="text-xs text-emerald-600 dark:text-emerald-400 font-medium">Completato Prod.</SelectItem>
@@ -8162,6 +8332,8 @@ export default function ProgrammazioneClientPage({
                   summary={magBuckets.summary}
                   visibleCount={sortedAndFilteredJobs.length}
                   selectedWeekLabel="Vista Globale"
+                  hasActiveFilters={hasActiveUiFilter}
+                  onResetFilters={handleResetUiFilters}
                 />
               )
             )}
@@ -8290,11 +8462,21 @@ export default function ProgrammazioneClientPage({
                 </Button>
 
                 <Select value={statusFilter} onValueChange={(val: StatusFilterOption) => setStatusFilter(val)}>
-                  <SelectTrigger className="h-7 text-xs w-[145px] shrink-0 bg-background" title="Filtra le commesse per stato">
-                    <SelectValue placeholder="Filtra per Stato" />
+                  <SelectTrigger
+                    className={cn(
+                      "h-7 text-xs w-[165px] shrink-0 bg-background",
+                      selectedDept === 'MAG' && statusFilter !== 'ALL' && "border-amber-500/60"
+                    )}
+                    title={
+                      selectedDept === 'MAG'
+                        ? "Stato Commessa (generale): filtra lo stato della commessa madre, non la sotto-coda interna MAG"
+                        : "Filtra le commesse per Stato Commessa"
+                    }
+                  >
+                    <SelectValue placeholder="Stato Commessa" />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="ALL" className="text-xs">Tutti gli stati</SelectItem>
+                    <SelectItem value="ALL" className="text-xs">Stato Comm.: Tutti</SelectItem>
                     <SelectItem value="Pianificata" className="text-xs text-blue-600 dark:text-blue-400 font-medium">Pianificata</SelectItem>
                     <SelectItem value="In Produzione" className="text-xs text-amber-600 dark:text-amber-400 font-medium">In Produzione</SelectItem>
                     <SelectItem value="Completato Prod." className="text-xs text-emerald-600 dark:text-emerald-400 font-medium">Completato Prod.</SelectItem>
@@ -8328,6 +8510,8 @@ export default function ProgrammazioneClientPage({
                 isWeeklyView={true}
                 weeklyCapacity={magWeeklyCapacitySummary}
                 onOpenMagCapacityDrawer={() => handleOpenCapacityDrawer('MAG')}
+                hasActiveFilters={hasActiveUiFilter}
+                onResetFilters={handleResetUiFilters}
               />
             ) : (
             /* FASE 102 & FASE 122 — SPECCHIETTO 1: CRUSCOTTO CAPACITÀ REALE + PULSANTE DRAWER CAPACITÀ & ADDETTI */
@@ -8364,6 +8548,27 @@ export default function ProgrammazioneClientPage({
                         Bilancio reparti produttivi:
                       </span>
                       {primaryCapacity.departmentBreakdowns.map((item) => {
+                        const isActiveDeptTab = selectedDept === item.dept;
+                        if (item.isCapacityUnconfigured) {
+                          return (
+                            <button
+                              key={item.dept}
+                              type="button"
+                              onClick={() => handleOpenCapacityDrawer(item.dept)}
+                              className={cn(
+                                "inline-flex items-center gap-1.5 px-2 py-0.5 rounded border font-sans text-[11px] font-semibold transition-colors cursor-pointer",
+                                "border-slate-500/35 bg-slate-500/10 text-muted-foreground hover:bg-slate-500/20 hover:text-foreground",
+                                isActiveDeptTab && "ring-1 ring-primary/60"
+                              )}
+                              title={`${item.dept}: Capacità non configurata (0.0 h settimanali) · Carico aperto ${item.openLoadedHours.toFixed(1)}h (${item.openJobsCount} com.) · Clicca per configurare addetti e calendario su ${item.dept}`}
+                            >
+                              <Settings2 className="h-3 w-3 shrink-0" />
+                              <span className="font-mono font-bold">{item.dept}:</span>
+                              <span>Non config.</span>
+                            </button>
+                          );
+                        }
+
                         const satText =
                           item.saturationPercent !== null
                             ? `${item.saturationPercent}%`
@@ -8377,7 +8582,6 @@ export default function ProgrammazioneClientPage({
                             : (item.saturationPercent ?? 0) > 85
                               ? "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-400 hover:bg-amber-500/20"
                               : "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-500/20";
-                        const isActiveDeptTab = selectedDept === item.dept;
 
                         return (
                           <button
@@ -8415,7 +8619,7 @@ export default function ProgrammazioneClientPage({
                   className={cn(
                     "rounded-md px-3.5 py-1.5 shadow-md flex items-center divide-x transition-all duration-300 shrink-0",
                     "bg-slate-900 text-white divide-slate-700/80 border-2",
-                    primaryCapacity.showAllWeeks
+                    primaryCapacity.showAllWeeks || primaryCapacity.isCapacityUnconfigured
                       ? "border-slate-600 shadow-slate-900/20"
                       : primaryCapacity.isOverloaded
                         ? "border-red-500 shadow-red-500/20"
@@ -8425,122 +8629,168 @@ export default function ProgrammazioneClientPage({
                   )}
                   title="Cruscotto Capacità Reale: calcolato esclusivamente su Settimana + Reparto selezionati usando le sole commesse aperte (insensibile a ricerca, filtro stato o selezioni)."
                 >
-                  {/* 1. DISPONIBILI (Residue + riferimento intera settimana) */}
-                  <div
-                    className="pr-3 text-left"
-                    title={
-                      primaryCapacity.showAllWeeks
-                        ? "Non calcolabile su 'Tutte le Settimane': seleziona una singola settimana per confrontare il carico con la disponibilità settimanale."
-                        : primaryCapacity.availability.weekState === 'past'
-                          ? `Settimana trascorsa: disponibilità residua 0.0 h (Capacità intera settimana originaria: ${primaryCapacity.availability.fullWeekHours.toFixed(1)} h)`
-                          : primaryCapacity.availability.weekState === 'current'
-                            ? `Settimana corrente: disponibilità residua da oggi a Venerdì + straordinari = ${primaryCapacity.availability.remainingHours.toFixed(1)} h (Capacità intera settimana: ${primaryCapacity.availability.fullWeekHours.toFixed(1)} h)`
-                            : `Settimana futura: tutti i 5 giorni lavorativi (L–V) + straordinari = ${primaryCapacity.availability.fullWeekHours.toFixed(1)} h`
-                    }
-                  >
-                    <div className="text-[9px] uppercase tracking-wider text-slate-400 font-semibold leading-none">
-                      Disponibili
-                    </div>
-                    <div className="text-sm font-mono font-black text-white mt-0.5 leading-tight">
-                      {primaryCapacity.showAllWeeks || primaryCapacity.availableHours === null ? (
-                        <span className="text-slate-400">—</span>
-                      ) : (
-                        <>
-                          {primaryCapacity.availableHours.toFixed(1)}{" "}
-                          <span className="text-[10px] font-normal text-slate-400">h</span>
-                        </>
-                      )}
-                    </div>
-                    {!primaryCapacity.showAllWeeks && primaryCapacity.fullWeekHours !== null && (
-                      <div className="text-[9px] font-mono text-slate-400 leading-tight mt-0.5">
-                        Sett. tot: {formatCompactHours(primaryCapacity.fullWeekHours)}
-                      </div>
-                    )}
-                  </div>
-
-                  {/* 2. CARICO APERTO (Solo commesse aperte 100%, chiuse 0%) */}
-                  <div
-                    className="px-3 text-left"
-                    title={
-                      primaryCapacity.showAllWeeks
-                        ? `Carico Aperto Totale su tutte le settimane (${selectedDept === 'ALL' ? 'CP + CG + BF, MAG escluso' : selectedDept}): ${primaryCapacity.openJobsCount} commesse aperte, ${primaryCapacity.openLoadedHours.toFixed(1)} h.`
-                        : `Carico Aperto (${selectedDept === 'ALL' ? 'CP + CG + BF, MAG escluso' : selectedDept}): solo commesse aperte al 100% del tempo previsto; le commesse chiuse/spedite contribuiscono 0 h.`
-                    }
-                  >
-                    <div className="text-[9px] uppercase tracking-wider text-slate-400 font-semibold leading-none flex items-center justify-between gap-1.5">
-                      <span>{primaryCapacity.showAllWeeks ? 'Carico Aperto Tot.' : 'Carico Aperto'}</span>
-                      <span className="text-[9px] text-slate-400 font-normal">({primaryCapacity.openJobsCount} com.)</span>
-                    </div>
-                    <div className="text-sm font-mono font-black text-white mt-0.5 leading-tight">
-                      {primaryCapacity.openLoadedHours.toFixed(1)}{" "}
-                      <span className="text-[10px] font-normal text-slate-400">h</span>
-                    </div>
-                    {primaryCapacity.zeroHourOpenJobsCount > 0 && (
+                  {!primaryCapacity.showAllWeeks && primaryCapacity.isCapacityUnconfigured ? (
+                    <>
+                      {/* Carico Aperto comunque visibile */}
                       <div
-                        className="text-[9px] font-sans font-semibold text-amber-400 leading-tight mt-0.5"
-                        title={`${primaryCapacity.zeroHourOpenJobsCount} commesse aperte non hanno un tempo previsto valorizzato (0.0 h)`}
+                        className="pr-3 text-left"
+                        title={`Carico Aperto (${selectedDept === 'ALL' ? 'CP + CG + BF, MAG escluso' : selectedDept}): solo commesse aperte al 100% del tempo previsto; le commesse chiuse/spedite contribuiscono 0 h.`}
                       >
-                        ⚠ {primaryCapacity.zeroHourOpenJobsCount} a 0h
+                        <div className="text-[9px] uppercase tracking-wider text-slate-400 font-semibold leading-none flex items-center justify-between gap-1.5">
+                          <span>Carico Aperto</span>
+                          <span className="text-[9px] text-slate-400 font-normal">({primaryCapacity.openJobsCount} com.)</span>
+                        </div>
+                        <div className="text-sm font-mono font-black text-white mt-0.5 leading-tight">
+                          {primaryCapacity.openLoadedHours.toFixed(1)}{" "}
+                          <span className="text-[10px] font-normal text-slate-400">h</span>
+                        </div>
+                        {primaryCapacity.zeroHourOpenJobsCount > 0 && (
+                          <div
+                            className="text-[9px] font-sans font-semibold text-amber-400 leading-tight mt-0.5"
+                            title={`${primaryCapacity.zeroHourOpenJobsCount} commesse aperte non hanno un tempo previsto valorizzato (0.0 h)`}
+                          >
+                            ⚠ {primaryCapacity.zeroHourOpenJobsCount} a 0h
+                          </div>
+                        )}
                       </div>
-                    )}
-                  </div>
 
-                  {/* 3. SATURAZIONE % */}
-                  <div
-                    className="px-3 text-left"
-                    title={
-                      primaryCapacity.showAllWeeks
-                        ? "Seleziona una singola settimana per calcolare la saturazione %."
-                        : primaryCapacity.saturationPercent === null && primaryCapacity.isOverloaded
-                          ? "Sforamento: carico aperto presente con 0.0 h residue disponibili."
-                          : undefined
-                    }
-                  >
-                    <div className="text-[9px] uppercase tracking-wider text-slate-400 font-semibold leading-none">
-                      Saturazione
-                    </div>
-                    <div
-                      className={cn(
-                        "text-sm font-mono font-black mt-0.5 leading-tight",
-                        primaryCapacity.showAllWeeks
-                          ? "text-slate-400"
-                          : primaryCapacity.isOverloaded
-                            ? "text-red-400"
-                            : (primaryCapacity.saturationPercent ?? 0) > 85
-                              ? "text-amber-400"
-                              : "text-emerald-400"
-                      )}
-                    >
-                      {primaryCapacity.showAllWeeks
-                        ? '—'
-                        : primaryCapacity.saturationPercent !== null
-                          ? `${primaryCapacity.saturationPercent}%`
-                          : '>100%'}
-                    </div>
-                  </div>
+                      {/* Stato Neutro Cliccabile */}
+                      <div className="pl-3 flex items-center">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleOpenCapacityDrawer(
+                              selectedDept === 'ALL' ? undefined : selectedDept
+                            )
+                          }
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-slate-500/60 bg-slate-800/90 hover:bg-slate-700 text-slate-200 text-xs font-semibold transition-colors cursor-pointer"
+                          title="Nessun addetto o calendario configurato per questa settimana (0.0 h settimanali). Clicca per aprire Capacità & Addetti."
+                        >
+                          <Settings2 className="h-3.5 w-3.5 text-slate-300 shrink-0" />
+                          <span>Capacità non configurata</span>
+                        </button>
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      {/* 1. DISPONIBILI (Residue + riferimento intera settimana) */}
+                      <div
+                        className="pr-3 text-left"
+                        title={
+                          primaryCapacity.showAllWeeks
+                            ? "Non calcolabile su 'Tutte le Settimane': seleziona una singola settimana per confrontare il carico con la disponibilità settimanale."
+                            : primaryCapacity.availability.weekState === 'past'
+                              ? `Settimana trascorsa: disponibilità residua 0.0 h (Capacità intera settimana originaria: ${primaryCapacity.availability.fullWeekHours.toFixed(1)} h)`
+                              : primaryCapacity.availability.weekState === 'current'
+                                ? `Settimana corrente: disponibilità residua da oggi a Venerdì + straordinari = ${primaryCapacity.availability.remainingHours.toFixed(1)} h (Capacità intera settimana: ${primaryCapacity.availability.fullWeekHours.toFixed(1)} h)`
+                                : `Settimana futura: tutti i 5 giorni lavorativi (L–V) + straordinari = ${primaryCapacity.availability.fullWeekHours.toFixed(1)} h`
+                        }
+                      >
+                        <div className="text-[9px] uppercase tracking-wider text-slate-400 font-semibold leading-none">
+                          Disponibili
+                        </div>
+                        <div className="text-sm font-mono font-black text-white mt-0.5 leading-tight">
+                          {primaryCapacity.showAllWeeks || primaryCapacity.availableHours === null ? (
+                            <span className="text-slate-400">—</span>
+                          ) : (
+                            <>
+                              {primaryCapacity.availableHours.toFixed(1)}{" "}
+                              <span className="text-[10px] font-normal text-slate-400">h</span>
+                            </>
+                          )}
+                        </div>
+                        {!primaryCapacity.showAllWeeks && primaryCapacity.fullWeekHours !== null && (
+                          <div className="text-[9px] font-mono text-slate-400 leading-tight mt-0.5">
+                            Sett. tot: {formatCompactHours(primaryCapacity.fullWeekHours)}
+                          </div>
+                        )}
+                      </div>
 
-                  {/* 4. BILANCIO */}
-                  <div className="pl-3 text-left">
-                    <div className="text-[9px] uppercase tracking-wider text-slate-400 font-semibold leading-none">
-                      Bilancio
-                    </div>
-                    <div
-                      className={cn(
-                        "text-sm font-mono font-black mt-0.5 leading-tight",
-                        primaryCapacity.showAllWeeks || primaryCapacity.balanceHours === null
-                          ? "text-slate-400"
-                          : primaryCapacity.balanceHours < 0
-                            ? "text-red-400"
-                            : "text-emerald-400"
-                      )}
-                    >
-                      {primaryCapacity.showAllWeeks || primaryCapacity.balanceHours === null
-                        ? '—'
-                        : primaryCapacity.balanceHours >= 0
-                          ? `+${primaryCapacity.balanceHours.toFixed(1)} h`
-                          : `${primaryCapacity.balanceHours.toFixed(1)} h`}
-                    </div>
-                  </div>
+                      {/* 2. CARICO APERTO (Solo commesse aperte 100%, chiuse 0%) */}
+                      <div
+                        className="px-3 text-left"
+                        title={
+                          primaryCapacity.showAllWeeks
+                            ? `Carico Aperto Totale su tutte le settimane (${selectedDept === 'ALL' ? 'CP + CG + BF, MAG escluso' : selectedDept}): ${primaryCapacity.openJobsCount} commesse aperte, ${primaryCapacity.openLoadedHours.toFixed(1)} h.`
+                            : `Carico Aperto (${selectedDept === 'ALL' ? 'CP + CG + BF, MAG escluso' : selectedDept}): solo commesse aperte al 100% del tempo previsto; le commesse chiuse/spedite contribuiscono 0 h.`
+                        }
+                      >
+                        <div className="text-[9px] uppercase tracking-wider text-slate-400 font-semibold leading-none flex items-center justify-between gap-1.5">
+                          <span>{primaryCapacity.showAllWeeks ? 'Carico Aperto Tot.' : 'Carico Aperto'}</span>
+                          <span className="text-[9px] text-slate-400 font-normal">({primaryCapacity.openJobsCount} com.)</span>
+                        </div>
+                        <div className="text-sm font-mono font-black text-white mt-0.5 leading-tight">
+                          {primaryCapacity.openLoadedHours.toFixed(1)}{" "}
+                          <span className="text-[10px] font-normal text-slate-400">h</span>
+                        </div>
+                        {primaryCapacity.zeroHourOpenJobsCount > 0 && (
+                          <div
+                            className="text-[9px] font-sans font-semibold text-amber-400 leading-tight mt-0.5"
+                            title={`${primaryCapacity.zeroHourOpenJobsCount} commesse aperte non hanno un tempo previsto valorizzato (0.0 h)`}
+                          >
+                            ⚠ {primaryCapacity.zeroHourOpenJobsCount} a 0h
+                          </div>
+                        )}
+                      </div>
+
+                      {/* 3. SATURAZIONE % */}
+                      <div
+                        className="px-3 text-left"
+                        title={
+                          primaryCapacity.showAllWeeks
+                            ? "Seleziona una singola settimana per calcolare la saturazione %."
+                            : primaryCapacity.saturationPercent === null && primaryCapacity.isOverloaded
+                              ? "Sforamento: carico aperto presente con 0.0 h residue disponibili."
+                              : undefined
+                        }
+                      >
+                        <div className="text-[9px] uppercase tracking-wider text-slate-400 font-semibold leading-none">
+                          Saturazione
+                        </div>
+                        <div
+                          className={cn(
+                            "text-sm font-mono font-black mt-0.5 leading-tight",
+                            primaryCapacity.showAllWeeks
+                              ? "text-slate-400"
+                              : primaryCapacity.isOverloaded
+                                ? "text-red-400"
+                                : (primaryCapacity.saturationPercent ?? 0) > 85
+                                  ? "text-amber-400"
+                                  : "text-emerald-400"
+                          )}
+                        >
+                          {primaryCapacity.showAllWeeks
+                            ? '—'
+                            : primaryCapacity.saturationPercent !== null
+                              ? `${primaryCapacity.saturationPercent}%`
+                              : '>100%'}
+                        </div>
+                      </div>
+
+                      {/* 4. BILANCIO */}
+                      <div className="pl-3 text-left">
+                        <div className="text-[9px] uppercase tracking-wider text-slate-400 font-semibold leading-none">
+                          Bilancio
+                        </div>
+                        <div
+                          className={cn(
+                            "text-sm font-mono font-black mt-0.5 leading-tight",
+                            primaryCapacity.showAllWeeks || primaryCapacity.balanceHours === null
+                              ? "text-slate-400"
+                              : primaryCapacity.balanceHours < 0
+                                ? "text-red-400"
+                                : "text-emerald-400"
+                          )}
+                        >
+                          {primaryCapacity.showAllWeeks || primaryCapacity.balanceHours === null
+                            ? '—'
+                            : primaryCapacity.balanceHours >= 0
+                              ? `+${primaryCapacity.balanceHours.toFixed(1)} h`
+                              : `${primaryCapacity.balanceHours.toFixed(1)} h`}
+                        </div>
+                      </div>
+                    </>
+                  )}
                 </div>
               </div>
 
@@ -8554,6 +8804,51 @@ export default function ProgrammazioneClientPage({
                         ? `Aggregato Aziendale (CP + CG + BF) · Clicca una pillola reparto o "Capacità & Addetti" per bilanciare gli addetti.`
                         : `Reparto attivo: ${selectedDept} · Clicca "Capacità & Addetti" per bilanciare tutti i reparti senza cambiare tab.`}
                   </span>
+                  {deptTimeQuality && deptTimeQuality.totalJobs > 0 && (
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <span
+                          className={cn(
+                            "inline-flex items-center gap-1.5 px-2 py-0.5 rounded border text-[10px] font-mono font-semibold cursor-help",
+                            deptTimeQuality.incompleteJobsCount > 0
+                              ? "border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+                              : "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                          )}
+                        >
+                          <Clock className="h-3 w-3 shrink-0" />
+                          <span>Copertura tempi: {deptTimeQuality.avgCoveragePct}%</span>
+                          {deptTimeQuality.incompleteJobsCount > 0 && (
+                            <span className="font-sans">
+                              · {deptTimeQuality.incompleteJobsCount} comm. incomplete
+                            </span>
+                          )}
+                        </span>
+                      </TooltipTrigger>
+                      <TooltipContent side="top" className="text-xs p-2.5 space-y-1 max-w-[320px]">
+                        <div className="font-bold border-b pb-1 text-[11px]">
+                          Affidabilità Tempi Produttivi (vista corrente)
+                        </div>
+                        <div className="flex items-center justify-between gap-4 font-mono text-[11px]">
+                          <span className="text-emerald-400">Storico reale:</span>
+                          <strong>
+                            {deptTimeQuality.historicalHoursPct}% ({deptTimeQuality.historicalHours.toFixed(1)}h)
+                          </strong>
+                        </div>
+                        <div className="flex items-center justify-between gap-4 font-mono text-[11px]">
+                          <span className="text-sky-400">Stima manuale:</span>
+                          <strong>
+                            {deptTimeQuality.manualHoursPct}% ({deptTimeQuality.manualHours.toFixed(1)}h)
+                          </strong>
+                        </div>
+                        <div className="flex items-center justify-between gap-4 font-mono text-[10px] text-muted-foreground border-t pt-1">
+                          <span>Fasi coperte:</span>
+                          <span>
+                            {deptTimeQuality.totalCoveredPhases}/{deptTimeQuality.totalTrackablePhases} · {deptTimeQuality.completeJobsCount}/{deptTimeQuality.totalJobs} comm. complete
+                          </span>
+                        </div>
+                      </TooltipContent>
+                    </Tooltip>
+                  )}
                 </div>
 
                 {/* Lato Destro: SPECCHIETTO 2 — CONTATORE DINAMICO (FILTRO / SELEZIONE) ALLINEATO SOTTO CAPACITÀ REALE */}
@@ -8707,7 +9002,7 @@ export default function ProgrammazioneClientPage({
             </div>
             <div className="flex items-center gap-2 text-[11px] shrink-0">
               <span className="inline-flex items-center gap-1">
-                <span className="h-2 w-2 rounded-full bg-emerald-500 inline-block"></span> Pronto
+                <span className="h-2 w-2 rounded-full bg-emerald-500 inline-block"></span> Mat. Pronto
               </span>
               <span className="inline-flex items-center gap-1">
                 <span className="h-2 w-2 rounded-full bg-amber-500 inline-block"></span> In Arrivo
@@ -8775,11 +9070,11 @@ export default function ProgrammazioneClientPage({
 
                   {/* 6. ORE PREV. (In MAG calcola solo Prep o Finitura/Imballo) */}
                   <th
-                    className="py-2 px-2 text-right w-[75px] select-none"
+                    className="py-2 px-2 text-right w-[82px] select-none"
                     title={
                       selectedDept === 'MAG'
-                        ? 'Ore Previste Area MAG (Verde: Storico reale | Azzurro: Manuale/Parziale | Rosso: Mancante)'
-                        : 'Ore Previste (Verde: Calcolo esatto da ciclo fasi | Azzurro: Stima manuale o parziale | Rosso: Mancante)'
+                        ? 'Ore note sulle fasi MAG con tempo configurato; ⚠ indica fasi mancanti a 0 h (Verde: Storico reale | Azzurro: Manuale/Parziale | Rosso: Mancante)'
+                        : 'Ore note sulle fasi con tempo configurato; ⚠ indica fasi mancanti a 0 h (Verde: Storico/Completo | Azzurro: Manuale/Parziale | Rosso: Mancante)'
                     }
                   >
                     Ore Prev.

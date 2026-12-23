@@ -1,7 +1,7 @@
 "use client";
 
 import React from 'react';
-import { PackageCheck, PackageOpen, CheckCircle2, Clock, Sparkles, Truck, Layers, Users, AlertTriangle } from 'lucide-react';
+import { PackageCheck, PackageOpen, CheckCircle2, Clock, Sparkles, Truck, Layers, Users, AlertTriangle, Settings2, RotateCcw } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 import type {
@@ -13,12 +13,14 @@ import type {
 export interface MagWeeklyCapacitySummary {
   showAllWeeks: boolean;
   availableHours: number | null;
+  fullWeekHours?: number | null;
   prepHours: number;
   finishingHours: number;
   totalLoadHours: number;
   saturationPct: number | null;
   balanceHours: number | null;
   isOverloaded: boolean;
+  isCapacityUnconfigured?: boolean;
 }
 
 interface MagProgrammingHeaderProps {
@@ -32,6 +34,8 @@ interface MagProgrammingHeaderProps {
   isWeeklyView?: boolean;
   weeklyCapacity?: MagWeeklyCapacitySummary;
   onOpenMagCapacityDrawer?: () => void;
+  hasActiveFilters?: boolean;
+  onResetFilters?: () => void;
 }
 
 export function MagProgrammingHeader({
@@ -45,18 +49,21 @@ export function MagProgrammingHeader({
   isWeeklyView = false,
   weeklyCapacity,
   onOpenMagCapacityDrawer,
+  hasActiveFilters = false,
+  onResetFilters,
 }: MagProgrammingHeaderProps) {
   return (
     <div className="bg-card border rounded-md px-3 py-2.5 shadow-2xs flex flex-col gap-2.5">
       {/* Riga 1: Switch 2 Sotto-Viste (Preparazione vs Finitura & Imballo) + Filtro Rapido MAG */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
         <div className="flex items-center gap-2 flex-wrap">
-          <button
+              <button
             type="button"
             onClick={() => {
               onChangeSubView('PREP');
               if (filter === 'READY') onChangeFilter('TODO');
             }}
+            title={`Preparazione MAG: ${summary.prepTabCount} attività nella vista corrente (una commessa può avere attività sia in Preparazione sia in Finitura nella stessa settimana)`}
             className={cn(
               "inline-flex items-center gap-2 px-3 py-1.5 rounded-md text-xs font-bold border transition-all cursor-pointer",
               subView === 'PREP'
@@ -74,13 +81,14 @@ export function MagProgrammingHeader({
                   : "bg-muted-foreground/20 text-foreground"
               )}
             >
-              {summary.prepTabCount}
+              {summary.prepTabCount} att.
             </span>
           </button>
 
           <button
             type="button"
             onClick={() => onChangeSubView('FINISHING')}
+            title={`Finitura & Imballo MAG: ${summary.finishingTabCount} attività nella vista corrente (una commessa può avere attività sia in Preparazione sia in Finitura nella stessa settimana)`}
             className={cn(
               "inline-flex items-center gap-2 px-3 py-1.5 rounded-md text-xs font-bold border transition-all cursor-pointer",
               subView === 'FINISHING'
@@ -98,7 +106,7 @@ export function MagProgrammingHeader({
                   : "bg-muted-foreground/20 text-foreground"
               )}
             >
-              {summary.finishingTabCount}
+              {summary.finishingTabCount} att.
             </span>
             {summary.readyForFinishingCount > 0 && (
               <span
@@ -108,7 +116,7 @@ export function MagProgrammingHeader({
                     ? "bg-emerald-950/60 text-emerald-100 border-emerald-300/40"
                     : "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/40"
                 )}
-                title={`${summary.readyForFinishingCount} commesse già pronte in Finitura MAG`}
+                title={`${summary.readyForFinishingCount} commesse con produzione conclusa pronte per Finitura & Imballo (distinto dallo Stato MRP)`}
               >
                 <Sparkles className="h-2.5 w-2.5" />
                 {summary.readyForFinishingCount} Pronte
@@ -159,10 +167,10 @@ export function MagProgrammingHeader({
                 ? "bg-emerald-600 text-white border-emerald-600"
                 : "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/30 hover:bg-emerald-500/20"
             )}
-            title="Mostra solo le commesse pronte subito per Finitura & Imballo"
+            title="Solo commesse con produzione conclusa pronte per finitura/imballo — distinto dallo Stato MRP"
           >
             <CheckCircle2 className="h-3 w-3" />
-            <span>Solo Pronte ({summary.readyForFinishingCount})</span>
+            <span>Pronte Finitura ({summary.readyForFinishingCount})</span>
           </button>
         </div>
       </div>
@@ -188,7 +196,14 @@ export function MagProgrammingHeader({
           </div>
 
           {/* KPI Ore Aperte della sotto-vista MAG attiva */}
-          <div className="inline-flex items-center gap-2 rounded border border-border/80 bg-muted/30 px-2.5 py-0.5 font-mono">
+          <div
+            className="inline-flex items-center gap-2 rounded border border-border/80 bg-muted/30 px-2.5 py-0.5 font-mono flex-wrap"
+            title={
+              subView === 'PREP'
+                ? 'Formula: somma delle ore delle fasi Preparazione ancora aperte sulle commesse nel perimetro corrente (risente di ricerca e filtro Stato Commessa).'
+                : 'Formula: somma delle ore delle fasi Finitura & Imballo ancora aperte sulle commesse nel perimetro corrente (risente di ricerca e filtro Stato Commessa).'
+            }
+          >
             <Clock className="h-3 w-3 text-purple-500 shrink-0" />
             <span className="text-[10px] font-sans font-semibold uppercase tracking-wide text-muted-foreground">
               {subView === 'PREP' ? 'Ore Prep. Aperte:' : 'Ore Finitura/Imballo Aperte:'}
@@ -196,6 +211,27 @@ export function MagProgrammingHeader({
             <strong className="text-xs text-foreground">
               {(subView === 'PREP' ? summary.prepOpenHours : summary.finishingOpenHours).toFixed(1)} h
             </strong>
+            {hasActiveFilters && (
+              <span className="inline-flex items-center gap-1 font-sans">
+                <span
+                  className="text-[10px] font-semibold px-1.5 py-0 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30"
+                  title="I filtri attivi (ricerca, Stato Commessa o Solo Live) stanno riducendo questo totale rispetto al Carico MAG totale della settimana."
+                >
+                  (filtrate)
+                </span>
+                {onResetFilters && (
+                  <button
+                    type="button"
+                    onClick={onResetFilters}
+                    className="inline-flex items-center gap-0.5 text-[10px] font-semibold text-primary hover:underline cursor-pointer"
+                    title="Azzera ricerca, Stato Commessa e Solo Live per riconciliare al 100% Ore Aperte e Carico MAG Settimana"
+                  >
+                    <RotateCcw className="h-2.5 w-2.5" />
+                    Reset filtri
+                  </button>
+                )}
+              </span>
+            )}
             {(subView === 'PREP' ? summary.prepMissingCount : summary.finishingMissingCount) > 0 && (
               <span
                 className="inline-flex items-center gap-1 text-[10px] font-sans font-bold px-1.5 py-0 rounded bg-red-500/15 text-red-600 dark:text-red-400 border border-red-500/30"
@@ -303,18 +339,9 @@ export function MagProgrammingHeader({
             )}
 
             <div className="flex items-center gap-3 font-mono flex-wrap">
-              <div>
-                <span className="text-[10px] font-sans font-semibold uppercase text-muted-foreground mr-1">
-                  Disp. MAG:
-                </span>
-                <strong className="text-foreground">
-                  {!weeklyCapacity.showAllWeeks && weeklyCapacity.availableHours !== null
-                    ? `${weeklyCapacity.availableHours.toFixed(1)} h`
-                    : '—'}
-                </strong>
-              </div>
-
-              <div className="border-l pl-3">
+              <div
+                title="Formula: somma delle ore aperte MAG (Preparazione su Data Fine Prep. + Finitura su Data Consegna) di TUTTE le commesse della settimana, indipendente da ricerca e filtro Stato Commessa."
+              >
                 <span className="text-[10px] font-sans font-semibold uppercase text-muted-foreground mr-1">
                   Carico MAG (Prep + Fin):
                 </span>
@@ -326,51 +353,78 @@ export function MagProgrammingHeader({
                 </span>
               </div>
 
-              <div className="border-l pl-3">
-                <span className="text-[10px] font-sans font-semibold uppercase text-muted-foreground mr-1">
-                  Sat. %:
-                </span>
-                <strong
-                  className={cn(
-                    weeklyCapacity.showAllWeeks || weeklyCapacity.availableHours === null
-                      ? 'text-muted-foreground'
-                      : weeklyCapacity.isOverloaded
-                        ? 'text-red-500'
-                        : (weeklyCapacity.saturationPct ?? 0) > 85
-                          ? 'text-amber-500'
-                          : 'text-emerald-500'
-                  )}
-                >
-                  {weeklyCapacity.showAllWeeks || weeklyCapacity.availableHours === null
-                    ? '—'
-                    : weeklyCapacity.saturationPct !== null
-                      ? `${weeklyCapacity.saturationPct}%`
-                      : '>100%'}
-                </strong>
-              </div>
-
-              <div className="border-l pl-3">
-                <span className="text-[10px] font-sans font-semibold uppercase text-muted-foreground mr-1">
-                  Bilancio MAG:
-                </span>
-                {weeklyCapacity.showAllWeeks || weeklyCapacity.balanceHours === null ? (
-                  <strong className="text-muted-foreground">—</strong>
-                ) : (
-                  <strong
-                    className={cn(
-                      weeklyCapacity.isOverloaded || weeklyCapacity.balanceHours < 0
-                        ? 'text-red-500'
-                        : (weeklyCapacity.saturationPct ?? 0) > 85
-                          ? 'text-amber-500'
-                          : 'text-emerald-500'
-                    )}
+              {!weeklyCapacity.showAllWeeks && weeklyCapacity.isCapacityUnconfigured ? (
+                <div className="border-l pl-3">
+                  <button
+                    type="button"
+                    onClick={onOpenMagCapacityDrawer}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded border border-slate-500/35 bg-slate-500/10 text-muted-foreground hover:bg-slate-500/20 hover:text-foreground font-sans text-[11px] font-semibold transition-colors cursor-pointer"
+                    title="Nessun addetto o calendario configurato per MAG in questa settimana (0.0 h settimanali). Clicca per configurare Capacità MAG."
                   >
-                    {weeklyCapacity.balanceHours >= 0
-                      ? `+${weeklyCapacity.balanceHours.toFixed(1)} h`
-                      : `${weeklyCapacity.balanceHours.toFixed(1)} h`}
-                  </strong>
-                )}
-              </div>
+                    <Settings2 className="h-3 w-3 shrink-0" />
+                    <span>Capacità non configurata</span>
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <div className="border-l pl-3">
+                    <span className="text-[10px] font-sans font-semibold uppercase text-muted-foreground mr-1">
+                      Disp. MAG:
+                    </span>
+                    <strong className="text-foreground">
+                      {!weeklyCapacity.showAllWeeks && weeklyCapacity.availableHours !== null
+                        ? `${weeklyCapacity.availableHours.toFixed(1)} h`
+                        : '—'}
+                    </strong>
+                  </div>
+
+                  <div className="border-l pl-3">
+                    <span className="text-[10px] font-sans font-semibold uppercase text-muted-foreground mr-1">
+                      Sat. %:
+                    </span>
+                    <strong
+                      className={cn(
+                        weeklyCapacity.showAllWeeks || weeklyCapacity.availableHours === null
+                          ? 'text-muted-foreground'
+                          : weeklyCapacity.isOverloaded
+                            ? 'text-red-500'
+                            : (weeklyCapacity.saturationPct ?? 0) > 85
+                              ? 'text-amber-500'
+                              : 'text-emerald-500'
+                      )}
+                    >
+                      {weeklyCapacity.showAllWeeks || weeklyCapacity.availableHours === null
+                        ? '—'
+                        : weeklyCapacity.saturationPct !== null
+                          ? `${weeklyCapacity.saturationPct}%`
+                          : '>100%'}
+                    </strong>
+                  </div>
+
+                  <div className="border-l pl-3">
+                    <span className="text-[10px] font-sans font-semibold uppercase text-muted-foreground mr-1">
+                      Bilancio MAG:
+                    </span>
+                    {weeklyCapacity.showAllWeeks || weeklyCapacity.balanceHours === null ? (
+                      <strong className="text-muted-foreground">—</strong>
+                    ) : (
+                      <strong
+                        className={cn(
+                          weeklyCapacity.isOverloaded || weeklyCapacity.balanceHours < 0
+                            ? 'text-red-500'
+                            : (weeklyCapacity.saturationPct ?? 0) > 85
+                              ? 'text-amber-500'
+                              : 'text-emerald-500'
+                        )}
+                      >
+                        {weeklyCapacity.balanceHours >= 0
+                          ? `+${weeklyCapacity.balanceHours.toFixed(1)} h`
+                          : `${weeklyCapacity.balanceHours.toFixed(1)} h`}
+                      </strong>
+                    )}
+                  </div>
+                </>
+              )}
             </div>
           </div>
         </div>

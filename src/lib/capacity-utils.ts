@@ -413,6 +413,7 @@ export interface DepartmentCapacitySummary {
   saturationPercent: number | null;
   balanceHours: number;
   isOverloaded: boolean;
+  isCapacityUnconfigured: boolean;
 }
 
 export interface PrimaryCapacityDashboardInput {
@@ -440,6 +441,7 @@ export interface PrimaryCapacityDashboardMetrics {
   saturationPercent: number | null;
   balanceHours: number | null;
   isOverloaded: boolean;
+  isCapacityUnconfigured: boolean;
   departmentBreakdowns: DepartmentCapacitySummary[];
 }
 
@@ -533,10 +535,14 @@ export function computePrimaryCapacityDashboard(
           referenceDate,
           companyClosures
         );
-        const deptBalance = round1(deptAvail.remainingHours - deptOpenLoadedHours);
-        const deptOverloaded = deptOpenLoadedHours > deptAvail.remainingHours;
-        const deptSaturation =
-          deptAvail.remainingHours > 0
+        const deptUnconfigured = deptAvail.fullWeekHours <= 0;
+        const deptBalance = deptUnconfigured
+          ? 0
+          : round1(deptAvail.remainingHours - deptOpenLoadedHours);
+        const deptOverloaded = !deptUnconfigured && deptOpenLoadedHours > deptAvail.remainingHours;
+        const deptSaturation = deptUnconfigured
+          ? null
+          : deptAvail.remainingHours > 0
             ? Math.round((deptOpenLoadedHours / deptAvail.remainingHours) * 100)
             : deptOpenLoadedHours > 0
               ? null
@@ -552,6 +558,7 @@ export function computePrimaryCapacityDashboard(
           saturationPercent: deptSaturation,
           balanceHours: deptBalance,
           isOverloaded: deptOverloaded,
+          isCapacityUnconfigured: deptUnconfigured,
         };
       });
 
@@ -569,15 +576,18 @@ export function computePrimaryCapacityDashboard(
       saturationPercent: null,
       balanceHours: null,
       isOverloaded: false,
+      isCapacityUnconfigured: false,
       departmentBreakdowns,
     };
   }
 
   const availableHours = availability.remainingHours;
-  const balanceHours = round1(availableHours - openLoadedHours);
-  const isOverloaded = openLoadedHours > availableHours;
-  const saturationPercent =
-    availableHours > 0
+  const isCapacityUnconfigured = availability.fullWeekHours <= 0;
+  const balanceHours = isCapacityUnconfigured ? null : round1(availableHours - openLoadedHours);
+  const isOverloaded = !isCapacityUnconfigured && openLoadedHours > availableHours;
+  const saturationPercent = isCapacityUnconfigured
+    ? null
+    : availableHours > 0
       ? Math.round((openLoadedHours / availableHours) * 100)
       : openLoadedHours > 0
         ? null
@@ -595,6 +605,7 @@ export function computePrimaryCapacityDashboard(
     saturationPercent,
     balanceHours,
     isOverloaded,
+    isCapacityUnconfigured,
     departmentBreakdowns,
   };
 }

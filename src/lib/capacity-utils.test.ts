@@ -481,3 +481,67 @@ describe('FASE 133-BIS: Propagazione Festività Italiane & Chiusure Aziendali + 
     expect(fullW50.fullWeekHours).toBe(114);
   });
 });
+
+describe('FASE 155-A: Stato Neutro Capacità Non Configurata (fullWeekHours === 0)', () => {
+  it('restituisce isCapacityUnconfigured=true e isOverloaded=false quando fullWeekHours === 0 con carico > 0', () => {
+    const refDate = new Date(2026, 10, 18, 12, 0, 0); // Mer W47 -> W48 futura
+    const jobs: JobOrder[] = [
+      makeJob({ id: 'cp-open', department: 'CP', status: 'Pianificata', orePreviste: 24, isoWeek: 48, weekYear: 2026 }),
+    ];
+
+    const res = computePrimaryCapacityDashboard({
+      allJobs: jobs,
+      selectedDept: 'CP',
+      selectedYear: 2026,
+      selectedWeekNumber: 48,
+      showAllWeeks: false,
+      capacitiesByBucket: {}, // Nessuna capacità configurata -> fullWeekHours = 0
+      getJobHours: (j) => j.orePreviste || 0,
+      getJobWeek: (j) => (j.isoWeek && j.weekYear ? { week: j.isoWeek, year: j.weekYear } : null),
+      referenceDate: refDate,
+    });
+
+    expect(res.fullWeekHours).toBe(0);
+    expect(res.openLoadedHours).toBe(24);
+    expect(res.isCapacityUnconfigured).toBe(true);
+    expect(res.isOverloaded).toBe(false);
+    expect(res.saturationPercent).toBeNull();
+    expect(res.balanceHours).toBeNull();
+
+    const cpBreakdown = res.departmentBreakdowns.find((d) => d.dept === 'CP');
+    expect(cpBreakdown?.isCapacityUnconfigured).toBe(true);
+    expect(cpBreakdown?.isOverloaded).toBe(false);
+    expect(cpBreakdown?.saturationPercent).toBeNull();
+  });
+
+  it('restituisce isCapacityUnconfigured=false e isOverloaded=true quando fullWeekHours > 0 e carico > availableHours', () => {
+    const refDate = new Date(2026, 10, 18, 12, 0, 0); // Mer W47 -> W48 futura
+    const jobs: JobOrder[] = [
+      makeJob({ id: 'cp-heavy', department: 'CP', status: 'In Produzione', orePreviste: 95, isoWeek: 48, weekYear: 2026 }),
+    ];
+
+    const res = computePrimaryCapacityDashboard({
+      allJobs: jobs,
+      selectedDept: 'CP',
+      selectedYear: 2026,
+      selectedWeekNumber: 48,
+      showAllWeeks: false,
+      capacitiesByBucket: {
+        CP_2026_W48: { L: 2, M: 2, Me: 2, G: 2, V: 2, overtime: 0 }, // 76 h
+      },
+      getJobHours: (j) => j.orePreviste || 0,
+      getJobWeek: (j) => (j.isoWeek && j.weekYear ? { week: j.isoWeek, year: j.weekYear } : null),
+      referenceDate: refDate,
+    });
+
+    expect(res.fullWeekHours).toBe(76);
+    expect(res.isCapacityUnconfigured).toBe(false);
+    expect(res.isOverloaded).toBe(true);
+    expect(res.saturationPercent).toBe(125);
+    expect(res.balanceHours).toBe(-19);
+
+    const cpBreakdown = res.departmentBreakdowns.find((d) => d.dept === 'CP');
+    expect(cpBreakdown?.isCapacityUnconfigured).toBe(false);
+    expect(cpBreakdown?.isOverloaded).toBe(true);
+  });
+});
