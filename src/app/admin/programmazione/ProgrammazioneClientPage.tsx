@@ -205,10 +205,20 @@ import {
 } from '@/lib/mag-projection-utils';
 import { computeMagAreaHours } from '@/lib/mag-time-utils';
 import {
+  aggregateOpenHoursByProductionPhase,
+  breakdownHasOpenProductionPhase,
   computeProductionPhaseBreakdown,
   resolvePhaseTargetMinutesForJob,
   summarizeDepartmentTimeQuality,
+  type ProductionPhaseBreakdownResult,
 } from '@/lib/programming-phase-breakdown';
+import {
+  computeProductionQueueBuckets,
+  matchesProductionQueueFilter,
+  resolveJobCurrentOwnerStatus,
+  type JobCurrentOwnerStatus,
+  type ProductionQueueFilter,
+} from '@/lib/job-current-owner-status';
 import {
   isFinishingPhase,
   isPreparationPhase,
@@ -1064,6 +1074,7 @@ interface JobPhasesProgressCellProps {
   magPrepInfo?: MagPrepStageInfo;
   magFinishingInfo?: MagFinishingStageInfo;
   handoffBadge?: ProductionHandoffBadge | null;
+  currentOwnerStatus?: JobCurrentOwnerStatus | null;
   phaseTypes?: ReadonlyArray<PhaseTypeConfig> | null;
 }
 
@@ -1076,6 +1087,7 @@ const JobPhasesProgressCell = React.memo(function JobPhasesProgressCell({
   magPrepInfo,
   magFinishingInfo,
   handoffBadge,
+  currentOwnerStatus,
   phaseTypes,
 }: JobPhasesProgressCellProps) {
   const phases = job.phases || [];
@@ -1100,7 +1112,7 @@ const JobPhasesProgressCell = React.memo(function JobPhasesProgressCell({
     <span
       title={handoffBadge.tooltip}
       className={cn(
-        "mt-1 inline-flex items-center justify-center px-1.5 py-0 rounded text-[9px] font-bold border whitespace-nowrap",
+        "inline-flex items-center justify-center max-w-full px-1.5 py-0 rounded text-[9px] font-bold border whitespace-nowrap truncate",
         handoffBadge.tone === 'amber' && "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/40",
         handoffBadge.tone === 'emerald' && "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/40",
         handoffBadge.tone === 'cyan' && "bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border-cyan-500/40"
@@ -1109,6 +1121,9 @@ const JobPhasesProgressCell = React.memo(function JobPhasesProgressCell({
       {handoffBadge.label}
     </span>
   ) : null;
+
+  const hasIndependentPrepBadge =
+    isMagTab && magSubView === 'PREP' && (magPrepInfo?.openIndependentPrepCount || 0) > 0;
 
   if (phases.length === 0) {
     return (
@@ -1150,66 +1165,73 @@ const JobPhasesProgressCell = React.memo(function JobPhasesProgressCell({
       <PopoverTrigger asChild>
         <button
           type="button"
-          className="flex flex-col items-center justify-center w-full px-1.5 py-1 rounded hover:bg-muted/40 transition-colors cursor-pointer group text-left outline-none focus-visible:ring-1 focus-visible:ring-primary"
+          className="flex flex-col items-center justify-center gap-1 w-full px-1.5 py-1 rounded hover:bg-muted/40 transition-colors cursor-pointer group text-left outline-none focus-visible:ring-1 focus-visible:ring-primary"
           title="Clicca per aprire la Torre di Controllo Avanzamento Fasi"
         >
-          {/* Header Indicatore Cella */}
-          <div className="flex items-center justify-between w-full text-[10px] font-mono leading-none mb-1 gap-1">
-            <span className="flex items-center gap-1 font-semibold text-foreground/90">
-              {inProgress > 0 && (
-                <span className="relative flex h-2 w-2">
-                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-blue-400 opacity-75"></span>
-                  <span className="relative inline-flex rounded-full h-2 w-2 bg-blue-500"></span>
-                </span>
-              )}
-              {paused > 0 && inProgress === 0 && (
-                <span className="h-1.5 w-1.5 rounded-full bg-amber-500 inline-block" />
-              )}
-              {isAllDone && (
-                <CheckCircle2 className="h-2.5 w-2.5 text-emerald-500 shrink-0" />
-              )}
-              <span>{doneCount}/{total}{counterSuffix}</span>
-            </span>
-            <span
-              className={cn(
-                "font-bold text-[10px]",
-                isAllDone
-                  ? "text-emerald-600 dark:text-emerald-400"
-                  : inProgress > 0
-                    ? "text-blue-600 dark:text-blue-400"
-                    : paused > 0
-                      ? "text-amber-600 dark:text-amber-400"
-                      : "text-muted-foreground"
-              )}
-            >
-              {pct}%
-            </span>
+          {/* Riga 1: Contatore + Micro Progress Bar */}
+          <div className="w-full space-y-1">
+            <div className="flex items-center justify-between w-full text-[10px] font-mono leading-none gap-1">
+              <span className="flex items-center gap-1 font-semibold text-foreground/90 whitespace-nowrap">
+                {inProgress > 0 && (
+                  <span className="relative flex h-2 w-2 shrink-0">
+                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-blue-400 opacity-75"></span>
+                    <span className="relative inline-flex rounded-full h-2 w-2 bg-blue-500"></span>
+                  </span>
+                )}
+                {paused > 0 && inProgress === 0 && (
+                  <span className="h-1.5 w-1.5 rounded-full bg-amber-500 inline-block shrink-0" />
+                )}
+                {isAllDone && (
+                  <CheckCircle2 className="h-2.5 w-2.5 text-emerald-500 shrink-0" />
+                )}
+                <span>{doneCount}/{total}{counterSuffix}</span>
+              </span>
+              <span
+                className={cn(
+                  "font-bold text-[10px] shrink-0",
+                  isAllDone
+                    ? "text-emerald-600 dark:text-emerald-400"
+                    : inProgress > 0
+                      ? "text-blue-600 dark:text-blue-400"
+                      : paused > 0
+                        ? "text-amber-600 dark:text-amber-400"
+                        : "text-muted-foreground"
+                )}
+              >
+                {pct}%
+              </span>
+            </div>
+
+            <div className="w-full bg-muted/80 rounded-full h-1.5 overflow-hidden border border-border/40">
+              <div
+                className={cn(
+                  "h-full transition-all duration-300 rounded-full",
+                  isAllDone
+                    ? "bg-emerald-500"
+                    : inProgress > 0
+                      ? "bg-blue-500 animate-pulse"
+                      : paused > 0
+                        ? "bg-amber-500"
+                        : pct > 0
+                          ? "bg-primary/80"
+                          : "bg-muted-foreground/30"
+                )}
+                style={{ width: `${Math.max(pct, pct > 0 ? 5 : 0)}%` }}
+              />
+            </div>
           </div>
 
-          {/* Micro Progress Bar */}
-          <div className="w-full bg-muted/80 rounded-full h-1.5 overflow-hidden border border-border/40">
-            <div
-              className={cn(
-                "h-full transition-all duration-300 rounded-full",
-                isAllDone
-                  ? "bg-emerald-500"
-                  : inProgress > 0
-                    ? "bg-blue-500 animate-pulse"
-                    : paused > 0
-                      ? "bg-amber-500"
-                      : pct > 0
-                        ? "bg-primary/80"
-                        : "bg-muted-foreground/30"
+          {/* Riga 2: Badge Stato / Indip. compatto senza sbordi */}
+          {(hasIndependentPrepBadge || handoffPill) && (
+            <div className="w-full flex items-center justify-center gap-1 min-w-0">
+              {hasIndependentPrepBadge && (
+                <span className="inline-flex items-center max-w-full px-1 py-0 rounded text-[9px] font-bold bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30 whitespace-nowrap truncate">
+                  +{magPrepInfo!.openIndependentPrepCount} Indip.
+                </span>
               )}
-              style={{ width: `${Math.max(pct, pct > 0 ? 5 : 0)}%` }}
-            />
-          </div>
-          {isMagTab && magSubView === 'PREP' && (magPrepInfo?.openIndependentPrepCount || 0) > 0 && (
-            <span className="mt-1 inline-flex items-center px-1 py-0 rounded text-[9px] font-bold bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30">
-              +{magPrepInfo!.openIndependentPrepCount} Indip.
-            </span>
+              {handoffPill}
+            </div>
           )}
-          {handoffPill}
         </button>
       </PopoverTrigger>
 
@@ -1217,7 +1239,7 @@ const JobPhasesProgressCell = React.memo(function JobPhasesProgressCell({
         align="center"
         side="top"
         sideOffset={6}
-        className="w-84 p-3 bg-popover/95 backdrop-blur-md border border-border shadow-xl rounded-lg z-50 text-xs"
+        className="w-[336px] max-w-[92vw] p-3 bg-popover/95 backdrop-blur-md border border-border shadow-xl rounded-lg z-50 text-xs"
       >
         {/* Header Popover */}
         <div className="border-b pb-2 mb-2 space-y-1.5">
@@ -1241,6 +1263,29 @@ const JobPhasesProgressCell = React.memo(function JobPhasesProgressCell({
               {doneCount}/{total}{counterSuffix} completate ({pct}%)
             </span>
           </div>
+
+          {currentOwnerStatus && (
+            <div
+              className="flex items-center justify-between gap-2 text-[11px] bg-muted/40 border border-border/60 rounded px-2 py-1"
+              title={`Prossima azione: ${currentOwnerStatus.nextAction}`}
+            >
+              <span className="text-muted-foreground font-medium shrink-0">In carico ora:</span>
+              <span
+                className={cn(
+                  "font-semibold px-1.5 py-0 rounded text-[10px] border whitespace-nowrap truncate",
+                  currentOwnerStatus.tone === 'emerald' && "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/35",
+                  currentOwnerStatus.tone === 'blue' && "bg-blue-500/15 text-blue-700 dark:text-blue-300 border-blue-500/35",
+                  currentOwnerStatus.tone === 'cyan' && "bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border-cyan-500/35",
+                  currentOwnerStatus.tone === 'amber' && "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/35",
+                  currentOwnerStatus.tone === 'red' && "bg-red-500/15 text-red-700 dark:text-red-300 border-red-500/35",
+                  currentOwnerStatus.tone === 'purple' && "bg-purple-500/15 text-purple-700 dark:text-purple-300 border-purple-500/35",
+                  currentOwnerStatus.tone === 'slate' && "bg-slate-500/15 text-slate-700 dark:text-slate-300 border-slate-500/35"
+                )}
+              >
+                {currentOwnerStatus.label}
+              </span>
+            </div>
+          )}
 
           <div className="flex items-center justify-between text-[11px] text-muted-foreground gap-2">
             <span className="font-mono font-medium text-foreground/90 truncate max-w-[165px]">
@@ -1527,6 +1572,20 @@ const JobTableRow = React.memo(function JobTableRow({
   const prodBreakdown = useMemo(
     () => (!isMagTab ? computeProductionPhaseBreakdown(job, article, phaseTypes) : null),
     [isMagTab, job, article, phaseTypes]
+  );
+  const currentOwnerStatus = useMemo(
+    () =>
+      resolveJobCurrentOwnerStatus({
+        job,
+        deptCode: deptGroup,
+        mrpSummary: mrp,
+        magPrepInfo,
+        magFinishingInfo,
+        departments,
+        phaseTypes,
+        todayRefDate,
+      }),
+    [job, deptGroup, mrp, magPrepInfo, magFinishingInfo, departments, phaseTypes, todayRefDate]
   );
 
   return (
@@ -2081,6 +2140,17 @@ const JobTableRow = React.memo(function JobTableRow({
               {magPrepInfo.prepStatus === 'PREP_PARZIALE_INDIP' && 'Prep. Parz. (Indip.)'}
               {magPrepInfo.prepStatus === 'PREPARATA' && 'Passata a Prod.'}
             </span>
+            <span
+              className={cn(
+                "text-[9px] font-medium px-1.5 py-0 rounded border whitespace-nowrap max-w-[140px] truncate",
+                currentOwnerStatus.isExecutableNowInTab('MAG', 'PREP')
+                  ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/30"
+                  : "bg-muted/50 text-muted-foreground border-border/60"
+              )}
+              title={`Prossima azione: ${currentOwnerStatus.nextAction}`}
+            >
+              Ora: {currentOwnerStatus.label}
+            </span>
           </div>
         ) : isMagTab && magSubView === 'FINISHING' && magFinishingInfo ? (
           <div className="flex flex-col items-center gap-0.5">
@@ -2097,6 +2167,17 @@ const JobTableRow = React.memo(function JobTableRow({
               {magFinishingInfo.finishingStatus === 'IN_FINITURA' && 'In Finitura'}
               {magFinishingInfo.finishingStatus === 'IN_ATTESA_PROD' && 'In Attesa Prod.'}
               {magFinishingInfo.finishingStatus === 'COMPLETATA_SPEDITA' && (currentStatus === 'Spedito' ? 'Spedito' : 'Completata')}
+            </span>
+            <span
+              className={cn(
+                "text-[9px] font-medium px-1.5 py-0 rounded border whitespace-nowrap max-w-[140px] truncate",
+                currentOwnerStatus.isExecutableNowInTab('MAG', 'FINISHING')
+                  ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/30"
+                  : "bg-muted/50 text-muted-foreground border-border/60"
+              )}
+              title={`Prossima azione: ${currentOwnerStatus.nextAction}`}
+            >
+              Ora: {currentOwnerStatus.label}
             </span>
           </div>
         ) : (
@@ -2135,7 +2216,7 @@ const JobTableRow = React.memo(function JobTableRow({
       </td>
 
       {/* 11-bis. AVANZAMENTO FASI */}
-      <td className="py-1 px-1.5 text-center align-middle w-[115px]">
+      <td className="py-1 px-1.5 text-center align-middle min-w-[132px]">
         <JobPhasesProgressCell
           job={job}
           article={article}
@@ -2145,6 +2226,7 @@ const JobTableRow = React.memo(function JobTableRow({
           magPrepInfo={magPrepInfo}
           magFinishingInfo={magFinishingInfo}
           handoffBadge={handoffBadge}
+          currentOwnerStatus={currentOwnerStatus}
           phaseTypes={phaseTypes}
         />
       </td>
@@ -3358,6 +3440,19 @@ export default function ProgrammazioneClientPage({
   // FASE 142-B: Filtro rapido Solo LIVE (commesse con fasi/timbrature attualmente in corso)
   const [onlyLive, setOnlyLive] = useState<boolean>(false);
 
+  // FASE 155-B: Filtri coda operativa produzione (CP/CG/BF/TUTTI) e spaccato fasi collassabile
+  const [productionQueueFilter, setProductionQueueFilter] = useState<ProductionQueueFilter>('ALL');
+  const [selectedPhaseFilterKey, setSelectedPhaseFilterKey] = useState<string | null>(null);
+  const [showPhaseBreakdownBar, setShowPhaseBreakdownBar] = useState<boolean>(false);
+
+  // Reset automatico dei filtri coda/fase produzione al passaggio sul tab MAG
+  useEffect(() => {
+    if (selectedDept === 'MAG') {
+      setProductionQueueFilter('ALL');
+      setSelectedPhaseFilterKey(null);
+    }
+  }, [selectedDept]);
+
   // Ordinamento Colonne (Default: null -> FASE 71 Ordinamento Gerarchico Automatico Stato Commessa)
   const [sortField, setSortField] = useState<SortField | null>(null);
   const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>('asc');
@@ -4317,19 +4412,6 @@ export default function ProgrammazioneClientPage({
     magWeeklyLoadBreakdown.totalHours,
   ]);
 
-  // FASE 102 & FASE 140: Specchietto Selezione deduplicata nell'ordine esatto di tabella + conteggio fuori filtro
-  const bulkPrintSelectionSummary = useMemo(
-    () =>
-      resolveBulkPrintSelection({
-        selectedJobIds,
-        visibleSortedJobs: sortedAndFilteredJobs,
-        allJobs: jobs,
-      }),
-    [selectedJobIds, sortedAndFilteredJobs, jobs]
-  );
-
-  const selectedJobsList = bulkPrintSelectionSummary.orderedSelectedJobs;
-
   const magVisibleGlobalHours = useMemo(() => {
     if (selectedDept !== 'MAG' || viewMode !== 'globale') return 0;
     const area = magSubView === 'FINISHING' ? 'QLTY_PACK' : 'PREPARAZIONE';
@@ -4345,75 +4427,19 @@ export default function ProgrammazioneClientPage({
     return Math.round(raw * 10) / 10;
   }, [selectedDept, viewMode, magSubView, sortedAndFilteredJobs, getArticleForJob, globalSettings?.phaseTypes]);
 
-  const dynamicViewSummary = useMemo(() => {
-    return computeDynamicViewSummary({
-      visibleJobs: sortedAndFilteredJobs,
-      selectedJobs: selectedJobsList,
-      getJobHours: resolveJobHours,
-    });
-  }, [sortedAndFilteredJobs, selectedJobsList, resolveJobHours]);
-
-  // FASE 102-BIS: Pezzi totali selezionati + Incidenza % dinamica sulle ore disponibili della settimana
-  const selectedTotalPieces = useMemo(() => {
-    return selectedJobsList.reduce((acc, j) => acc + (Number(j.qta) || 0), 0);
-  }, [selectedJobsList]);
-
-  const hasActiveUiFilter = searchQuery.trim() !== '' || statusFilter !== 'ALL' || onlyLive;
+  const hasActiveUiFilter =
+    searchQuery.trim() !== '' ||
+    statusFilter !== 'ALL' ||
+    onlyLive ||
+    (selectedDept !== 'MAG' && (productionQueueFilter !== 'ALL' || selectedPhaseFilterKey !== null));
 
   const handleResetUiFilters = useCallback(() => {
     setStatusFilter('ALL');
     setSearchQuery('');
     setOnlyLive(false);
+    setProductionQueueFilter('ALL');
+    setSelectedPhaseFilterKey(null);
   }, []);
-
-  // FASE 155-A: Indicatore affidabilità tempi produttivi (Storico vs Manuale vs Incompleti) sulla vista corrente
-  const deptTimeQuality = useMemo(() => {
-    if (selectedDept === 'MAG') return null;
-    const breakdowns = sortedAndFilteredJobs.map((job) =>
-      computeProductionPhaseBreakdown(job, getArticleForJob(job), globalSettings?.phaseTypes)
-    );
-    return summarizeDepartmentTimeQuality(breakdowns);
-  }, [selectedDept, sortedAndFilteredJobs, getArticleForJob, globalSettings?.phaseTypes]);
-
-  const dynamicIncidence = useMemo(() => {
-    const avail = primaryCapacity.availableHours;
-    if (primaryCapacity.showAllWeeks || primaryCapacity.isCapacityUnconfigured || avail === null) {
-      return {
-        percent: null as number | null,
-        mode: 'none' as 'selection' | 'filter' | 'none',
-        hours: 0,
-        isOver: false,
-      };
-    }
-
-    if (dynamicViewSummary.selectedCount > 0) {
-      const h = dynamicViewSummary.selectedTotalHours;
-      if (avail <= 0) {
-        return { percent: h > 0 ? null : 0, mode: 'selection' as const, hours: h, isOver: h > 0 };
-      }
-      return {
-        percent: Math.round((h / avail) * 100),
-        mode: 'selection' as const,
-        hours: h,
-        isOver: h > avail,
-      };
-    }
-
-    if (hasActiveUiFilter) {
-      const h = dynamicViewSummary.visibleOpenHours;
-      if (avail <= 0) {
-        return { percent: h > 0 ? null : 0, mode: 'filter' as const, hours: h, isOver: h > 0 };
-      }
-      return {
-        percent: Math.round((h / avail) * 100),
-        mode: 'filter' as const,
-        hours: h,
-        isOver: h > avail,
-      };
-    }
-
-    return { percent: null as number | null, mode: 'none' as const, hours: 0, isOver: false };
-  }, [primaryCapacity.showAllWeeks, primaryCapacity.availableHours, dynamicViewSummary, hasActiveUiFilter]);
 
   // Conteggi per macro-reparti (Sensibili alla vista corrente + FASE 126 conteggio MAG coordinato)
   const deptCounts = useMemo(() => {
@@ -5190,6 +5216,166 @@ export default function ProgrammazioneClientPage({
   }, [mrpTimelines, isMrpLoading, activeSessions, phaseTemplates, withdrawalIndex, globalSettings]);
 
   // =========================================================================
+  // FASE 155-B: CODE OPERATIVE PRODUZIONE, SPACCATO FASI & SPECCHIETTI DINAMICI
+  // =========================================================================
+  const productionAnalytics = useMemo(() => {
+    if (selectedDept === 'MAG') {
+      return null;
+    }
+
+    const phaseTypes = globalSettings?.phaseTypes;
+    const breakdownMap = new Map<string, ProductionPhaseBreakdownResult>();
+    const ownerStatusMap = new Map<string, JobCurrentOwnerStatus>();
+    const allBreakdowns: ProductionPhaseBreakdownResult[] = [];
+    const openBreakdowns: ProductionPhaseBreakdownResult[] = [];
+
+    for (const job of sortedAndFilteredJobs) {
+      const breakdown = computeProductionPhaseBreakdown(job, getArticleForJob(job), phaseTypes);
+      const ownerStatus = resolveJobCurrentOwnerStatus({
+        job,
+        mrpSummary: getJobMRPStatus(job),
+        departments,
+        phaseTypes,
+        todayRefDate,
+      });
+      breakdownMap.set(job.id, breakdown);
+      ownerStatusMap.set(job.id, ownerStatus);
+      allBreakdowns.push(breakdown);
+      if (ownerStatus.code !== 'CLOSED_OR_SHIPPED') {
+        openBreakdowns.push(breakdown);
+      }
+    }
+
+    const queueBuckets = computeProductionQueueBuckets(
+      sortedAndFilteredJobs,
+      ownerStatusMap,
+      breakdownMap
+    );
+    const deptTimeQuality = summarizeDepartmentTimeQuality(allBreakdowns);
+    const openPhaseLoads = aggregateOpenHoursByProductionPhase(openBreakdowns);
+
+    return {
+      breakdownMap,
+      ownerStatusMap,
+      queueBuckets,
+      deptTimeQuality,
+      openPhaseLoads,
+    };
+  }, [
+    selectedDept,
+    sortedAndFilteredJobs,
+    getArticleForJob,
+    getJobMRPStatus,
+    departments,
+    globalSettings?.phaseTypes,
+    todayRefDate,
+  ]);
+
+  const deptTimeQuality = productionAnalytics?.deptTimeQuality ?? null;
+
+  const displayedJobs = useMemo(() => {
+    if (selectedDept === 'MAG' || !productionAnalytics) {
+      return sortedAndFilteredJobs;
+    }
+    if (productionQueueFilter === 'ALL' && !selectedPhaseFilterKey) {
+      return sortedAndFilteredJobs;
+    }
+    return sortedAndFilteredJobs.filter((job) => {
+      if (!matchesProductionQueueFilter(job.id, productionQueueFilter, productionAnalytics.queueBuckets)) {
+        return false;
+      }
+      if (
+        selectedPhaseFilterKey &&
+        !breakdownHasOpenProductionPhase(
+          productionAnalytics.breakdownMap.get(job.id),
+          selectedPhaseFilterKey
+        )
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [
+    selectedDept,
+    productionAnalytics,
+    sortedAndFilteredJobs,
+    productionQueueFilter,
+    selectedPhaseFilterKey,
+  ]);
+
+  // FASE 102 & FASE 140: Specchietto Selezione deduplicata nell'ordine esatto di tabella + conteggio fuori filtro
+  const bulkPrintSelectionSummary = useMemo(
+    () =>
+      resolveBulkPrintSelection({
+        selectedJobIds,
+        visibleSortedJobs: displayedJobs,
+        allJobs: jobs,
+      }),
+    [selectedJobIds, displayedJobs, jobs]
+  );
+
+  const selectedJobsList = bulkPrintSelectionSummary.orderedSelectedJobs;
+
+  const dynamicViewSummary = useMemo(() => {
+    return computeDynamicViewSummary({
+      visibleJobs: displayedJobs,
+      selectedJobs: selectedJobsList,
+      getJobHours: resolveJobHours,
+    });
+  }, [displayedJobs, selectedJobsList, resolveJobHours]);
+
+  // FASE 102-BIS: Pezzi totali selezionati + Incidenza % dinamica sulle ore disponibili della settimana
+  const selectedTotalPieces = useMemo(() => {
+    return selectedJobsList.reduce((acc, j) => acc + (Number(j.qta) || 0), 0);
+  }, [selectedJobsList]);
+
+  const dynamicIncidence = useMemo(() => {
+    const avail = primaryCapacity.availableHours;
+    if (primaryCapacity.showAllWeeks || primaryCapacity.isCapacityUnconfigured || avail === null) {
+      return {
+        percent: null as number | null,
+        mode: 'none' as 'selection' | 'filter' | 'none',
+        hours: 0,
+        isOver: false,
+      };
+    }
+
+    if (dynamicViewSummary.selectedCount > 0) {
+      const h = dynamicViewSummary.selectedTotalHours;
+      if (avail <= 0) {
+        return { percent: h > 0 ? null : 0, mode: 'selection' as const, hours: h, isOver: h > 0 };
+      }
+      return {
+        percent: Math.round((h / avail) * 100),
+        mode: 'selection' as const,
+        hours: h,
+        isOver: h > avail,
+      };
+    }
+
+    if (hasActiveUiFilter) {
+      const h = dynamicViewSummary.visibleOpenHours;
+      if (avail <= 0) {
+        return { percent: h > 0 ? null : 0, mode: 'filter' as const, hours: h, isOver: h > 0 };
+      }
+      return {
+        percent: Math.round((h / avail) * 100),
+        mode: 'filter' as const,
+        hours: h,
+        isOver: h > avail,
+      };
+    }
+
+    return { percent: null as number | null, mode: 'none' as const, hours: 0, isOver: false };
+  }, [
+    primaryCapacity.showAllWeeks,
+    primaryCapacity.isCapacityUnconfigured,
+    primaryCapacity.availableHours,
+    dynamicViewSummary,
+    hasActiveUiFilter,
+  ]);
+
+  // =========================================================================
   // 1. INLINE EDITING: DATA CONSEGNA (GG/MM/AAAA) - SALVATAGGIO DIFFERITO (FASE 85 OPTIMISTIC MUTATE)
   // =========================================================================
   const handleSaveDeliveryDate = useCallback(async (job: JobOrder, isoFormatted: string, parsedDate?: Date) => {
@@ -5891,8 +6077,8 @@ export default function ProgrammazioneClientPage({
   // FASE 16: GESTIONE SELEZIONE MULTIPLA E AZIONI MASSIVE (BULK ACTIONS)
   // =========================================================================
   const allVisibleIds = useMemo(() => {
-    return sortedAndFilteredJobs.map((j) => j.id);
-  }, [sortedAndFilteredJobs]);
+    return displayedJobs.map((j) => j.id);
+  }, [displayedJobs]);
 
   const isAllSelected = useMemo(() => {
     return allVisibleIds.length > 0 && allVisibleIds.every((id) => selectedJobIds.includes(id));
@@ -8807,12 +8993,20 @@ export default function ProgrammazioneClientPage({
                   {deptTimeQuality && deptTimeQuality.totalJobs > 0 && (
                     <Tooltip>
                       <TooltipTrigger asChild>
-                        <span
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setProductionQueueFilter((prev) =>
+                              prev === 'INCOMPLETE_TIME' ? 'ALL' : 'INCOMPLETE_TIME'
+                            )
+                          }
                           className={cn(
-                            "inline-flex items-center gap-1.5 px-2 py-0.5 rounded border text-[10px] font-mono font-semibold cursor-help",
-                            deptTimeQuality.incompleteJobsCount > 0
-                              ? "border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300"
-                              : "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                            "inline-flex items-center gap-1.5 px-2 py-0.5 rounded border text-[10px] font-mono font-semibold cursor-pointer transition-colors",
+                            productionQueueFilter === 'INCOMPLETE_TIME'
+                              ? "border-amber-500 bg-amber-500/25 text-amber-800 dark:text-amber-200 ring-1 ring-amber-500/50"
+                              : deptTimeQuality.incompleteJobsCount > 0
+                                ? "border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300 hover:bg-amber-500/20"
+                                : "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20"
                           )}
                         >
                           <Clock className="h-3 w-3 shrink-0" />
@@ -8822,11 +9016,11 @@ export default function ProgrammazioneClientPage({
                               · {deptTimeQuality.incompleteJobsCount} comm. incomplete
                             </span>
                           )}
-                        </span>
+                        </button>
                       </TooltipTrigger>
                       <TooltipContent side="top" className="text-xs p-2.5 space-y-1 max-w-[320px]">
                         <div className="font-bold border-b pb-1 text-[11px]">
-                          Affidabilità Tempi Produttivi (vista corrente)
+                          Affidabilità Tempi Produttivi (clicca per filtrare le incomplete)
                         </div>
                         <div className="flex items-center justify-between gap-4 font-mono text-[11px]">
                           <span className="text-emerald-400">Storico reale:</span>
@@ -8848,6 +9042,28 @@ export default function ProgrammazioneClientPage({
                         </div>
                       </TooltipContent>
                     </Tooltip>
+                  )}
+                  {productionAnalytics && productionAnalytics.openPhaseLoads.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowPhaseBreakdownBar((prev) => !prev)}
+                      className={cn(
+                        "inline-flex items-center gap-1.5 px-2 py-0.5 rounded border text-[10px] font-semibold cursor-pointer transition-colors",
+                        showPhaseBreakdownBar || selectedPhaseFilterKey
+                          ? "border-indigo-500/50 bg-indigo-500/15 text-indigo-700 dark:text-indigo-300"
+                          : "border-border bg-muted/40 text-muted-foreground hover:bg-muted hover:text-foreground"
+                      )}
+                      title="Mostra o nascondi lo spaccato delle ore residue aperte per singola fase produttiva"
+                    >
+                      <Layers className="h-3 w-3 shrink-0" />
+                      <span>Spaccato per Fase ({productionAnalytics.openPhaseLoads.length})</span>
+                      <ChevronDown
+                        className={cn(
+                          "h-3 w-3 shrink-0 transition-transform",
+                          showPhaseBreakdownBar && "rotate-180"
+                        )}
+                      />
+                    </button>
                   )}
                 </div>
 
@@ -8979,6 +9195,143 @@ export default function ProgrammazioneClientPage({
                   </div>
                 </div>
               </div>
+
+              {/* FASE 155-B — TERZA RIGA: 4 PILLOLE CLICCABILI CODA OPERATIVA + SPACCATO PER FASE (COLLASSABILE) */}
+              {productionAnalytics && (
+                <div className="border-t border-border/60 pt-2 space-y-2">
+                  <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2">
+                    <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 flex-1">
+                      {([
+                        {
+                          bucket: productionAnalytics.queueBuckets.readyProd,
+                          idleClass: 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20',
+                          activeClass: 'bg-emerald-600 border-emerald-600 text-white shadow-xs ring-1 ring-emerald-400/50',
+                          tooltip: 'Commesse eseguibili subito in reparto (materiale e preparazione MAG pronti)',
+                        },
+                        {
+                          bucket: productionAnalytics.queueBuckets.inProgress,
+                          idleClass: 'bg-blue-500/10 border-blue-500/30 text-blue-700 dark:text-blue-300 hover:bg-blue-500/20',
+                          activeClass: 'bg-blue-600 border-blue-600 text-white shadow-xs ring-1 ring-blue-400/50',
+                          tooltip: 'Commesse con fasi produttive già avviate / in corso in reparto',
+                        },
+                        {
+                          bucket: productionAnalytics.queueBuckets.waitingUpstream,
+                          idleClass: 'bg-amber-500/10 border-amber-500/30 text-amber-700 dark:text-amber-300 hover:bg-amber-500/20',
+                          activeClass: 'bg-amber-600 border-amber-600 text-white shadow-xs ring-1 ring-amber-400/50',
+                          tooltip: 'Commesse ferme a monte (in attesa preparazione MAG o materiali mancanti MRP)',
+                        },
+                        {
+                          bucket: productionAnalytics.queueBuckets.incompleteTime,
+                          idleClass: 'bg-rose-500/10 border-rose-500/30 text-rose-700 dark:text-rose-300 hover:bg-rose-500/20',
+                          activeClass: 'bg-rose-600 border-rose-600 text-white shadow-xs ring-1 ring-rose-400/50',
+                          tooltip: 'Commesse con almeno una fase produttiva priva di tempo o 0.0 h note',
+                        },
+                      ] as const).map(({ bucket, idleClass, activeClass, tooltip }) => {
+                        const isActive = productionQueueFilter === bucket.key;
+                        return (
+                          <button
+                            key={bucket.key}
+                            type="button"
+                            onClick={() =>
+                              setProductionQueueFilter((prev) =>
+                                prev === bucket.key ? 'ALL' : bucket.key
+                              )
+                            }
+                            title={`${tooltip} · Clicca per filtrare la tabella`}
+                            className={cn(
+                              "rounded border px-2.5 py-1 flex items-center justify-between gap-2 transition-colors cursor-pointer text-left",
+                              isActive ? activeClass : idleClass
+                            )}
+                          >
+                            <span className="text-[10px] font-bold uppercase tracking-wide truncate">
+                              {bucket.label}
+                            </span>
+                            <span className="font-mono text-[11px] font-bold whitespace-nowrap shrink-0">
+                              {bucket.count} comm. · {bucket.hours.toFixed(1)} h
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {(productionQueueFilter !== 'ALL' || selectedPhaseFilterKey !== null) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setProductionQueueFilter('ALL');
+                          setSelectedPhaseFilterKey(null);
+                        }}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded border border-border bg-muted/50 hover:bg-muted text-[11px] font-semibold text-foreground cursor-pointer shrink-0 self-start lg:self-center"
+                        title="Rimuovi il filtro rapido di coda o fase"
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        <span>Reset coda</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Spaccato compatto ore residue per singola fase produttiva (chiuso di default) */}
+                  {showPhaseBreakdownBar && productionAnalytics.openPhaseLoads.length > 0 && (
+                    <div className="rounded border border-indigo-500/25 bg-indigo-500/[0.04] px-2.5 py-2 space-y-1.5">
+                      <div className="flex items-center justify-between text-[10px] text-muted-foreground">
+                        <span className="font-semibold uppercase tracking-wider text-indigo-700 dark:text-indigo-300">
+                          Ore Residue Aperte per Fase Produttiva (clicca una fase per filtrare)
+                        </span>
+                        {selectedPhaseFilterKey && (
+                          <button
+                            type="button"
+                            onClick={() => setSelectedPhaseFilterKey(null)}
+                            className="text-[10px] font-semibold text-primary hover:underline cursor-pointer"
+                          >
+                            Mostra tutte le fasi
+                          </button>
+                        )}
+                      </div>
+                      <div className="flex items-center flex-wrap gap-1.5">
+                        {productionAnalytics.openPhaseLoads.map((phaseLoad) => {
+                          const isSelectedPhase = selectedPhaseFilterKey === phaseLoad.phaseKey;
+                          return (
+                            <button
+                              key={phaseLoad.phaseKey}
+                              type="button"
+                              onClick={() =>
+                                setSelectedPhaseFilterKey((prev) =>
+                                  prev === phaseLoad.phaseKey ? null : phaseLoad.phaseKey
+                                )
+                              }
+                              title={`${phaseLoad.phaseName}: ${phaseLoad.openHours.toFixed(1)} h residue note su ${phaseLoad.jobsCount} commesse aperte${phaseLoad.missingTimeCount > 0 ? ` (${phaseLoad.missingTimeCount} senza tempo su questa fase)` : ''}`}
+                              className={cn(
+                                "inline-flex items-center gap-1.5 px-2 py-0.5 rounded border text-[11px] font-mono transition-colors cursor-pointer",
+                                isSelectedPhase
+                                  ? "bg-indigo-600 text-white border-indigo-600 shadow-xs"
+                                  : "bg-background/80 text-foreground border-border hover:border-indigo-500/50 hover:bg-indigo-500/10"
+                              )}
+                            >
+                              <span className="font-sans font-semibold">{phaseLoad.phaseName}</span>
+                              <span className="opacity-60">·</span>
+                              <strong>{phaseLoad.openHours.toFixed(1)} h</strong>
+                              <span className="opacity-60">·</span>
+                              <span className="text-[10px] opacity-85">{phaseLoad.jobsCount} comm.</span>
+                              {phaseLoad.missingTimeCount > 0 && (
+                                <span
+                                  className={cn(
+                                    "text-[9px] font-sans font-bold px-1 rounded",
+                                    isSelectedPhase
+                                      ? "bg-white/20 text-white"
+                                      : "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                                  )}
+                                >
+                                  ⚠ {phaseLoad.missingTimeCount}
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
             )}
           </div>
@@ -8997,7 +9350,7 @@ export default function ProgrammazioneClientPage({
               </span>
               <span>•</span>
               <span>
-                Visualizzate <strong>{sortedAndFilteredJobs.length}</strong> su <strong>{jobs.length}</strong> totali
+                Visualizzate <strong>{displayedJobs.length}</strong> su <strong>{jobs.length}</strong> totali
               </span>
             </div>
             <div className="flex items-center gap-2 text-[11px] shrink-0">
@@ -9122,7 +9475,7 @@ export default function ProgrammazioneClientPage({
                   </th>
 
                   {/* 11-bis. AVANZAMENTO FASI */}
-                  <th className="py-2 px-2 text-center w-[115px] bg-muted/80">Avanzamento</th>
+                  <th className="py-2 px-2 text-center min-w-[132px] bg-muted/80">Avanzamento</th>
 
                   {/* 12. AZIONI */}
                   <th className="py-2 px-2 text-center min-w-[195px] w-[195px] bg-muted/80">Azioni</th>
@@ -9132,7 +9485,7 @@ export default function ProgrammazioneClientPage({
                 {/* =========================================================================
                     RIGHE COMMESSE EFFETTIVE
                 ========================================================================== */}
-                {sortedAndFilteredJobs.length === 0 ? (
+                {displayedJobs.length === 0 ? (
                   <tr>
                     <td colSpan={14} className="py-12 text-center text-muted-foreground">
                       <div className="flex flex-col items-center justify-center gap-2">
@@ -9170,6 +9523,8 @@ export default function ProgrammazioneClientPage({
                                 setSearchQuery('');
                                 setStatusFilter('ALL');
                                 setOnlyLive(false);
+                                setProductionQueueFilter('ALL');
+                                setSelectedPhaseFilterKey(null);
                               }}
                               className="mt-1 text-xs h-7 cursor-pointer"
                             >
@@ -9181,7 +9536,7 @@ export default function ProgrammazioneClientPage({
                     </td>
                   </tr>
                 ) : (
-                  sortedAndFilteredJobs.map((job) => {
+                  displayedJobs.map((job) => {
                     const artKey = ((job as any).articolo || job.details || '').trim().toUpperCase();
                     return (
                       <JobTableRow

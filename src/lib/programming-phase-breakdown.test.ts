@@ -1,6 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import type { Article, JobOrder, JobPhase } from '@/types';
 import {
+  aggregateOpenHoursByProductionPhase,
+  breakdownHasOpenProductionPhase,
   computeProductionPhaseBreakdown,
   computePhaseActualFromWorkPeriods,
   resolveArticleManualPhaseMinutes,
@@ -217,6 +219,45 @@ describe('FASE 155-A: programming-phase-breakdown', () => {
     expect(summary.manualHours).toBe(2);
     expect(summary.historicalHoursPct).toBe(67); // 4/6
     expect(summary.manualHoursPct).toBe(33); // 2/6
+  });
+
+  it('aggrega ore residue per nome fase normalizzato (case-insensitive, decrescente, conteggio mancanti) con aggregateOpenHoursByProductionPhase', () => {
+    const b1 = computeProductionPhaseBreakdown(
+      makeJob({
+        id: 'j1',
+        qta: 60,
+        phases: [
+          makePhase({ id: 'p1', name: 'Taglio', expectedMinutesPerPiece: 2, status: 'pending', sequence: 1 }), // 2h
+          makePhase({ id: 'p2', name: 'Pressatura', expectedMinutesPerPiece: 5, status: 'pending', sequence: 2 }), // 5h
+          makePhase({ id: 'p3', name: 'Saldatura', expectedMinutesPerPiece: 4, status: 'completed', sequence: 3 }), // completata -> esclusa
+        ],
+      }),
+      null
+    );
+
+    const b2 = computeProductionPhaseBreakdown(
+      makeJob({
+        id: 'j2',
+        qta: 60,
+        phases: [
+          makePhase({ id: 'p1', name: '  taglio  ', expectedMinutesPerPiece: 1.5, status: 'in-progress', sequence: 1 }), // 1.5h
+          makePhase({ id: 'p2', name: 'PRESSATURA', status: 'pending', sequence: 2 }), // mancante
+          makePhase({ id: 'p4', name: 'Saldatura', status: 'pending', sequence: 3 }), // mancante
+        ],
+      }),
+      null
+    );
+
+    const loads = aggregateOpenHoursByProductionPhase([b1, b2]);
+    expect(loads).toEqual([
+      { phaseKey: 'pressatura', phaseName: 'Pressatura', openHours: 5, jobsCount: 2, missingTimeCount: 1 },
+      { phaseKey: 'taglio', phaseName: 'Taglio', openHours: 3.5, jobsCount: 2, missingTimeCount: 0 },
+      { phaseKey: 'saldatura', phaseName: 'Saldatura', openHours: 0, jobsCount: 1, missingTimeCount: 1 },
+    ]);
+
+    expect(breakdownHasOpenProductionPhase(b1, 'pressatura')).toBe(true);
+    expect(breakdownHasOpenProductionPhase(b1, 'saldatura')).toBe(false); // già completed
+    expect(breakdownHasOpenProductionPhase(b2, 'taglio')).toBe(true);
   });
 });
 

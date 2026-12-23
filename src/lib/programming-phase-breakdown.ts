@@ -468,3 +468,106 @@ export function summarizeDepartmentTimeQuality(
   };
 }
 
+export interface AggregatedProductionPhaseLoad {
+  phaseKey: string;
+  phaseName: string;
+  openHours: number;
+  jobsCount: number;
+  missingTimeCount: number;
+}
+
+export function normalizeProductionPhaseNameKey(name?: string | null): string {
+  return String(name ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+/**
+ * Restituisce true se il breakdown contiene almeno una fase produttiva aperta
+ * (non `completed` e non `skipped`) con chiave nome normalizzata uguale a `phaseKey`.
+ */
+export function breakdownHasOpenProductionPhase(
+  breakdown: ProductionPhaseBreakdownResult | null | undefined,
+  phaseKey: string
+): boolean {
+  if (!breakdown || !phaseKey) return false;
+  const target = normalizeProductionPhaseNameKey(phaseKey);
+  return breakdown.phases.some(
+    (p) =>
+      p.status !== 'completed' &&
+      p.status !== 'skipped' &&
+      normalizeProductionPhaseNameKey(p.name) === target
+  );
+}
+
+/**
+ * Aggrega le ore residue note e il numero di commesse per nome fase produttiva normalizzato
+ * (es. Taglio, Pressatura, Saldatura), escludendo le fasi già `completed`/`skipped`,
+ * ordinando per ore decrescenti (con evidenza delle commesse prive di tempo su ciascuna fase).
+ */
+export function aggregateOpenHoursByProductionPhase(
+  breakdowns: ReadonlyArray<ProductionPhaseBreakdownResult>
+): AggregatedProductionPhaseLoad[] {
+  const byKey = new Map<
+    string,
+    {
+      phaseKey: string;
+      phaseName: string;
+      rawHours: number;
+      jobsCount: number;
+      missingTimeCount: number;
+    }
+  >();
+
+  for (const b of breakdowns) {
+    if (!b || !Array.isArray(b.phases)) continue;
+
+    const seenKeysInJob = new Set<string>();
+    const missingKeysInJob = new Set<string>();
+
+    for (const phase of b.phases) {
+      if (!phase || phase.status === 'completed' || phase.status === 'skipped') continue;
+      const key = normalizeProductionPhaseNameKey(phase.name);
+      if (!key) continue;
+
+      let entry = byKey.get(key);
+      if (!entry) {
+        entry = {
+          phaseKey: key,
+          phaseName: String(phase.name || '').trim(),
+          rawHours: 0,
+          jobsCount: 0,
+          missingTimeCount: 0,
+        };
+        byKey.set(key, entry);
+      }
+
+      if (!seenKeysInJob.has(key)) {
+        seenKeysInJob.add(key);
+        entry.jobsCount += 1;
+      }
+
+      if (phase.source === 'MISSING') {
+        if (!missingKeysInJob.has(key)) {
+          missingKeysInJob.add(key);
+          entry.missingTimeCount += 1;
+        }
+      } else {
+        entry.rawHours += phase.targetHours;
+      }
+    }
+  }
+
+  return Array.from(byKey.values())
+    .map((entry) => ({
+      phaseKey: entry.phaseKey,
+      phaseName: entry.phaseName,
+      openHours: round1(entry.rawHours),
+      jobsCount: entry.jobsCount,
+      missingTimeCount: entry.missingTimeCount,
+    }))
+    .sort((a, b) => {
+      if (b.openHours !== a.openHours) return b.openHours - a.openHours;
+      if (b.jobsCount !== a.jobsCount) return b.jobsCount - a.jobsCount;
+      return a.phaseName.localeCompare(b.phaseName, 'it');
+    });
+}
+
